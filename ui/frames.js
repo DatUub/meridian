@@ -483,13 +483,15 @@ window.MeridianFrames = (() => {
       const units = this.paired ? 100 / (zone.to - zone.from) : 1;
       const perPixel = ((this.view.to - this.view.from) / this.width) * units;
       const step = roundStep(76 * perPixel);
+      // A zone or a view without a width gives no step to count with: no labels, and no loop without an end.
+      if (!(step > 0) || !Number.isFinite(step)) return;
       const digits = Math.max(0, -Math.floor(Math.log10(step) + 1e-9));
       ctx.fillStyle = this.colors.muted;
       ctx.textAlign = "center";
       const first = Math.ceil((Math.max(zone.from, this.view.from) - zone.from) * units / step - 1e-6);
       for (let count = first; ; count++) {
         const at = this.across(zone.from + (count * step) / units);
-        if (at > to - 34) break;
+        if (!(at <= to - 34)) break; // also ends when the place is no number
         if (at >= from + 14 || count === 0) ctx.fillText(`${(count * step).toFixed(digits)}${this.paired ? "%" : " s"}`, Math.max(at, LEFT + 8), bottom + 12);
       }
     }

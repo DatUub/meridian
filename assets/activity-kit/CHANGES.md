@@ -6,6 +6,15 @@
 - Prepare shaders with the pass environment, including the console, ray tracing switches and restored defaults.
 - Retry black output unchanged. Confirm that the original settings fail and changing only the suspect switch works.
 
+## 27 Dec 2026: Ctrl+C ends the bench of the Python kit
+
+- In the Python kit (`universal/`), Ctrl+C closed the game, but the bench went on. It took the stopped pass for one
+  that failed: it ran the pass again, looked for the switch to blame with more passes, or started the next pass, and
+  each of them needed its own Ctrl+C. Now the first Ctrl+C ends the bench with exit code 130. The run that was
+  stopped gets no ZIP and is not written to `results/done.txt`, so the next start runs it again.
+- With the plain profile (`run-fairkit`), the run that was stopped keeps its results and its ZIP as before, and the
+  runs after it no longer start.
+
 ## 27 Dec 2026: game paths with other letters, and a bench window that ends
 
 - Setup saved `config.ps1` as UTF-8 without a byte order mark, and Windows PowerShell reads such a script in the code

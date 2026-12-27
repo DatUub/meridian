@@ -102,7 +102,8 @@ fn of(folder: &Path) -> Result<Value, String> {
     let zones = of_presentmon(&text(&run.join("camera.log")), &frames).unwrap_or_else(|| of_native(&frames));
     let flight: Value = serde_json::from_str(&text(&folder.join("freecam.json"))).unwrap_or(Value::Null);
     let cap = flight["fps_cap"].as_f64().filter(|cap| *cap > 0.0);
-    let zones: Vec<Value> = zones.iter().filter(|zone| !zone.frames.is_empty() && zone.seconds > 0.0).map(|zone| json!({
+    // The page lays the zones end to end by their seconds, so a zone needs a length in the four places that it gets.
+    let zones: Vec<Value> = zones.iter().filter(|zone| !zone.frames.is_empty() && zone.seconds.is_finite() && round(zone.seconds, 4) > 0.0).map(|zone| json!({
         "index": zone.index, "seconds": round(zone.seconds, 4),
         "at": zone.frames.iter().map(|frame| round(frame.at, 4)).collect::<Vec<_>>(), "ms": zone.frames.iter().map(|frame| round(frame.ms, 3)).collect::<Vec<_>>(),
         "limited": limited_by(&zone.frames, cap),
@@ -184,5 +185,20 @@ mod tests {
         let found = of(&dir.0).unwrap();
         assert_eq!(found["zones"], json!([{"index": 3, "seconds": 0.1, "at": [0.0, 0.05], "ms": [50.0, 50.0],
             "limited": {"gpu_pct": 100.0, "cap_pct": 0.0, "cpu_pct": 0.0, "unmeasured": 1}}]));
+    }
+
+    #[test]
+    fn a_zone_without_a_length_is_left_out() {
+        let dir = crate::build_repairs::ScratchFolder::new("flight-frames-length").unwrap();
+        let native = dir.0.join("measured").join("20261225T000000Z-1");
+        fs::create_dir_all(&native).unwrap();
+        fs::write(native.join("run.json"), "{}").unwrap();
+        // Pass 2 lasts 0.00001 s, which is 0 in four places. Pass 3 has a time that is no number.
+        fs::write(native.join("frames.csv"), "elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase\r\n\
+            1.000,10000,10000,A,,1,flight\r\n1.010,10100,10000,A,10.0,1,flight\r\n\
+            2.00000,20000,10000,A,,2,flight\r\n2.00001,20000,10000,A,0.01,2,flight\r\n\
+            3.000,30000,10000,A,,3,flight\r\ninf,30100,10000,A,10.0,3,flight\r\n").unwrap();
+        let found = of(&dir.0).unwrap();
+        assert_eq!(found["zones"], json!([{"index": 1, "seconds": 0.01, "at": [0.0], "ms": [10.0], "limited": null}]));
     }
 }

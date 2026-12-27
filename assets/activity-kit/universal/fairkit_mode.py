@@ -29,7 +29,7 @@ from pathlib import Path
 import psutil
 
 from universal_fairkit import (GpuSampler, gpu_sample, select_input_backend, send_input_event,
-                               key_object, linux_keycode)
+                               key_object, linux_keycode, STOPPED)
 import fair_mode
 import linux_run
 
@@ -1302,6 +1302,11 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     if input_error:
         summary["input_error"] = input_error
     (run_dir / f"{tag}.json").write_text(json.dumps(summary, indent=4), encoding="ascii", errors="replace")
+    if end == "interrupted":
+        # Ctrl+C ends the bench, not only this pass. The game is closed and the pass has its own files. Handing the
+        # summary back made the bench take it for a pass that failed: it ran the pass again, looked for the switch
+        # to blame with more passes, or went on to the next one.
+        raise KeyboardInterrupt
     if no_frames and world_start is not None and not crashed and not guard.reason and not input_error:
         raise FrameCaptureError(f"{tag}: {no_frames}. Check the MangoHud Vulkan layer in Proton, "
                                 f"autostart_log and write access to {mangohud_dir}. "
@@ -1311,6 +1316,18 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
 
 class FrameCaptureError(RuntimeError):
     """A broken capture affects every console. Never probe settings or mark it done."""
+
+
+def stopped_with_ctrl_c(results_root: Path, name: str) -> int:
+    """What the bench says and gives back when Ctrl+C ended it. No ZIP is made of half a run, and the run is not
+    in done.txt, so the next start runs it again."""
+    print(f"[{name}] stopped with Ctrl+C: bench ends. This run has no ZIP, and the next start runs it again.")
+    try:
+        with (results_root / f"{name}.log").open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"{dt.datetime.now().strftime('%H:%M:%S')} STOPPED with Ctrl+C\n")
+    except OSError:
+        pass
+    return STOPPED
 
 
 def _ints(rows, column):
@@ -1782,7 +1799,11 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
         run_info = json.loads(info_path.read_text(encoding="ascii"))
         run_info["standard"] = fair_mode.FAIR_STANDARD
         info_path.write_text(json.dumps(run_info, indent=4), encoding="ascii")
-    _execute_suite(config, root, results_root, zips_root, name, code, entries, started, console, fair_run=fair_run)
+    try:
+        _execute_suite(config, root, results_root, zips_root, name, code, entries, started, console,
+                       fair_run=fair_run)
+    except KeyboardInterrupt:
+        return stopped_with_ctrl_c(results_root, name)
     return 0
 
 
@@ -1938,6 +1959,8 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
                 _execute_suite(config, kit_root, results_root, zips_root, name, code, entries,
                                started, console, game_log_dirs=game_log_dirs, fair_run=fair_run, launch=launch,
                                builds_dir=builds_dir, build=queue_entry["name"])
+            except KeyboardInterrupt:
+                return stopped_with_ctrl_c(results_root, name)
             except Exception as exc:
                 print(f"[{name}] failed: {exc}")
                 try:

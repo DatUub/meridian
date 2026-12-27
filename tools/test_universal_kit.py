@@ -446,6 +446,25 @@ with open(os.path.join(folder, "fake_1.csv"), "w") as log:
 '''
 
 
+class PlainRuns(Folder):
+    def test_ctrl_c_ends_all_runs_and_keeps_what_the_running_one_wrote(self):
+        wait = [sys.executable, "-c", "import time; time.sleep(30)"]
+        config = {"sample_interval_seconds": 0.25,
+                  "runs": [{"id": name, "command": wait, "duration_seconds": 30} for name in ("first", "second")]}
+        path = self.dir / "config.json"
+        path.write_text(json.dumps(config))
+        output = io.StringIO()
+        with mock.patch.object(universal_fairkit.GpuSampler, "snapshot", side_effect=KeyboardInterrupt), \
+                mock.patch.object(sys, "argv", ["universal_fairkit.py", "--config", str(path)]), \
+                contextlib.redirect_stdout(output):
+            code = universal_fairkit.main()
+        self.assertEqual(code, 130, output.getvalue())
+        self.assertIn("Stopped with Ctrl+C", output.getvalue())
+        self.assertTrue((self.dir / "results" / "first" / "run.json").is_file())
+        self.assertTrue((self.dir / "results" / "first.zip").is_file())
+        self.assertFalse((self.dir / "results" / "second").exists())
+
+
 class FullQueue(Folder):
     """All of queue mode on "Linux" with a stand-in game: launch, six passes, frame times, verdict, ZIP."""
 
@@ -455,7 +474,10 @@ class FullQueue(Folder):
     def test_missing_capture_stops_at_first_pass(self):
         self.exercise_queue(True)
 
-    def exercise_queue(self, missing):
+    def test_ctrl_c_ends_the_bench_and_no_other_pass_starts(self):
+        self.exercise_queue(False, stop=True)
+
+    def exercise_queue(self, missing, stop=False):
         kit, builds = self.dir / "kit", self.dir / "builds"
         for name in ("prologue", "openworld", "city"):
             (kit / "saves" / name / "sub").mkdir(parents=True)
@@ -503,6 +525,15 @@ class FullQueue(Folder):
             shot(out / f"shots_{entry['tag']}" / "s01.png", None)       # the passes end before the first one at 5 s
             return summary
 
+        # Ctrl+C in the first pass, at the second look at the game's window.
+        real_window, looks = fairkit_mode.window_for_process, []
+
+        def window(process):
+            looks.append(process)
+            if stop and len(looks) == 2:
+                raise KeyboardInterrupt
+            return real_window(process)
+
         command = lambda self, *arguments: [sys.executable, str(script), *arguments]
         prepare = linux_run.Launch.prepare
         prep_envs = []
@@ -518,6 +549,7 @@ class FullQueue(Folder):
                 mock.patch.object(linux_run.shutil, "which", return_value="xdotool"), \
                 mock.patch.object(fairkit_mode, "capture_shot", shot), \
                 mock.patch.object(fairkit_mode, "run_pass", one_pass), \
+                mock.patch.object(fairkit_mode, "window_for_process", window), \
                 mock.patch.dict(os.environ, {
                     "UFK_FAKE_TITLE": "60 fps 4000 draws", "DISPLAY": ":0", "TEST_READBACK": readback().strip(),
                     "TEST_LOW": readback(low=True).strip(), "DXVK_FRAME_RATE": "30", "LARP_UPSCALER": "tester"}), \
@@ -527,6 +559,17 @@ class FullQueue(Folder):
         for env in prep_envs:
             self.assertEqual(env["LARP_FRAME_RATE"], "60")
             self.assertEqual(env["LARP_DEVICE_TYPE"], "series_s")
+        if stop:
+            self.assertEqual(code, 130, output.getvalue())
+            self.assertIn("[fake-ss] stopped with Ctrl+C: bench ends", output.getvalue())
+            self.assertEqual(json.loads((out / "prologue-warm.json").read_text())["end"], "interrupted")
+            # The pass was not run again, no switch was looked for and the next pass did not start.
+            self.assertEqual(len(looks), 2, output.getvalue())
+            self.assertFalse((out / "openworld-warm.json").exists())
+            self.assertFalse((kit / "zips" / "fake-ss.zip").exists())
+            self.assertFalse((kit / "results" / "done.txt").exists())
+            self.assertIn("STOPPED with Ctrl+C", (kit / "results" / "fake-ss.log").read_text())
+            return
         if missing:
             self.assertEqual(code, 1)
             self.assertIn("MangoHud wrote no log", output.getvalue())

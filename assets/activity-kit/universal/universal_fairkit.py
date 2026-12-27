@@ -40,6 +40,9 @@ try:
 except ImportError:
     Image = None
 
+# The exit code when Ctrl+C ended the bench: the one a shell gives for a program that Ctrl+C ended.
+STOPPED = 130
+
 
 def command_output(args: list[str], timeout: float = 4) -> str | None:
     try:
@@ -457,6 +460,7 @@ def run_one(entry: dict, root: Path, results_root: Path, interval: float, code: 
     shot_interval = max(0, float(entry.get("screenshot_interval_seconds", 0)))
     next_shot = shot_interval
     screenshot_count = 0
+    stopped = False
     gpu_sampler = GpuSampler(gpu_vendor, gpu_index, interval)
     print(f"[{run_id}] launching: {command[0]}")
     with (output / "stdout.log").open("w", encoding="utf-8", errors="replace") as log, \
@@ -528,6 +532,7 @@ def run_one(entry: dict, root: Path, results_root: Path, interval: float, code: 
                 next_sample += interval
                 time.sleep(max(0, next_sample - time.monotonic()))
         except KeyboardInterrupt:
+            stopped = True
             proc.terminate()
             try:
                 proc.wait(timeout=10)
@@ -588,6 +593,9 @@ def run_one(entry: dict, root: Path, results_root: Path, interval: float, code: 
                     zf.write(path, rel)
     print(f"[{run_id}] complete (exit {proc.returncode}); results: {output}")
     print(f"[{run_id}] archive: {archive}")
+    if stopped:
+        # Ctrl+C ends all runs, not only this one: what it wrote is kept, and the next run must not start.
+        raise KeyboardInterrupt
 
 
 def main() -> int:
@@ -619,10 +627,19 @@ def main() -> int:
         parser.error(f"no enabled run found with id {args.only!r}")
     if not entries:
         parser.error("no enabled runs in config")
-    for entry in entries:
-        run_one(entry, root, results_root, interval, args.code.strip())
+    try:
+        for entry in entries:
+            run_one(entry, root, results_root, interval, args.code.strip())
+    except KeyboardInterrupt:
+        print("Stopped with Ctrl+C: the runs after this one were not started.")
+        return STOPPED
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        # Ctrl+C at a moment when no run was open, such as during the checks before the first one.
+        print("Stopped with Ctrl+C.")
+        raise SystemExit(STOPPED)

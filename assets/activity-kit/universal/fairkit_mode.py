@@ -1779,7 +1779,7 @@ def linux_queue(config: dict, kit_root: Path, queue_entries: list, check_only: b
     ready = linux_run.print_check(rows, kit_root / "results" / "linux-check.json")
     if check_only or not ready:
         raise SystemExit(0 if ready else 1)
-    proton = linux_run.pick_proton(config)
+    proton = linux_run.pick_proton(config) if linux_run.needs_proton(found) else Path('.')
     launches = {item["name"]: linux_run.Launch(config, kit_root, item["name"],
                                                fair_mode.build_info(str(builds_dir), item["name"]), builds_dir, game_exe, proton)
                 for item in queue_entries}
@@ -1865,7 +1865,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         info_path = results_root / "run-info.json"
         run_info = json.loads(info_path.read_text(encoding="ascii"))
         any_launch = next(iter(launches.values()), None)
-        run_info["linux"] = {**(linux_run.proton_versions(any_launch.proton) if any_launch else {}),
+        run_info["linux"] = {**(linux_run.proton_versions(any_launch.proton) if any_launch and not any_launch.native else {}),
                              "session": "wayland" if linux_run.is_wayland() else "x11",
                              "environment": linux_run.settings(config).get("environment") or {},
                              "removedVariables": sorted(tuning)}

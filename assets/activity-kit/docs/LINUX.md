@@ -1,7 +1,7 @@
 # Activity Kit on Linux (test version)
 
 The kit runs Windows builds through Proton and takes frame times from MangoHud. Linux results are ranked separately.
-The desktop integration is experimental. Use Activity Kit on Linux. Freecam requires Windows.
+Freecam on Linux is experimental and uses the Windows runner under Proton. Use Activity Kit for native Linux binaries.
 
 Check the first warm-up before starting a long queue. With MangoHud enabled, a completed pass that reaches the world
 without usable frame times stops the queue. Inspect the pass JSON and raw logs, run `sh run-linux.sh --check` from
@@ -19,9 +19,17 @@ MangoHud 0.8.4 can stop logging with `no_display`, so the kit uses transparent t
 - Your own copy of the game (the folder with `game_scarlett_master.exe`). It is only read.
 - About 25 GB free.
 
-## 1. Get the builds from a Windows PC
+## 1. Build locally or import a Windows build
 
-Setup compiles the builds, and it only runs on Windows. Copy these from its builds folder (`$BuildsDir` in
+In Meridian 0.4.2, install Git, Python 3, Cargo and the dependencies of your chosen Rust project.
+Choose a writable builds folder, add a trusted Git URL, select a revision and choose Build.
+Meridian clones into a fresh directory under `<slug>-src`, runs `cargo build --release` and registers
+the executable in `build-info`. The repository must support Linux. A rebuild retains previous checkouts.
+Native Activity Kit runs skip Proton.
+
+### Importing Windows binaries
+
+For Windows binaries, run Setup on a Windows PC. Copy these from its builds folder (`$BuildsDir` in
 `config.ps1`) into one folder on Linux:
 
 | What | For a DirectX 12 build (family `larp`) | For QFV (family `victory`, Vulkan) |

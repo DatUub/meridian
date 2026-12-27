@@ -240,6 +240,9 @@ def build_paths(info: dict, name: str, builds_dir: Path):
     """(folder it runs in, its program), as builds\\_auto\\larp-env.ps1 and victory-env.ps1."""
     if info.get("launcher") not in (None, "", "auto"):
         raise SystemExit(f"{name}: has a hand-made Windows launcher ({info['launcher']}), which the Linux run can't use yet.")
+    if info.get("native") and info.get("exe") and not info.get("nativeExe"):
+        exe = builds_dir / f"{name}-src" / info["exe"]
+        return exe.parent, exe
     if info.get("family") == "victory":
         here = builds_dir / f"{name}-src"
         return here, here / str(info.get("exe", "")).replace("\\", "/")
@@ -492,22 +495,27 @@ def os_name():
         return f"Linux, kernel {platform.release()}"
 
 
+def needs_proton(builds):
+    return any(isinstance(exe, Path) and not is_native_linux_build({}, exe) for _, exe in builds)
+
+
 def check(config: dict, builds: list, game_exe, input_backend: str) -> list:
     """[(state, what, detail)]: OK, NOTE (works, but something is missing) or STOP. Starts nothing."""
     rows = []
-    try:
-        proton = pick_proton(config)
-        versions = proton_versions(proton)
-        rows.append(("OK", "Proton", f"{versions['proton']}, vkd3d-proton {versions['vkd3d-proton'] or 'unknown'}, "
-                                     f"DXVK {versions['dxvk'] or 'unknown'}"))
-    except SystemExit as exc:
-        rows.append(("STOP", "Proton", str(exc)))
+    if needs_proton(builds):
+        try:
+            proton = pick_proton(config)
+            versions = proton_versions(proton)
+            rows.append(("OK", "Proton", f"{versions['proton']}, vkd3d-proton {versions['vkd3d-proton'] or 'unknown'}, "
+                                         f"DXVK {versions['dxvk'] or 'unknown'}"))
+        except SystemExit as exc:
+            rows.append(("STOP", "Proton", str(exc)))
     if game_exe and Path(game_exe).is_file():
         rows.append(("OK", "Game", "found"))
     else:
         rows.append(("STOP", "Game", f"linux.game_exe is not a file: {game_exe or '(empty)'}"))
     if not builds:
-        rows.append(("STOP", "Builds", "no build in queue.txt or in builds_dir/build-info: copy a build from a Windows PC first (docs/LINUX.md)"))
+        rows.append(("STOP", "Builds", "no build in queue.txt or in builds_dir/build-info: build from source or import a local build (docs/LINUX.md)"))
     for name, exe in builds:
         ok = isinstance(exe, Path) and exe.is_file()
         rows.append(("OK" if ok else "STOP", f"Build {name}", "found" if ok else f"not found: {exe}"))

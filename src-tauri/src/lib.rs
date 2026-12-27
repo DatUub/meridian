@@ -4781,7 +4781,7 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) -> Vec<Str
 
 fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
     if cfg!(not(windows)) {
-        return "Building from source is Windows-only. On Linux, use Import local build for your executable or run.sh.".to_string();
+        return "Linux source builds require Python 3, Git and Cargo.".to_string();
     }
     if root.as_os_str().is_empty() {
         return "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe".to_string();
@@ -5804,6 +5804,7 @@ fn kit_builds_dir(project: &Value, kit_root: &Path) -> PathBuf {
     if kit_root.as_os_str().is_empty() { return PathBuf::new(); }
     #[cfg(not(windows))]
     if let Some(dir) = linux_config_str(kit_root, "builds_dir") { return native(&dir); }
+    if cfg!(target_os = "linux") { return kit_root.join("activity-bench-work"); }
     let config = fs::read_to_string(kit_root.join("config.ps1")).unwrap_or_default();
     if let Some(dir) = kit_config_value(&config, "BuildsDir") { return native(&dir); }
     kit_root.ancestors().last().unwrap_or(kit_root).join("activity-bench-work")
@@ -6981,106 +6982,123 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let root = project_root(&project);
     let work_dir = work_dir(&project);
     let assets_root_opt = find_bundled_assets_root(&project);
-    let setup_path = root.join("scripts").join("setup.ps1");
-    if let Some(assets) = assets_root_opt.as_deref() {
-        if let Err(err) = ensure_kit_root(&root, assets) {
-            return Ok(json!({"ok": false, "message": format!("Could not recreate the Activity Kit folder: {}", err)}));
+    let (mut cmd, script_path, stage_cleanup, queue_path, setup_cwd, ref_text) = if cfg!(target_os = "linux") {
+        if work_dir.as_os_str().is_empty() || root.as_os_str().is_empty() {
+            return Ok(json!({"ok": false, "message": "Choose a writable Activity Kit and builds folder."}));
         }
-        if root.is_dir() {
-            if let Err(err) = sync_kit_from_assets(assets, &root) {
-                return Ok(json!({"ok": false, "message": format!("Could not sync the Activity Kit from bundled assets: {}", err)}));
+        let build = build_files::BuildFiles::open(&work_dir, &slug);
+        let family = if kit_runner::is_larp(&build, &source) { "larp" } else { "victory" };
+        let git_ref = refresh.as_ref().map(|r| &r.version).unwrap_or(&revision);
+        let mut cmd = tokio::process::Command::new("python3");
+        #[cfg(target_os = "linux")]
+        crate::appimage::as_host_async(&mut cmd);
+        cmd.args(["-u", "-c", include_str!("native_build.py")])
+            .arg(&work_dir).arg(&slug).arg(&source).arg(git_ref).arg(family).arg(&name)
+            .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+        (cmd, PathBuf::new(), None, PathBuf::new(), root.clone(), String::new())
+    } else {
+        let setup_path = root.join("scripts").join("setup.ps1");
+        if let Some(assets) = assets_root_opt.as_deref() {
+            if let Err(err) = ensure_kit_root(&root, assets) {
+                return Ok(json!({"ok": false, "message": format!("Could not recreate the Activity Kit folder: {}", err)}));
+            }
+            if root.is_dir() {
+                if let Err(err) = sync_kit_from_assets(assets, &root) {
+                    return Ok(json!({"ok": false, "message": format!("Could not sync the Activity Kit from bundled assets: {}", err)}));
+                }
             }
         }
-    }
-    let refresh_errors = refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
-    if !setup_path.is_file() {
-        return Ok(json!({"ok": false, "message": setup_missing_message(&root, assets_root_opt.as_deref(), &refresh_errors)}));
-    }
-    reset_kit_permissions(&kit_permission_reset_paths(&root));
-    // Pre-flight write checks before Setup writes the catalog, the build helper script and
-    // later runner.json: the kit's builds folder (runner.json, catalog, queue.txt) and the
-    // work folder the build's <slug>-src clone is created in.
-    if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
-        return Ok(json!({"ok": false, "message": message}));
-    }
-    refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
-    repair_activity_kit_scripts(&root);
-    refresh_kit_universal_files(&root, assets_root_opt.as_deref());
-    let catalog_path = root.join("builds").join("catalog.txt");
-    let existing_catalog = fs::read_to_string(&catalog_path).unwrap_or_default();
-    let has_row = existing_catalog.lines().any(|line| {
-        let trimmed = line.trim();
-        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.split('|').next().map(|n| n.trim().eq_ignore_ascii_case(&slug)).unwrap_or(false)
-    });
-    if !has_row {
-        if source.trim().is_empty() {
-            return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
+        let refresh_errors = refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
+        if !setup_path.is_file() {
+            return Ok(json!({"ok": false, "message": setup_missing_message(&root, assets_root_opt.as_deref(), &refresh_errors)}));
         }
-        if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
-        let display = name.replace('|', " ").replace(['\r', '\n'], " ");
-        let mut updated = existing_catalog;
-        if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
-        updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
-        if let Err(err) = fs::write(&catalog_path, updated) {
-            return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
+        reset_kit_permissions(&kit_permission_reset_paths(&root));
+        // Pre-flight write checks before Setup writes the catalog, the build helper script and
+        // later runner.json: the kit's builds folder (runner.json, catalog, queue.txt) and the
+        // work folder the build's <slug>-src clone is created in.
+        if let Err(message) = check_folders_writable(&setup_write_targets(&root, &work_dir, &slug)) {
+            return Ok(json!({"ok": false, "message": message}));
         }
-    }
-    let setup_source = match fs::read_to_string(&setup_path) {
-        Ok(text) => text,
-        Err(err) => return Ok(json!({"ok": false, "message": format!("Could not read setup.ps1: {}", err)})),
-    };
-    let build = build_files::BuildFiles::open(&work_dir, &slug);
-    let victory_only = kit_runner::setup_is_victory_only(&setup_source);
-    let needs_larp = kit_runner::is_larp(&build, &source);
-    let mut effective_root = root.clone();
-    let mut stage_cleanup: Option<PathBuf> = None;
-    let mut effective_setup_source = setup_source.clone();
-    if victory_only && needs_larp {
-        if let Some(assets) = assets_root_opt.as_ref() {
-            let stage = std::env::temp_dir().join(format!("dora-multi-setup-{}", next_id()));
-            if let Err(err) = kit_runner::stage_bundled_setup(assets, &root, &stage) {
-                return Ok(json!({"ok": false, "message": format!("Could not stage multi-family setup for {}: {}", name, err)}));
+        refresh_stale_kit_scripts(&root, assets_root_opt.as_deref());
+        repair_activity_kit_scripts(&root);
+        refresh_kit_universal_files(&root, assets_root_opt.as_deref());
+        let catalog_path = root.join("builds").join("catalog.txt");
+        let existing_catalog = fs::read_to_string(&catalog_path).unwrap_or_default();
+        let has_row = existing_catalog.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.split('|').next().map(|n| n.trim().eq_ignore_ascii_case(&slug)).unwrap_or(false)
+        });
+        if !has_row {
+            if source.trim().is_empty() {
+                return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
             }
-            let staged_setup = stage.join("scripts").join("setup.ps1");
-            match fs::read_to_string(&staged_setup) {
-                Ok(text) => { effective_setup_source = text; effective_root = stage.clone(); stage_cleanup = Some(stage); }
-                Err(err) => { let _ = fs::remove_dir_all(&stage); return Ok(json!({"ok": false, "message": format!("Could not read staged setup.ps1: {}", err)})); }
+            if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
+            let display = name.replace('|', " ").replace(['\r', '\n'], " ");
+            let mut updated = existing_catalog;
+            if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
+            updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
+            if let Err(err) = fs::write(&catalog_path, updated) {
+                return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
             }
-        } else {
-            let _ = app.emit("run:log", json!({"stream":"stderr","line":"WARNING: victory-only kit needs larp setup, but bundled assets were not found; trying kit setup.ps1 directly."}));
         }
-    }
-    let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
-    // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
-    let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
-    let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
-        Ok(text) => text,
-        Err(err) => {
+        let setup_source = match fs::read_to_string(&setup_path) {
+            Ok(text) => text,
+            Err(err) => return Ok(json!({"ok": false, "message": format!("Could not read setup.ps1: {}", err)})),
+        };
+        let build = build_files::BuildFiles::open(&work_dir, &slug);
+        let victory_only = kit_runner::setup_is_victory_only(&setup_source);
+        let needs_larp = kit_runner::is_larp(&build, &source);
+        let mut effective_root = root.clone();
+        let mut stage_cleanup: Option<PathBuf> = None;
+        let mut effective_setup_source = setup_source.clone();
+        if victory_only && needs_larp {
+            if let Some(assets) = assets_root_opt.as_ref() {
+                let stage = std::env::temp_dir().join(format!("dora-multi-setup-{}", next_id()));
+                if let Err(err) = kit_runner::stage_bundled_setup(assets, &root, &stage) {
+                    return Ok(json!({"ok": false, "message": format!("Could not stage multi-family setup for {}: {}", name, err)}));
+                }
+                let staged_setup = stage.join("scripts").join("setup.ps1");
+                match fs::read_to_string(&staged_setup) {
+                    Ok(text) => { effective_setup_source = text; effective_root = stage.clone(); stage_cleanup = Some(stage); }
+                    Err(err) => { let _ = fs::remove_dir_all(&stage); return Ok(json!({"ok": false, "message": format!("Could not read staged setup.ps1: {}", err)})); }
+                }
+            } else {
+                let _ = app.emit("run:log", json!({"stream":"stderr","line":"WARNING: victory-only kit needs larp setup, but bundled assets were not found; trying kit setup.ps1 directly."}));
+            }
+        }
+        let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
+        // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
+        let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
+        let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
+            Ok(text) => text,
+            Err(err) => {
+                if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
+                return Ok(json!({"ok": false, "message": err}));
+            }
+        };
+        if let Err(err) = build_repairs::add_release_source(&build, &source) {
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Could not use the source from the latest release: {err}")}));
+        }
+        build_repairs::add_texture_tables(&build);
+        let safe_slug: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        let script_path = effective_root.join("scripts").join(format!(".dora-build-{}.ps1", safe_slug));
+        if let Err(err) = fs::write(&script_path, script_body.as_bytes()) {
             if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-            return Ok(json!({"ok": false, "message": err}));
+            return Ok(json!({"ok": false, "message": format!("Could not write build helper script: {}", err)}));
         }
+        let queue_path = std::env::temp_dir().join(format!("dora-build-{}-{}.queue", safe_slug, next_id()));
+        let _ = fs::remove_file(&queue_path);
+        let ref_text = if let Some(refresh) = &refresh { refresh.version.clone() } else if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
+        let setup_cwd = effective_root.join("scripts");
+        let cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
+        (cmd, script_path, stage_cleanup, queue_path, setup_cwd, ref_text)
     };
-    if let Err(err) = build_repairs::add_release_source(&build, &source) {
-        let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Could not use the source from the latest release: {err}")}));
-    }
-    build_repairs::add_texture_tables(&build);
-    let safe_slug: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
-    let script_path = effective_root.join("scripts").join(format!(".dora-build-{}.ps1", safe_slug));
-    if let Err(err) = fs::write(&script_path, script_body.as_bytes()) {
-        if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-        return Ok(json!({"ok": false, "message": format!("Could not write build helper script: {}", err)}));
-    }
-    let queue_path = std::env::temp_dir().join(format!("dora-build-{}-{}.queue", safe_slug, next_id()));
-    let _ = fs::remove_file(&queue_path);
-    let ref_text = if let Some(refresh) = &refresh { refresh.version.clone() } else if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
-    let setup_cwd = effective_root.join("scripts");
-    let mut cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
     let child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => {
             let _ = fs::remove_file(&script_path);
             if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-            return Ok(json!({"ok": false, "message": format!("Could not start setup.ps1: {}", err)}));
+            return Ok(json!({"ok": false, "message": format!("Could not start build worker: {}", err)}));
         }
     };
     if let Ok(mut active) = state.build_active.lock() { *active = true; }
@@ -7103,7 +7121,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let app_task = app.clone();
     let name_task = name.clone();
     let slug_task = slug.clone();
-    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} with kit setup.ps1 (PID {})...", name, pid.unwrap_or(0))}));
+    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} (PID {})...", name, pid.unwrap_or(0))}));
     let _ = app.emit("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
     let work_task = work_dir.clone();
     let root_task = root.clone();
@@ -7117,7 +7135,8 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         let _lock = lock;
         let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
         let (mut code, log_text) = monitor_setup_child(app_task.clone(), child).await;
-        if code != 0 && !aborted() {
+        if !cfg!(target_os = "linux") && code != 0 && !aborted() {
+            let build = build_files::BuildFiles::open(&work_task, &slug_task);
             // Two failures have a known fix. The build gets one more try with it.
             let c_code = Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1"));
             let retry = if build_repairs::assembler_line_too_long(&build, &log_text) {
@@ -7156,7 +7175,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             // Setup has just written the build's record.
             let build = build_files::BuildFiles::open(&work_task, &slug_task);
             let runner_written = runner_block.is_none()
-                && kit_runner::write_launcher(&root_task, &build, &name_task).unwrap_or(false);
+                && (cfg!(target_os = "linux") || kit_runner::write_launcher(&root_task, &build, &name_task).unwrap_or(false));
             let mut entry_opt = runner_written.then(|| kit_runner::queue_line(&slug_task));
             if entry_opt.is_none() {
                 if let Ok(queue_text) = fs::read_to_string(&queue_path_task) {

@@ -91,19 +91,9 @@ impl FlightBackend for Runner {
             let proton = crate::linux_setup::proton_path().unwrap_or_else(|| PathBuf::from("proton"));
             let mangohud_dir = plan.runs_dir.join("mangohud");
             let proton_dir = plan.runs_dir.join("proton");
-            let _ = fs::create_dir_all(&mangohud_dir);
-            let _ = fs::create_dir_all(&proton_dir);
-            let inhibit = Path::new("/usr/bin/systemd-inhibit").is_file();
-            let mut command = if inhibit {
-                let mut c = tokio::process::Command::new("/usr/bin/systemd-inhibit");
-                c.args(["--what=sleep:idle", "--who=Meridian", "--why=Freecam benchmark running", "--"]);
-                c.arg(&proton);
-                c
-            } else {
-                tokio::process::Command::new(&proton)
-            };
+            let mut command = tokio::process::Command::new(&proton);
             crate::appimage::as_host_async(&mut command);
-            command.arg("run").arg(to_wine(&self.tool.exe));
+            command.arg("run").arg(std::path::absolute(&self.tool.exe).unwrap_or_else(|_| self.tool.exe.clone()));
             command.env("STEAM_COMPAT_DATA_PATH", &proton_dir);
             command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", crate::linux_setup::steam_root());
             command.env("MANGOHUD", "1");
@@ -149,6 +139,21 @@ impl FlightBackend for Runner {
 
     /// The runner starts the game with exactly this data folder and adds only `settings.ini` to it.
     fn prepare(&self, plan: &freecam::Plan) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam.")?;
+            for path in [&proton, &self.tool.exe] {
+                if !path.is_file() { return Err(format!("Missing Freecam executable {}", path.display())); }
+            }
+            if proton.metadata().map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+                return Err(format!("Proton is not executable at {}", proton.display()));
+            }
+            for dir in ["proton", "mangohud", OUT] {
+                let path = plan.runs_dir.join(dir);
+                fs::create_dir_all(&path).map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+            }
+        }
         let save = plan.save.as_ref().ok_or("The Activity Kit's open-world save was not found, and the game cannot start without a save. Unpack Meridian's ZIP again.")?;
         let data = plan.runs_dir.join(DATA);
         copy_tree(save, &data)?;
@@ -176,6 +181,9 @@ impl FlightBackend for Runner {
     }
 
     fn explain_exit(&self, exit: i32) -> Option<&'static str> {
+        if cfg!(target_os = "linux") && matches!(exit, 1 | 2) {
+            return Some("Proton or the Freecam runner failed. Check the launch log above.");
+        }
         Some(match exit {
             1 => "The flight failed one of the runner's own checks. The reason is in result.json in the run folder.",
             2 => "The runner refused to start the game. The reason is in result.json in the run folder.",

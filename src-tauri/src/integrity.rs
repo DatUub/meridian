@@ -126,8 +126,13 @@ impl AuditReport {
             GateStatus::Fail => format!("FAIL: {}", self.reasons.join("; ")),
             GateStatus::Hold => format!("HOLD: {}", self.holds.join("; ")),
             GateStatus::NaCard => {
-                let card: Vec<&str> = self.holds.iter().map(String::as_str).filter(|line| line.contains("N/A-CARD") || line.contains("card")).collect();
-                if card.is_empty() { format!("N/A-CARD: {}", self.holds.join("; ")) } else { format!("N/A-CARD: {}", card.join("; ")) }
+                let of = |status: GateStatus| self.gates.iter().filter(move |(_, gate)| gate.status == status);
+                let card: Vec<String> = of(GateStatus::NaCard).map(|(id, gate)| format!("{id}: {}", gate.detail)).collect();
+                // One gate outside the card's class makes the verdict N/A-CARD. The gates that still wait for
+                // their evidence are named too, so that this line does not read as "nothing is open".
+                let held: Vec<&str> = of(GateStatus::Hold).map(|(id, _)| *id).collect();
+                let open = if held.is_empty() { String::new() } else { format!("; still on HOLD: {}", held.join(", ")) };
+                format!("N/A-CARD: {}{open}", card.join("; "))
             }
         }
     }
@@ -1768,6 +1773,22 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         let mut holding = gates;
         holding.insert("G1", GateResult::hold("not checked"));
         assert_eq!(summarize(&holding), GateStatus::Hold);
+    }
+
+    #[test]
+    fn a_card_outside_a_gate_does_not_hide_the_gates_that_are_held() {
+        let mut gates = BTreeMap::new();
+        for (id, _) in GATES {
+            gates.insert(id, GateResult::pass("ok"));
+        }
+        gates.insert("G2", GateResult::na_card("not applicable: outside the card class"));
+        let alone = AuditReport::from_gates("runner", gates.clone());
+        assert_eq!((alone.verdict, alone.summary_line().as_str()), (GateStatus::NaCard, "N/A-CARD: G2: not applicable: outside the card class"));
+        gates.insert("G1", GateResult::hold("not checked by offline receipt verifier"));
+        gates.insert("G4", GateResult::hold("not checked by offline receipt verifier"));
+        let held = AuditReport::from_gates("runner", gates);
+        assert_eq!((held.verdict, held.exit_code()), (GateStatus::NaCard, 3));
+        assert_eq!(held.summary_line(), "N/A-CARD: G2: not applicable: outside the card class; still on HOLD: G1, G4");
     }
 
     #[test]

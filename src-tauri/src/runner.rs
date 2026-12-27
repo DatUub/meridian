@@ -111,6 +111,8 @@ impl FlightBackend for Runner {
         Some(freecam::Progress { zone: count("zone"), zones: count("zones"), phase: phase.to_string(), fraction })
     }
 
+    fn stop_line(&self) -> Option<&'static str> { Some("stop") }
+
     fn explain_exit(&self, exit: i32) -> Option<&'static str> {
         Some(match exit {
             1 => "The flight failed one of the runner's own checks. The reason is in result.json in the run folder.",

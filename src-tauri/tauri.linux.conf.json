@@ -8,7 +8,8 @@
     "linux": {
       "appimage": {
         "files": {
-          "/usr/share/doc/meridian/LICENSE": "../LICENSE"
+          "/usr/share/doc/meridian/LICENSE": "../LICENSE",
+          "/usr/bin/runner": "../runner-bundle"
         }
       }
     }

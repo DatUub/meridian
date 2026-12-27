@@ -240,6 +240,7 @@ A receipt of the kit can have more or fewer of these fields.
 | `parity` | `status` and `detail` |
 | `findings` | List of `what` and `evidence` |
 | `closest_values` | Settings the build refused: `key`, `want`, `used` |
+| `cut_logs` | A sentence for each log of the game that was longer than the 16 MB that the check reads, so that only its end was checked. Empty when all of it was read |
 | `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
 
 **Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `elevation_cancelled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.

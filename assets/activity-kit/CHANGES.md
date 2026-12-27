@@ -6,6 +6,15 @@
 - Prepare shaders with the pass environment, including the console, ray tracing switches and restored defaults.
 - Retry black output unchanged. Confirm that the original settings fail and changing only the suspect switch works.
 
+## 27 Dec 2026: a rerun no longer carries the results of an earlier run
+
+- The results folder of a build is used again when the build is run again, and by the PowerShell kit for its second
+  try with a larger shader heap. When the new run stopped early, the results, logs and pictures of the passes that it
+  did not reach stayed from the earlier run, and `fair.json`, `site.json` and the ZIP carried them as this run's. Both
+  kits now remove what an earlier run wrote there when a run starts. The copies of the saves (`data_*`) stay, and the
+  ZIP of the earlier run is not touched. What cannot be removed, such as the log of a game that is still open, stays
+  in the folder and the ZIP, and the kit names it in its output.
+
 ## 26 Dec 2026: QFV starts again (temporary)
 
 - QFV v0.4.0 never finished the first frame of the world with `ASYNC_PIPELINES=0` and ended itself after 30 s. Both kits

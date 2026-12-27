@@ -368,14 +368,30 @@ class KnownRestores(Folder):
 
 
 class Rerun(Folder):
-    def test_an_old_out_of_memory_stop_is_not_kept(self):
+    def test_what_an_earlier_run_wrote_is_not_kept(self):
         run = self.dir / "a-ss"
         run.mkdir()
-        for name in ("OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "fair.json"):
+        for name in ("OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "fair.json", "site.json", "city.frames.csv"):
             (run / name).write_text("{}")
+        # The pictures and the MangoHud logs of a pass go with its result. The copy of the save stays.
+        for folder, file in (("shots_city", "0001.png"), ("mangohud_city", "log.csv"), ("data_city", "save.bin")):
+            (run / folder).mkdir()
+            (run / folder / file).write_text("x")
         with self.assertRaises(SystemExit):  # no passes to run: it ends right after the folder is prepared
             fairkit_mode._execute_suite({}, self.dir, self.dir, self.dir, "a-ss", "", [], dt.datetime.now())
-        self.assertEqual([p.name for p in run.iterdir()], ["fair.json"])
+        self.assertEqual([p.name for p in run.iterdir()], ["data_city"])
+        self.assertTrue((run / "data_city" / "save.bin").is_file())
+
+    @unittest.skipUnless(os.name == "nt", "only Windows keeps an open file from being removed")
+    def test_a_file_that_a_program_has_open_stays_and_is_named(self):
+        run = self.dir / "a-ss"
+        run.mkdir()
+        (run / "fair.json").write_text("{}")
+        with open(run / "city.stdout.log", "w") as held:
+            held.write("x")
+            held.flush()
+            self.assertEqual(fairkit_mode.clear_earlier_results(run, timeout=0.2), ["city.stdout.log"])
+        self.assertEqual([p.name for p in run.iterdir()], ["city.stdout.log"])
 
 
 class Zip(Folder):

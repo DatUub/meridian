@@ -53,10 +53,20 @@ function Reset-BenchAttemptState {
     $script:failFast = $false
     $script:compileRetries = 0
     $script:oom = $null
-    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
-    Get-ChildItem -LiteralPath $out -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'OUT-OF-MEMORY.json' -or $_.Name -like '*.OOM-KILL.txt' } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    # The results folder is used again for the same build, and for the second try with a larger heap: what an
+    # earlier try wrote must not stand in for this run. A pass that is not reached this time kept its old result
+    # (and an old "ran out of memory" its marker), and site.json and the ZIP carried it as this run's.
+    # The save copies (data_*) stay: each pass mirrors its own before it starts.
+    $earlier = {
+        Get-ChildItem -LiteralPath $out -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -or $_.Name -like 'shots_*' }
+    }
+    & $earlier | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # What cannot be removed stays and is packed, such as the log of a game that an earlier try left running.
+    $left = @(& $earlier | ForEach-Object { $_.Name })
+    if ($left.Count -gt 0) {
+        Write-Warning ("{0} file(s) of an earlier run could not be removed from the results folder (a program may still have them open). They stay in this run's folder and ZIP: {1}" -f $left.Count, (($left | Select-Object -First 10) -join ', '))
+    }
 }
 function Pre {
     if ($Preload -and -not $script:oom) {

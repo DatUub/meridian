@@ -107,17 +107,27 @@ pub(crate) struct Flight {
     wait_idle: bool,
     /// Which one of the repeats this is, for its freecam.json.
     series: Value,
-    /// The game's log of the series' warm-up, and whether the shader cache was empty before it: the later flights of
-    /// the series build on it too.
-    warm: Arc<Mutex<Option<(String, Option<bool>)>>>,
+    /// The warm-up of the series: its later flights build on it too.
+    warm: Arc<Mutex<Option<Warm>>>,
     /// The NVIDIA shader heap the flight runs with (`nv_heap::ensure`), None without an NVIDIA GPU.
     nvidia_heap: Option<Value>,
+}
+
+/// The warm-up that a flight is judged with: the game's log of it, whether the shader cache was empty before it,
+/// and the logs of which `log` has only the end.
+#[derive(Clone)]
+struct Warm {
+    log: String,
+    wiped: Option<bool>,
+    cut: Vec<String>,
 }
 
 /// What one flight left behind.
 struct Flown {
     report: Option<freecam::Report>,
     log: String,
+    /// The logs of which `log` has only the end.
+    cut: Vec<String>,
     /// What the backend's exit code means, when it is not 0.
     exit_note: Option<&'static str>,
     /// What the memory watchdog said when it stopped the game.
@@ -328,15 +338,19 @@ impl Flight {
         let closest = match &warmup {
             Some(flown) => freecam::closest_values(&flown.log),
             // A flight of a series flies with what its first flight found, so that all of them are the same run.
-            None => self.warm.lock().ok().and_then(|kept| kept.clone()).filter(|_| self.series.is_object()).map(|(log, _)| log)
+            None => self.warm.lock().ok().and_then(|kept| kept.clone()).filter(|_| self.series.is_object()).map(|warm| (warm.log, Vec::new()))
                 .or_else(|| {
                     let files = freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)?;
-                    let log = files.iter().filter_map(|file| audit::read_log_tail(file, LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
-                    (!log.trim().is_empty()).then_some(log)
+                    let text = files.iter().filter_map(|file| audit::read_log_tail(file, LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
+                    (!text.trim().is_empty()).then(|| (text, cut_logs(&files)))
                 })
                 // Flights from before Meridian chose the console ran as a Series X.
-                .filter(|log| audit::other_console(log, console.id()).is_none())
-                .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
+                .filter(|(text, _)| audit::other_console(text, console.id()).is_none())
+                .map(|(text, cut)| {
+                    // A build says at the start of its log which values it does not offer.
+                    for note in cut_notes("Earlier warm-up", &cut) { log(&*self.sink, "stderr", format!("Freecam: {note}")); }
+                    freecam::closest_values(&text)
+                }).unwrap_or_default(),
         };
         if !closest.is_empty() {
             let profile = freecam::read_profile_settings(&self.fair_dir)
@@ -565,11 +579,12 @@ impl Flight {
         let backend = self.backend.clone();
         let read = tokio::task::spawn_blocking(move || backend.read(&runs_dir, exit, exit_note)).await.map_err(|err| err.to_string())?;
         let mut flown = read.map(|landed| {
-            Flown { report: Some(landed.report), log: landed.log, exit_note: landed.exit_note, guard_stop: None, closest: Vec::new() }
+            Flown { report: Some(landed.report), log: landed.log, cut: landed.cut, exit_note: landed.exit_note, guard_stop: None, closest: Vec::new() }
         }).unwrap_or_else(|err| {
             if !self.aborted() { log(&*self.sink, "stderr", format!("Freecam: {}", err)); }
-            Flown { report: None, log: String::new(), exit_note, guard_stop: None, closest: Vec::new() }
+            Flown { report: None, log: String::new(), cut: Vec::new(), exit_note, guard_stop: None, closest: Vec::new() }
         });
+        for note in cut_notes(&format!("{which} flight"), &flown.cut) { log(&*self.sink, "stderr", format!("Freecam: {note}")); }
         flown.guard_stop = guard_stop.lock().ok().and_then(|mut said| said.take());
         Ok(flown)
     }
@@ -591,7 +606,7 @@ impl Flight {
         // A flight of a series without its own warm-up builds on the one before it.
         let warm = match warmup {
             Some(flown) => {
-                let warm = Some((flown.log.clone(), wiped));
+                let warm = Some(Warm { log: flown.log.clone(), wiped, cut: flown.cut.clone() });
                 if let Ok(mut kept) = self.warm.lock() { *kept = warm.clone(); }
                 warm
             }
@@ -634,14 +649,14 @@ impl Flight {
             for value in &measured.closest { expect.insert(value.key.clone(), value.used.clone()); }
             summary["closest_values"] = json!(measured.closest);
             let mut checked = audit::audit(&audit::Input {
-                cold_log: warm.as_ref().map(|(log, _)| log.as_str()).unwrap_or(""),
+                cold_log: warm.as_ref().map(|warm| warm.log.as_str()).unwrap_or(""),
                 measured_log: &measured.log,
                 console: console.id(),
                 expect: &expect,
                 cuts: &audit::parse_cuts(&cuts),
                 fps_cap: self.fps_cap,
                 frames: report.map(|r| r.frames).unwrap_or(0),
-                cold_cache_wiped: warm.as_ref().and_then(|(_, wiped)| *wiped),
+                cold_cache_wiped: warm.as_ref().and_then(|warm| warm.wiped),
                 frame_generation_off: crate::quality::frame_generation_off(&summary["quality"]),
                 completed: report.is_some_and(|r| r.complete()),
             });
@@ -654,14 +669,19 @@ impl Flight {
             if let Some(note) = freecam::qfv_note(&self.victory_env) {
                 checked.findings.push(audit::Finding { what: note.into(), evidence: String::new() });
             }
+            // The gates saw only the end of a long log. They stay as they are, and so do the findings: the fair.json
+            // of a flight repeats those, and the rules for a kit run hold on each one. The logs get a list of their own.
+            let cut: Vec<String> = warm.iter().flat_map(|warm| cut_notes("Warm-up flight", &warm.cut))
+                .chain(cut_notes("Measured flight", &measured.cut)).collect();
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
             let run_dir = flight.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let mut receipt = checked.to_json(&run_dir, &memguard::utc_now_rfc3339(), run_status);
             receipt["closest_values"] = json!(measured.closest);
             receipt["comparable"] = summary["comparable"].clone();
             receipt["rules"] = self.switches["rules"].clone();
+            receipt["cut_logs"] = json!(cut);
             summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
-                "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>()});
+                "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>(), "cut_logs": cut});
             self.write_json(&flight.join("gate_receipt.json"), &receipt);
         }
         summary["hardware"] = json!(run_hardware(&read_state()));
@@ -799,6 +819,18 @@ pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, sl
     if let Err(message) = may_start(pid, active) { return refuse(message.to_string()); }
     if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
     launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, (repeats, wait_idle), None, false).await
+}
+
+/// The names of the logs that are longer than what is read of them.
+pub(crate) fn cut_logs(files: &[PathBuf]) -> Vec<String> {
+    files.iter().filter(|file| fs::metadata(file).is_ok_and(|meta| meta.len() > LOG_TAIL_BYTES))
+        .filter_map(|file| Some(file.file_name()?.to_string_lossy().into_owned())).collect()
+}
+
+/// Says of each of these logs that only its end was read. `which`: "Warm-up flight", "Measured flight".
+fn cut_notes(which: &str, cut: &[String]) -> Vec<String> {
+    cut.iter().map(|name| format!("{which}: only the last {} MB of {name} was read, as the file is longer. What the build printed before that was not checked.",
+        LOG_TAIL_BYTES >> 20)).collect()
 }
 
 /// Starts a queued freecam flight with the default console settings, 240 fps cap and warm-up.
@@ -999,7 +1031,7 @@ mod tests {
         fn read(&self, _: &Path, _: i32, exit_note: Option<&'static str>) -> Result<Landed, String> {
             let pass = |index| freecam::Pass { index, name: String::new(), status: "complete".into(), fps: Some(60.0), low1: None, p50_ms: None,
                 p95_ms: None, p99_ms: None, frames: 10, disturbances: Vec::new() };
-            Ok(Landed { exit_note, log: String::new(), report: freecam::Report { virage_version: None, zones: 6, status: "complete".into(), reason: None,
+            Ok(Landed { exit_note, log: String::new(), cut: Vec::new(), report: freecam::Report { virage_version: None, zones: 6, status: "complete".into(), reason: None,
                 failure_code: None, game_exit_code: None, track_sha256: None, passes: (1..=6).map(pass).collect(), fps: Some(60.0), low1: None,
                 p50_ms: None, p95_ms: None, p99_ms: None, frames: 60, defender_samples: 0, froze: false } })
         }
@@ -1058,6 +1090,71 @@ mod tests {
         assert!(flight.job_pid.lock().unwrap().is_none(), "no game runs yet");
         flight.release();
         assert_eq!(*flight.job_status.lock().unwrap(), json!({}));
+    }
+
+    /// A build whose printed output is longer than what is read of it.
+    struct Long(Pretend);
+
+    impl FlightBackend for Long {
+        fn program(&self) -> &'static str { self.0.program() }
+        fn tool(&self) -> &freecam::Tool { self.0.tool() }
+        fn command(&self, plan: &freecam::Plan) -> tokio::process::Command { self.0.command(plan) }
+        fn progress(&self, line: &str) -> Option<freecam::Progress> { self.0.progress(line) }
+        fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> { self.0.live_log(runs_dir) }
+        fn describe(&self, summary: &mut Value) { self.0.describe(summary) }
+        fn explain_exit(&self, exit: i32) -> Option<&'static str> { self.0.explain_exit(exit) }
+        fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String> {
+            self.0.read(runs_dir, exit, exit_note).map(|landed| Landed { cut: vec!["game-stdout.txt".to_string()], ..landed })
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_is_read_only_at_its_end_is_named_in_the_run_log_and_the_receipt() {
+        let dir = build_repairs::ScratchFolder::new("cut-log").unwrap();
+        let (runs, sink) = (Runs::new(dir.0.join("runs")), Arc::new(Heard::default()));
+        let mut flight = flight(&dir.0, sink.clone(), Arc::new(Long(Pretend { tool: tool(), line: "echo zone 6/6" })));
+        flight.lock = runs.acquire().ok();
+        let begun = flight.begin(&runs, Console::S);
+        let id = begun.run_id().to_string();
+        assert!(tokio::runtime::Runtime::new().unwrap().block_on(flight.run(&runs, vec![Console::S], Some(begun))));
+        let note = "Measured flight: only the last 16 MB of game-stdout.txt was read, as the file is longer. What the build printed before that was not checked.";
+        assert!(sink.0.lock().unwrap().iter().any(|(event, data)| event == "run:log" && data["line"] == format!("Freecam: {note}")));
+        let read = |file: &str| serde_json::from_str::<Value>(&fs::read_to_string(dir.0.join("freecam").join(&id).join(file)).unwrap()).unwrap();
+        assert_eq!((&read("gate_receipt.json")["cut_logs"], &read("freecam.json")["check"]["cut_logs"]), (&json!([note]), &json!([note])));
+    }
+
+    #[test]
+    fn a_log_read_only_at_its_end_changes_no_gate_and_follows_the_warm_up_through_a_series() {
+        let dir = build_repairs::ScratchFolder::new("cut-series").unwrap();
+        let mut flight = flight(&dir.0, Arc::new(Heard::default()), Arc::new(Pretend { tool: tool(), line: "echo" }));
+        flight.series = json!({"id": "a", "index": 1, "count": 2});
+        let flown = |cut: &[&str]| {
+            let landed = flight.backend.read(Path::new(""), 0, None).unwrap();
+            Flown { report: Some(landed.report), log: "readback #1: frame_rate=60\n".into(), cut: cut.iter().map(|name| name.to_string()).collect(),
+                exit_note: None, guard_stop: None, closest: Vec::new() }
+        };
+        let save = |name: &str, warmup: Option<&Flown>, measured: &Flown| {
+            let folder = dir.0.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            flight.save(&Console::S, &folder, "2026-12-27T10:00:00Z", warmup, Some(measured), Some(true));
+            let read = |file: &str| serde_json::from_str::<Value>(&fs::read_to_string(folder.join(file)).unwrap()).unwrap();
+            (read("gate_receipt.json"), read("freecam.json"))
+        };
+        let (whole, _) = save("whole", Some(&flown(&[])), &flown(&[]));
+        let (first, summary) = save("first", Some(&flown(&["game-stdout.txt"])), &flown(&["game-stdout.txt", "game-stderr.txt"]));
+        // The second flight of a series has no warm-up of its own: it is judged with the first one's.
+        let (second, _) = save("second", None, &flown(&[]));
+
+        assert_eq!(whole["cut_logs"], json!([]));
+        let named: Vec<&str> = first["cut_logs"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert_eq!(named.len(), 3, "{named:?}");
+        assert!(named[0].starts_with("Warm-up flight: only the last 16 MB of game-stdout.txt was read"), "{named:?}");
+        assert!(named[2].starts_with("Measured flight: only the last 16 MB of game-stderr.txt was read"), "{named:?}");
+        assert_eq!(second["cut_logs"], json!([named[0]]));
+        assert_eq!(summary["check"]["cut_logs"], first["cut_logs"]);
+        // No verdict follows from it, and it is no finding.
+        for part in ["overall", "gates", "parity", "findings", "manualReviewRequired"] { assert_eq!(first[part], whole[part], "{part}"); }
     }
 
     #[cfg(windows)]

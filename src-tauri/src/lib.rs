@@ -8511,7 +8511,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn an_old_out_of_memory_stop_is_not_kept_for_the_next_kit_run() {
+    fn what_an_earlier_try_wrote_is_not_kept_for_the_next_kit_run() {
         let tmp = TestDir::new("old-oom");
         let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/run_bench.ps1")).unwrap().replace("\r\n", "\n");
         let start = bundled.find("function Reset-BenchAttemptState").unwrap();
@@ -8519,9 +8519,18 @@ mod tests {
         // Brackets in the folder name are wildcards to PowerShell.
         let out = tmp.path().join("larp [1]-ss");
         fs::create_dir_all(&out).unwrap();
-        for name in ["OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "prologue-warm.json", "fair.json"] {
+        for name in ["OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "prologue-warm.json", "fair.json", "site.json", "city.frames.csv"] {
             fs::write(out.join(name), "{}").unwrap();
         }
+        // Pictures of a pass go with its result. The copy of the save stays: each pass mirrors its own.
+        for (folder, file) in [("shots_city", "0001.png"), ("data_city", "save.bin")] {
+            fs::create_dir_all(out.join(folder)).unwrap();
+            fs::write(out.join(folder).join(file), "x").unwrap();
+        }
+        // A file that a program still has open cannot be removed: it stays, and the kit says so.
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::write(out.join("city.stdout.log"), "x").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(out.join("city.stdout.log")).unwrap();
         let script = tmp.path().join("reset.ps1");
         fs::write(&script, format!(
             "param($out)\n$ErrorActionPreference = 'Stop'\n$restored = [System.Collections.Generic.List[string]]::new()\n\
@@ -8531,7 +8540,12 @@ mod tests {
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         let mut left: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["fair.json", "prologue-warm.json"]);
+        drop(held);
+        assert_eq!(left, ["city.stdout.log", "data_city"]);
+        assert!(out.join("data_city").join("save.bin").is_file());
+        // PowerShell breaks a long warning into lines of its own width: the words are compared without the breaks.
+        let said: String = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr)).split_whitespace().collect();
+        assert!(said.contains("1file(s)ofanearlierruncouldnotberemoved") && said.contains("city.stdout.log"), "{said}");
     }
 
     /// QFV's temporary workaround. The kit records it like a switch that a crash search gave back.
@@ -8554,7 +8568,7 @@ mod tests {
              $value = @(Get-FairEnv $prefixes 'series-s' -Restore @($restored) | Where-Object {{ $_ -like 'VICTORY_ASYNC_PIPELINES=*' }})\n\
              \"$($row[0]) $($restores.Count) $value $($restores.why)\" }}\n")).unwrap();
         let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script).arg(kit.join("fair/fair.ps1")).arg(tmp.path()).output().unwrap();
+            .arg(&script).arg(kit.join("fair/fair.ps1")).arg(tmp.path().join("results")).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         let said = String::from_utf8_lossy(&done.stdout).replace("\r\n", "\n");
         let why = "temporary workaround: QFV freezes at the start of the world with it";

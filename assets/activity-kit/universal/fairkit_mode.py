@@ -832,6 +832,21 @@ def remove_path_retry(path: Path, timeout: float = 30.0):
             time.sleep(0.5)
 
 
+def clear_earlier_results(run_dir: Path, timeout: float = 5.0) -> list:
+    """Removes what an earlier run wrote into this results folder: every file, and the folders with the pictures
+    and the MangoHud logs of a pass. The copies of the saves (data_*) stay: each pass mirrors its own before it
+    starts. Returns the names of what could not be removed."""
+    left = []
+    for path in sorted(run_dir.iterdir()):
+        if path.is_dir() and not path.name.startswith(("shots_", "mangohud_")):
+            continue
+        try:
+            remove_path_retry(path, timeout)
+        except OSError:
+            left.append(path.name)
+    return left
+
+
 def snapshot(package_dir: Path):
     items = []
     if not package_dir.is_dir():
@@ -1600,9 +1615,15 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
                    launch=None, builds_dir: str = "", build: str = ""):
     run_dir = results_root / name
     run_dir.mkdir(parents=True, exist_ok=True)
-    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
-    for stale in (run_dir / "OUT-OF-MEMORY.json", *run_dir.glob("*.OOM-KILL.txt")):
-        remove_path_retry(stale)
+    # The results folder is used again for the same build: what an earlier run wrote must not stand in for this one.
+    # A pass that is not reached this time kept its old result (and an old "ran out of memory" its marker), and
+    # fair.json, site.json and the ZIP carried it as this run's.
+    left = clear_earlier_results(run_dir)
+    # What cannot be removed stays and is packed.
+    stale = (f"WARNING: {len(left)} file(s) of an earlier run could not be removed from the results folder (a program "
+             f"may still have them open). They stay in this run's folder and ZIP: {', '.join(left[:10])}") if left else ""
+    if stale:
+        print(f"[{name}] {stale}")
     code = (code or "").strip().upper()
     log_path = results_root / f"{name}.log"
     started_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1620,6 +1641,8 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
         print(f"[{name}] {log_lines[0]}")
     else:
         log_lines = [f"{started.strftime('%H:%M:%S')} START {name} (console {console or 'from the launcher'})"]
+    if stale:
+        log_lines.append(stale)
     if not entries:
         raise SystemExit("no enabled runs in config")
     summaries = {}

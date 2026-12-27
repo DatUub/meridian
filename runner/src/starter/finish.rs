@@ -291,6 +291,7 @@ impl Run<'_> {
                 rows.without_time,
                 rows.others
             ));
+            rows.na_note().iter().for_each(|n| (self.job.note)(n));
         }
 
         let mut pooled_ranges: Vec<(i64, i64)> = vec![];
@@ -416,6 +417,7 @@ impl Run<'_> {
             rows.without_time,
             rows.others
         ));
+        rows.na_note().iter().for_each(|n| (self.job.note)(n));
         let s = frames::stats(&rows.rows, from, to)?;
         (self.job.note)(&format!(
             "route: {} frames in {:.2} s, {:.1} fps, 1 % low {:.1} fps, p50 {:.2} ms, p99 {:.2} \

@@ -259,7 +259,9 @@ pub(crate) fn run_with_timeout_for(mut command: Command, timeout: Duration) -> O
 }
 
 fn probe_gpu(meta: &mut HwMeta) {
-    let path = match nvidia_smi_path() {
+    // On Linux the tool has no ".exe" and is found through PATH, as for the parts of the PC.
+    let found = if cfg!(target_os = "linux") { Some(PathBuf::from("nvidia-smi")) } else { nvidia_smi_path() };
+    let path = match found {
         Some(path) => path,
         None => return,
     };
@@ -280,7 +282,18 @@ fn probe_gpu(meta: &mut HwMeta) {
     }
 }
 
+/// The maker and the model of the PC, as the Linux kernel has them from the firmware in files that every user may
+/// read. The memory modules are told to root only, so they stay unknown there.
+fn dmi_system(folder: &Path) -> (Option<String>, Option<String>) {
+    let field = |name: &str| std::fs::read_to_string(folder.join(name)).ok().and_then(|text| clean_system_field(&text));
+    (field("sys_vendor"), field("product_name"))
+}
+
 fn probe_system(meta: &mut HwMeta) {
+    if cfg!(target_os = "linux") {
+        (meta.system_manufacturer, meta.system_model) = dmi_system(Path::new("/sys/class/dmi/id"));
+        return;
+    }
     let mut command = hidden_command(Path::new("powershell.exe"));
     command
         .arg("-NoProfile")
@@ -390,6 +403,20 @@ pub fn power_label(meta: &HwMeta) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pc_is_named_from_the_files_of_the_linux_kernel() {
+        let folder = env::temp_dir().join(format!("meridian-dmi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(dmi_system(&folder), (None, None), "a PC without these files has no name");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("sys_vendor"), "Micro-Star International Co., Ltd.\n").unwrap();
+        std::fs::write(folder.join("product_name"), "To Be Filled By O.E.M.\n").unwrap();
+        assert_eq!(dmi_system(&folder), (Some("Micro-Star International Co., Ltd.".to_string()), None));
+        std::fs::write(folder.join("product_name"), "MS-7E12\n").unwrap();
+        assert_eq!(dmi_system(&folder).1.as_deref(), Some("MS-7E12"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn parses_normal_csv_line() {

@@ -1540,6 +1540,21 @@ fn own_account() -> Option<String> {
         .or_else(|| std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
 }
 
+/// Makes the account that runs it the owner of a folder and of all in it. takeown takes only the letter for
+/// "yes" of the language of this Windows, and refuses another one before it does anything: a German Windows wants
+/// J and says "invalid syntax" to Y. So after a refused Y the letter is asked from choice.exe, which prints the two
+/// of this Windows as "[J,N]?". `$LASTEXITCODE` is that of takeown, not that of the question.
+const TAKE_OWNERSHIP_PS: &str = r#"function Take-Ownership([string]$p) {
+    takeown /F $p /R /D Y 2>&1 | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $yes = if ((cmd /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+        if ($yes -ne 'Y') { takeown /F $p /R /D $yes 2>&1 | Out-Null; $code = $LASTEXITCODE }
+    }
+    $global:LASTEXITCODE = $code
+}
+"#;
+
 /// The inline PowerShell script the non-elevated reset runs: takeown without /A (only when
 /// the process is already elevated, so a non-elevated call stays quiet) plus an explicit
 /// full-control grant to this process's account. takeown /A hands ownership to the
@@ -1554,7 +1569,8 @@ fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> Str
         .collect();
     if existing.is_empty() { return String::new(); }
     format!(
-        "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ takeown /F $p /R /D Y 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        "{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        TAKE_OWNERSHIP_PS,
         existing.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1721,7 +1737,8 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
         .collect();
     format!(
-        "foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    takeown /F $p /R /D Y 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        "{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        TAKE_OWNERSHIP_PS,
         quoted.join(","),
         elevated_repair_grant_line(account)
     )
@@ -4041,6 +4058,25 @@ fn normalize_build_entry(entry: &str) -> (String, String) {
     (url, reference)
 }
 
+/// A new item of the run queue. Its shader heap is the one that was chosen for this build before, from the build's
+/// record. An explicit `null` says "Default was chosen" and hid that record: a build that was added again ran with
+/// the default heap, although its record still had the 2048 MB.
+fn new_queue_item(project: &Value, slug: &str, name: &str, revision: &str, kit: &str, source: &str, exe_path: &str) -> Value {
+    json!({
+        "id": next_id(),
+        "slug": slug,
+        "name": name,
+        "revision": revision,
+        "test_kit": kit,
+        "source": source,
+        "exe_path": exe_path,
+        "paused": false,
+        "status": "queued",
+        "last_result": "",
+        "nvidia_heap_mb": resolve_build_config(project, &json!({}), slug).nvidia_heap_mb,
+    })
+}
+
 #[tauri::command]
 fn add_builds_batch(text: String) -> Result<Value, String> {
     let _change = changing_state();
@@ -4074,19 +4110,7 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
             let revision = if reference.is_empty() { "latest" } else { &reference };
             remember_added_build(project, &slug, &name, &url, revision);
-            let item = json!({
-                "id": next_id(),
-                "slug": slug,
-                "name": name,
-                "revision": revision,
-                "test_kit": kit,
-                "source": url,
-                "exe_path": "",
-                "paused": false,
-                "status": "queued",
-                "last_result": "",
-                "nvidia_heap_mb": null,
-            });
+            let item = new_queue_item(project, &slug, &name, revision, &kit, &url, "");
             if let Some(queue) = project["run_queue"].as_array_mut() {
                 queue.push(item);
                 added += 1;
@@ -4148,12 +4172,7 @@ fn import_local_build(path: String) -> Result<Value, String> {
     let msg = format!("Local build registered: {}", slug);
     let proj = active_project(&st);
     let kit = normalize_kit(proj.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
-    let item = json!({
-        "id": next_id(), "slug": slug, "name": name, "revision": "local",
-        "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
-        "paused": false, "status": "queued", "last_result": "",
-        "nvidia_heap_mb": null
-    });
+    let item = new_queue_item(proj, &slug, &name, "local", &kit, "", &exe.to_string_lossy());
     let idx2 = active_index(&st);
     if let Some(queue) = st["projects"][idx2]["run_queue"].as_array_mut() {
         queue.push(item);
@@ -4603,7 +4622,17 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
     $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
     $tools = [ordered]@{
-        takeown = { takeown.exe /F $folder /R /A /D Y }
+        takeown = {
+            takeown.exe /F $folder /R /A /D Y
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+                # A Windows in another language takes only its own letter for "yes", and refuses Y before it does
+                # anything. choice.exe prints the two letters of this Windows, as in "[J,N]?".
+                $yes = if ((cmd.exe /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+                if ($yes -ne 'Y') { takeown.exe /F $folder /R /A /D $yes; $code = $LASTEXITCODE }
+            }
+            $global:LASTEXITCODE = $code
+        }
         icacls  = { icacls.exe $folder /reset /T /C /Q }
     }
     foreach ($folder in $Paths) {
@@ -4634,8 +4663,11 @@ fn marker_block<'a>(text: &'a str, role: &str) -> Option<&'a str> {
 }
 
 fn text_has_permission_reset(text: &str) -> bool {
+    // The function has to be the one of this version. A script that an older Meridian patched keeps the function of
+    // that time, and it is replaced like an older patch.
+    let text = &text.replace("\r\n", "\n");
     let function_ok = marker_block(text, "function")
-        .map(|block| block.contains("function Reset-KitPermissions"))
+        .map(|block| block.contains(RESET_KIT_PERMISSIONS_PS))
         .unwrap_or(false);
     let pre_ok = marker_block(text, "pre")
         .map(|block| block.contains("Reset-KitPermissions $doraResetPaths"))
@@ -4667,14 +4699,13 @@ fn strip_reset_blocks(text: &str) -> String {
             }
             continue;
         }
-        if trimmed.starts_with(PERM_RESET_V3_BEGIN) {
+        let known = [(PERM_RESET_V3_BEGIN, PERM_RESET_V3_END), (PERM_RESET_V2_BEGIN, PERM_RESET_V2_END)];
+        if let Some((_, end)) = known.into_iter().find(|(begin, _)| trimmed.starts_with(begin)) {
+            // The patch puts an empty line before its function. It goes with the function, or every new patch
+            // would leave one more of them in the script.
+            if trimmed.ends_with(" function") && out.ends_with("\n\n") { out.pop(); }
             skipping = true;
-            end_marker = PERM_RESET_V3_END.to_string();
-            continue;
-        }
-        if trimmed.starts_with(PERM_RESET_V2_BEGIN) {
-            skipping = true;
-            end_marker = PERM_RESET_V2_END.to_string();
+            end_marker = end.to_string();
             continue;
         }
         out.push_str(segment);
@@ -7001,19 +7032,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     }
     let exe_path = card.get("path").and_then(|v| v.as_str())
         .filter(|p| Path::new(p).is_file()).unwrap_or("").to_string();
-    let item = json!({
-        "id": next_id(),
-        "slug": slug,
-        "name": name,
-        "revision": revision,
-        "test_kit": kit,
-        "source": "",
-        "exe_path": exe_path,
-        "paused": false,
-        "status": "queued",
-        "last_result": "",
-        "nvidia_heap_mb": resolve_build_config(&project, &json!({}), &slug).nvidia_heap_mb,
-    });
+    let item = new_queue_item(&project, &slug, &name, &revision, &kit, "", &exe_path);
     if !st["projects"][idx].get("run_queue").map(|v| v.is_array()).unwrap_or(false) {
         st["projects"][idx]["run_queue"] = json!([]);
     }
@@ -9005,6 +9024,74 @@ mod tests {
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
     }
 
+    /// Runs a script in Windows PowerShell with stand-ins for takeown, choice and icacls. This takeown takes only
+    /// `wanted` as the letter for "yes", and choice prints `printed` as the letter of this Windows. Gives back the
+    /// calls of takeown and icacls, and what the script wrote, without the line ends that PowerShell wraps it with.
+    #[cfg(windows)]
+    fn with_a_takeown_that_wants(wanted: char, printed: char, name: &str, script: &str) -> (Vec<String>, String) {
+        use std::process::Command as TestCommand;
+        let dir = TestDir::new(&format!("takeown-{name}-{wanted}{printed}"));
+        let calls = dir.path().join("calls.txt");
+        let note = |tool: &str| format!("Add-Content -LiteralPath '{}' ('{tool} ' + ($args -join ' '))", calls.display());
+        let stand_ins = format!(
+            "function takeown {{ {}; $global:LASTEXITCODE = if ($args[-1] -eq '{wanted}') {{ 0 }} else {{ 1 }} }}\n\
+             function cmd {{ $global:LASTEXITCODE = 255; '[{printed},N]?' }}\n\
+             function icacls {{ {}; $global:LASTEXITCODE = 0 }}\n\
+             Set-Alias takeown.exe takeown; Set-Alias cmd.exe cmd; Set-Alias icacls.exe icacls\n",
+            note("takeown"), note("icacls")
+        );
+        let file = dir.path().join("script.ps1");
+        fs::write(&file, format!("{stand_ins}{script}\n")).expect("write the script");
+        let output = TestCommand::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file)
+            .output().expect("run Windows PowerShell");
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let calls = fs::read_to_string(&calls).unwrap_or_default().lines().map(str::to_string).collect();
+        (calls, said.replace("\r\n", "").replace('\n', ""))
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_owner_is_taken_with_the_letter_for_yes_of_this_windows() {
+        let dir = TestDir::new("takeown-folder");
+        let folder = dir.path().display().to_string();
+        let repair = elevated_repair_script(&[dir.path().to_path_buf()], Some(r"DESKTOP\tester"));
+        // The function that Meridian adds to the kit's script, without the line that ends it for a user who is no
+        // administrator.
+        let gate = "    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }\n";
+        assert!(RESET_KIT_PERMISSIONS_PS.contains(gate));
+        let kit = format!("{}\nReset-KitPermissions @('{folder}')", RESET_KIT_PERMISSIONS_PS.replace(gate, ""));
+
+        // A German Windows: Y is refused, choice names J, and with J the owner is taken.
+        let (calls, said) = with_a_takeown_that_wants('J', 'J', "repair", &repair);
+        assert_eq!(calls, [
+            format!("takeown /F {folder} /R /D Y"), format!("takeown /F {folder} /R /D J"),
+            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /Q"),
+        ], "{said}");
+        assert!(!said.contains("takeown failed"), "{said}");
+        let (calls, said) = with_a_takeown_that_wants('J', 'J', "kit", &kit);
+        assert_eq!(calls, [
+            format!("takeown /F {folder} /R /A /D Y"), format!("takeown /F {folder} /R /A /D J"),
+            format!("icacls {folder} /reset /T /C /Q"),
+        ], "{said}");
+        assert!(!said.contains("did not work"), "{said}");
+
+        // An English Windows takes Y, and nothing more is asked.
+        for (name, script) in [("repair", &repair), ("kit", &kit)] {
+            let (calls, said) = with_a_takeown_that_wants('Y', 'Y', name, script);
+            assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+            assert!(!said.contains("takeown failed") && !said.contains("did not work"), "{said}");
+        }
+
+        // A takeown that fails for a reason of its own is not run again, and the warning has its exit code, not
+        // that of the question for the letter.
+        let (calls, said) = with_a_takeown_that_wants('Q', 'Y', "repair", &repair);
+        assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+        assert!(said.contains(&format!("takeown failed for {folder} (exit 1)")), "{said}");
+        let (calls, said) = with_a_takeown_that_wants('Q', 'Y', "kit", &kit);
+        assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+        assert!(said.contains(&format!("Permission reset: takeown on {folder} did not work (exit code 1)")), "{said}");
+    }
+
     #[test]
     fn a_data_folder_from_before_the_new_name_stays_in_use() {
         let tmp = TestDir::new("own-folder");
@@ -9782,6 +9869,24 @@ mod tests {
     }
 
     #[test]
+    fn a_script_that_an_older_meridian_patched_gets_the_reset_of_this_version() {
+        let patched = patch_start_bench_text(&unpatched_start_bench()).expect("patch Start-Bench.ps1");
+        // The function as it was before it asked for the letter: takeown with Y only.
+        let from = RESET_KIT_PERMISSIONS_PS.find("        takeown = {").expect("the takeown step");
+        let to = RESET_KIT_PERMISSIONS_PS.find("        icacls  = {").expect("the icacls step");
+        let older_function = format!(
+            "{}        takeown = {{ takeown.exe /F $folder /R /A /D Y }}\n{}",
+            &RESET_KIT_PERMISSIONS_PS[..from], &RESET_KIT_PERMISSIONS_PS[to..]
+        );
+        let older = patched.replace(RESET_KIT_PERMISSIONS_PS, &older_function);
+        assert_ne!(older, patched);
+        assert!(!text_has_permission_reset(&older), "the function of an older version is not this version's patch");
+        assert_eq!(patch_start_bench_text(&older).expect("patch it again"), patched);
+        // The same script with the line ends of Windows is the same patch.
+        assert!(text_has_permission_reset(&patched.replace("\r\n", "\n").replace('\n', "\r\n")));
+    }
+
+    #[test]
     fn telemetry_root_setting_and_legacy_project_keys_are_stripped_on_save() {
         let mut state = json!({
             "active": 0,
@@ -10248,6 +10353,23 @@ exit 0
             Some(1024),
             "registry value is used when a legacy queue item lacks the field"
         );
+    }
+
+    #[test]
+    fn a_build_that_is_added_again_keeps_the_heap_that_was_chosen_for_it() {
+        let project = json!({"run_queue": [], "build_registry": {"alpha": {"slug": "alpha", "nvidia_heap_mb": 2048}}});
+        let item = new_queue_item(&project, "alpha", "Alpha", "latest", "kit3", "https://example.test/alpha", "");
+        assert_eq!(item["nvidia_heap_mb"], json!(2048));
+        assert_eq!(resolve_build_config(&project, &item, "alpha").nvidia_heap_mb, Some(2048));
+        // As the item was made before: its explicit null hid the build's record.
+        let mut hidden = item.clone();
+        hidden["nvidia_heap_mb"] = Value::Null;
+        assert_eq!(resolve_build_config(&project, &hidden, "alpha").nvidia_heap_mb, None);
+
+        // A build without a record starts with the default heap, and a Default that was chosen stays one.
+        assert_eq!(new_queue_item(&project, "beta", "Beta", "latest", "kit3", "", "")["nvidia_heap_mb"], Value::Null);
+        let chosen = json!({"build_registry": {"alpha": {"nvidia_heap_mb": null}}, "bench_profile": {"nvidia_heap_mb": 1024}});
+        assert_eq!(new_queue_item(&chosen, "alpha", "Alpha", "latest", "kit3", "", "")["nvidia_heap_mb"], Value::Null);
     }
 
     #[test]

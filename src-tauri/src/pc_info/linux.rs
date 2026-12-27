@@ -82,7 +82,8 @@ fn inventory(cpuinfo: &str, meminfo: &str, release: &str, pci: &str, smi: Option
         cores: cores.len() as u32,
         gpus: real_gpus_first(gpus, smi.as_deref()),
         nvidia_smi: smi,
-        ram_gb: kib / 1048576.0,
+        // One place, as on Windows: the kernel keeps a part of the memory, and 31.261749267578125 is no size to show.
+        ram_gb: (kib / 1048576.0 * 10.0).round() / 10.0,
         windows: os.into(),
         ..Base::default()
     }
@@ -116,6 +117,7 @@ fn linux_hardware_without_a_saved_run() {
     assert_eq!(spec_of(&data)["OS Name"], "Linux Mint 22.3");
     assert_eq!(spec_of(&data)["GPU Memory (MB)"], 8192.0);
     assert_eq!(data.ram_gb, 32.0);
+    assert_eq!(inventory("", "MemTotal: 32780000 kB", "", "", None).ram_gb, 31.3);
     let amd = inventory("", "", "", "03:00.0 3D controller: AMD Radeon", None);
     assert_eq!(spec_of(&amd)["GPU Model"], "AMD Radeon");
 }

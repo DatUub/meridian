@@ -195,6 +195,17 @@ class LinuxRun(Folder):
         self.assertEqual((summary["median_ms"], summary["longest_ms"]), (16.0, 16.0))
         self.assertNotIn("MsBetweenPresents", target.read_text())
 
+    def test_the_kits_own_presentmon_comes_before_frameview(self):
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(fairkit_mode.sys, "platform", "win32"):
+            root = pathlib.Path(temp) / "universal"
+            (root.parent / "tools").mkdir(parents=True)
+            own = root.parent / "tools" / "PresentMon.exe"
+            own.write_bytes(b"")
+            # FrameView is installed too: every other path is a file as well.
+            with mock.patch.object(pathlib.Path, "is_file", lambda path: path == own or "FrameView" in str(path)):
+                self.assertEqual(fairkit_mode.resolve_presentmon({}, root), str(own))
+            self.assertEqual(fairkit_mode.resolve_presentmon({"presentmon": "D:\\Bench\\pm.exe"}, root), "D:\\Bench\\pm.exe")
+
     def test_a_missing_log_says_why(self):
         self.assertIn("MangoHud wrote no log", linux_run.write_frames(self.dir, 1.0, 10, self.dir / "a.frames.csv"))
         self.assertIn("never reached", linux_run.write_frames(self.dir, None, 10, self.dir / "a.frames.csv"))

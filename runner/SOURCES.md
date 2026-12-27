@@ -14,6 +14,7 @@ The checker opened no VIrage source, fork, binary, log, route or result. The zon
 | NativeDB | `github.com/nanoeray/ScriptHookVI`, `sdk/natives.h`, for title build 1.0.2.1 with PE timestamp 1794606036. A copy: the original `modpapi/scripthook-vi` answers 404 | commit `83607c3fc39dca4318252b1928e06cd8a16023e9`, 2026-12-15 | CC BY 4.0 |
 | ScriptHookVI | `github.com/nanoeray/ScriptHookVI`, `src/scan.h`, `trainer/trainer.cpp`, `trainer/extra.h` | commit `83607c3fc39dca4318252b1928e06cd8a16023e9`, 2026-12-15 | MIT |
 | PresentMon | `README.md` and `README-ConsoleApplication.md` of `github.com/GameTechDev/PresentMon`, tag `v2.6.1`, and test runs of `tools\PresentMon.exe` without a game | 2.6.1 | MIT |
+| VIper | `github.com/viper-community/viper`, `crates/viper-layout/src/game.rs` and `crates/viper/src/world.rs`, read in the copy that BZRK's bench kit carries | version 0.1.6; the copy names no commit | LGPL-2.1-or-later |
 | Probe | our own test program from before the runner, not published: its code, its `runs\` and its pictures and `drive.log` files in `auto\` (not the scripts there) | 2026-12-24 | our own, GPL-3.0-only |
 | Brief, Contract | the owner's task (not published) and `CONTRACT.md` in this folder | 2026-12-24 | the owner's documents |
 | Microsoft | pages on `learn.microsoft.com`, with the date that the page itself shows | see section 7 | Microsoft documentation |
@@ -41,7 +42,7 @@ In the tables below, `title.rs`, `after_scripts.rs` and so on after "QFV" are QF
 
 NativeDB has names, numbers and types, but **no image offsets**. The offsets rest on QFV alone. Before use, the starter and the DLL check that each number stands at its offset in the running game. For all 24 this passed in every run of the probe, on both builds.
 
-### Called by the DLL (22 fixed-offset + 14 uniquely scanned when requested)
+### Called by the DLL (22 fixed-offset + 15 uniquely scanned when requested)
 
 | Ours | Offset | Number | Cells | QFV `title.rs` | NativeDB line and name |
 |---|---|---|---|---|---|
@@ -72,7 +73,7 @@ The probe called the first eleven in real flights on both builds. The first fift
 
 ### Scanned on demand by 64-bit hash (`src\scan.rs`, `src\title.rs`)
 
-Only scanned when a track zone asks for `no_wanted`, a numeric `traffic` factor, `probe_ground` or `map_ground`. The scanner (`src\scan.rs`) follows ScriptHookVI's `src/scan.h` (`ShviScanNatives`, MIT) and accepts a command only if its 64-bit NativeDB hash matches a single unique handler in the title's executable sections.
+Only scanned when a track zone asks for `no_wanted`, a numeric `traffic` factor, `probe_ground`, `map_ground` or `explosions`. The scanner (`src\scan.rs`) follows ScriptHookVI's `src/scan.h` (`ShviScanNatives`, MIT) and accepts a command only if its 64-bit NativeDB hash matches a single unique handler in the title's executable sections.
 
 | Ours | Number | Cells | NativeDB line and name | ScriptHookVI usage |
 |---|---|---|---|---|
@@ -93,6 +94,14 @@ Only scanned when a track zone asks for `no_wanted`, a numeric `traffic` factor,
 | `ON_ROAD` | `0x03AC94F6EDA40B54` | 4 | 3257 `IS_POINT_ON_ROAD` (`corroborated`) | none: ScriptHookVI never calls it |
 
 The last four were checked at the source on 2026-12-26. They serve only scouting (section 11). `ON_ROAD` takes a place and an entity, here none, answers yes or no, and is handed no memory to write to. `GET_CLOSEST_VEHICLE_NODE_WITH_HEADING` (line 3229) would give a road's place and direction, but NativeDB does not say what its two untyped cells are, and nobody shows a call. It is not used.
+
+`explosions` has one more command, and its source is VIper, not NativeDB:
+
+| Ours | Number | Cells | VIper |
+|---|---|---|---|
+| `ADD_EXPLOSION` | `0xC5985661AC45DA60` | 8 | `crates/viper-layout/src/game.rs` line 2517: the name, the number and what the cells are. `crates/viper/src/world.rs` lines 219 to 234: the call, and that a kind is 0 to 255 |
+
+Its cells are the place (2), the kind (an entry of the title's table of explosions), one cell that VIper does not name and leaves 0, the damage as a factor, heard, unseen, and the shake of the camera. We hand it the damage 1.0, heard, seen and no shake: a shake would move the picture away from the route. Only VIper's number is used, through our scanner; VIper's own offset for it (`0x03C048A0`) is not, and nothing of VIper's code is in the runner. VIper shows the first 16 bytes there, and they have the form that the scanner looks for. This is not the `EXPLODE` of the next table: that one has another number and 7 cells, and no source at hand says what they are.
 
 ### Only checked, never called (2)
 
@@ -251,7 +260,18 @@ The first scouting flight read ground at `control`, so the calls of `probe_groun
 | `high-rise-street` | `house` | (-1737, -768) | 4837 m | 84 m |
 | `river-motorway` | `fast-drive` | (-2739, 882) | 3357 m | 2272 m |
 
-## 12. Not confirmed
+## 12. The heavy track: `tools\heavy_routes.py`, `routes\meridian-heavy.json`
+
+`python tools\heavy_routes.py` writes `sky-run.json`, `blast-plaza.json` and `meridian-heavy.json` from numbers alone, checks them against the rules of `src\route.rs` and `src\track.rs`, and gives the same bytes at each run. Nobody has seen these two paths in the game (section 13).
+
+| What | How | Source |
+|---|---|---|
+| `sky-run` | 150 s at 80.8 m/s and 250 to 310 m high, 12.1 km: straight lines between the places where the kit's six paths began, with arcs of 600 m at the corners. It turns at most 7.8 degrees a second, looks 14 degrees down, and stays 2.6 km or more away from (-4600, -2850), where a fast flight once hung a GPU | the places: BZRK's kit (the table in section 11 has the same ones); the path: our own |
+| `blast-plaza` | one turn in 60 s around the plaza of the kit's riot path, 30 m out and 12 m up, the camera on the middle. Noon, night from the middle on | the place: BZRK's kit, `riot-shootout`; the path: our own |
+| The 76 explosions | from 4.0 s on one every 0.7 s, 12 to 45 m from the player in a direction and at a distance drawn with a fixed seed, 1 m above the player's feet, kind 0 | the rhythm and the distances: the `meteors` switch of BZRK's kit; the places: our own |
+| `river-motorway` | the zone of `meridian-city`, unchanged, as the third zone | section 11 |
+
+## 13. Not confirmed
 
 | What | Why | What depends on it |
 |---|---|---|
@@ -263,4 +283,6 @@ The first scouting flight read ground at `control`, so the calls of `probe_groun
 | `invincible`, `no_wanted` and `traffic` in the real game | not flown in the game yet; verified against the stand-in game and against QFV / ScriptHookVI sources | tracks that ask for them. Teleports between zones and clock changes did fly in the game: `meridian-city` on larp-rtx, 2026-12-26, twice |
 | Trees, lamps, signs and cables on the paths of `meridian-city` | the map has only the highest surface of each 3 m cell. One flight on larp-rtx, 2026-12-26, held light and rain in all six zones, and its pictures (one every 6 s) show nothing in the way | whether the camera flies through something between those pictures |
 | Flights of a title that is mapped into private memory (XEL) | XEL 7887e88 reached its world on 2026-12-26, but no flight along the zones was finished | whether XEL leaves the code and the tables at our offsets as they are, and whether the DLL can be loaded there |
+| `explosions` in the real game | not flown in the game yet; verified against the stand-in game and against VIper's source. Not known: whether the title has one handler with this number in the form the scanner accepts, what kind 0 looks like, and whether an explosion moves the picture although no shake is asked for | the `blast-plaza` zone of `meridian-heavy`. Without the command the zone fails and says that a scene control command was not found. A moved picture fails the camera check. Neither is counted as a measurement |
+| The paths of `sky-run` and `blast-plaza` | made from numbers, never flown: no map of the ground was used, and no picture was taken | whether a tower stands in the way at 250 m, whether the world comes in fast enough at 81 m/s, and what the zones show. No check depends on it |
 | `riot`, `gang_war`, `enemies` | no riot native exists in NativeDB; gang/police relationship group hashes and read-back are undocumented; ped spawning/arming require async GC-pinned tasks inside an active script fiber and `TASK_COMBAT_PED` arguments are unverified | left out; tracks asking for them are refused before the game starts |

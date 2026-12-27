@@ -25,6 +25,7 @@
 //! With `hidden=` and a number a hidden window of its own takes the focus from
 //! its main window so many times; with hidden=child it belongs to a child.
 //! silent=1 does not tell where the image is, and deaf=1 never closes.
+//! It ends by itself with exit code 9 after 120 s, or after `life=` seconds.
 //!
 //! With `--session_name` it is PresentMon, see `present_mon.rs`. With `launch=`
 //! it is a build that starts the game as a second process, see `launcher.rs`.
@@ -113,6 +114,7 @@ struct SceneState {
     police_ignore: bool,
     traffic_calls: u32,
     traffic_this_frame: [f32; 5],
+    explosions: u32,
 }
 static SCENE_STATE: Mutex<SceneState> = Mutex::new(SceneState {
     max_wanted: 5,
@@ -121,6 +123,7 @@ static SCENE_STATE: Mutex<SceneState> = Mutex::new(SceneState {
     police_ignore: false,
     traffic_calls: 0,
     traffic_this_frame: [1.0; 5],
+    explosions: 0,
 });
 
 /// The clock in minutes of the day, when it was set last, and the weathers the
@@ -471,6 +474,21 @@ unsafe extern "system" fn on_road(a: *mut Args) {
         *(*a).ret = u64::from((90.0..=110.0).contains(&at[0]));
     }
 }
+/// An explosion as VIper writes it, and only while the player cannot die.
+unsafe extern "system" fn add_explosion(a: *mut Args) {
+    unsafe {
+        let c = given_scanned(a, &title::ADD_EXPLOSION);
+        let full = u64::from(1.0f32.to_bits());
+        let at = cells_to_vec(c);
+        if !at.iter().all(|v| v.is_finite()) || c[2] > 255 || c[3..8] != [0, full, 1, 0, 0] {
+            wrong("ADD_EXPLOSION cells");
+        }
+        if !PLAYER_STATE.lock().unwrap().invincible {
+            wrong("an explosion while the player can die");
+        }
+        SCENE_STATE.lock().unwrap().explosions += 1;
+    }
+}
 /// Water at 0.5 m west of 0 only.
 unsafe extern "system" fn water_height(a: *mut Args) {
     unsafe {
@@ -678,7 +696,7 @@ unsafe fn lay_out() -> usize {
         word(sec + 36, 0x6000_0020); // IMAGE_SCN_MEM_EXECUTE | READ | CODE
         let text_sec = commit(base, 0x2000, 0x2000);
         std::ptr::write_bytes(text_sec, 0xCC, 0x2000);
-        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 14] = [
+        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 15] = [
             (title::CLEAR_WANTED, clear_wanted),
             (title::GET_MAX_WANTED, get_max_wanted),
             (title::SET_MAX_WANTED, set_max_wanted),
@@ -693,6 +711,7 @@ unsafe fn lay_out() -> usize {
             (title::GROUND_Z, ground_z),
             (title::WATER_HEIGHT, water_height),
             (title::ON_ROAD, on_road),
+            (title::ADD_EXPLOSION, add_explosion),
         ];
         if option("noscene").as_deref() != Some("1") {
             for (i, (c, f)) in scanned_cmds.into_iter().enumerate() {
@@ -886,8 +905,8 @@ fn exit_code() -> i32 {
     let ps = PLAYER_STATE.lock().unwrap();
     let sc = SCENE_STATE.lock().unwrap();
     println!(
-        "scene_summary invincible_calls={} wanted_cleared={} traffic_calls={}",
-        ps.invincible_on_calls, sc.wanted_cleared, sc.traffic_calls
+        "scene_summary invincible_calls={} wanted_cleared={} traffic_calls={} explosions={}",
+        ps.invincible_on_calls, sc.wanted_cleared, sc.traffic_calls, sc.explosions
     );
     let scene_back = !ps.invincible
         && !sc.wanted_disabled
@@ -948,7 +967,7 @@ fn main() {
 
         std::thread::spawn(|| {
             // Nothing is left behind if a test gives up.
-            std::thread::sleep(Duration::from_secs(120));
+            std::thread::sleep(Duration::from_secs(u64::from(number("life", 120))));
             std::process::exit(9);
         });
         std::thread::sleep(Duration::from_millis(u64::from(number("window", 0))));

@@ -24,8 +24,8 @@ use crate::log::Log;
 use crate::ready::{State, Waiting};
 use crate::route::{ClockChangeParam, Light, Route, Sample};
 use crate::shared::{
-    MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams, fault,
-    start_answer,
+    ExplosionParam, MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams,
+    fault, start_answer,
 };
 use crate::title::weather_text;
 use crate::track::{Track, Traffic, Zone};
@@ -847,6 +847,7 @@ pub(super) fn zone_asked(zone: &Zone, timing: Timing) -> Asked {
         fov: zone.route.fov_deg,
         clock_changes: zone.route.clock_changes.clone(),
         place: zone.place.map(|p| p.array()),
+        explosions: zone.explosions(),
     }
 }
 
@@ -908,7 +909,8 @@ pub fn params(
     Ok([head, tail, cc_bytes].concat())
 }
 
-/// The `ZoneParams` with samples and clock changes behind them, as bytes.
+/// The `ZoneParams` with samples, clock changes and explosions behind them, as
+/// bytes.
 pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
     let route = &zone.route;
     let samples = route.path.samples();
@@ -917,6 +919,7 @@ pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
         Traffic::Natural => (0, 0.0),
         Traffic::Factor(f) => (1, f),
     };
+    let blasts = zone.explosions();
     let p = ZoneParams {
         magic: MAGIC,
         size: size_of::<ZoneParams>() as u32,
@@ -935,15 +938,23 @@ pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
         has_traffic,
         probe_ground: if zone.scene.map_ground { 2 } else { u32::from(zone.scene.probe_ground) },
         traffic_factor,
+        explosions: blasts.len() as u32,
+        unused: 0,
     };
     // SAFETY: plain `#[repr(C)]` numbers without uninitialized gaps.
-    let (head, tail, cc_bytes) = unsafe {
+    let (head, tail, cc_bytes, blast_bytes) = unsafe {
         (
             std::slice::from_raw_parts((&raw const p).cast::<u8>(), size_of::<ZoneParams>()),
             std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), size_of_val(samples)),
             std::slice::from_raw_parts(cc.as_ptr().cast::<u8>(), size_of_val(cc.as_slice())),
+            std::slice::from_raw_parts(
+                blasts.as_ptr().cast::<u8>(),
+                size_of_val(blasts.as_slice()),
+            ),
         )
     };
     const { assert!(size_of::<ZoneParams>().is_multiple_of(align_of::<Sample>())) };
-    [head, tail, cc_bytes].concat()
+    const { assert!(size_of::<Sample>().is_multiple_of(align_of::<ExplosionParam>())) };
+    const { assert!(size_of::<ClockChangeParam>().is_multiple_of(align_of::<ExplosionParam>())) };
+    [head, tail, cc_bytes, blast_bytes].concat()
 }

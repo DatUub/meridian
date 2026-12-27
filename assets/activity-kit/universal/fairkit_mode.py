@@ -482,15 +482,17 @@ def resolve_presentmon(config: dict, root: Path, override=None):
         return str(explicit)
     if sys.platform != "win32":
         return None
+    # The kit's own PresentMon first. FrameView's is 1.9, which the PowerShell kit refuses because its capture can
+    # come out empty; it is taken only where no other one is.
     candidates = [
-        Path(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"),
         root / "tools" / "PresentMon.exe",
         root.parent / "tools" / "PresentMon.exe",
+        Path(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"),
     ]
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
-    return str(candidates[1])
+    return str(candidates[0])
 
 
 # ---------------------------------------------------------------- kit config / ray tracing / queue helpers

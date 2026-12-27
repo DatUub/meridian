@@ -16,6 +16,7 @@
 //! G <route s> <x> <y> <ground> <water>    heights below the camera, `-` for none
 //! K <i> <j> <ground> <water> <road>      a cell of the map: `MAP_CELL_M` times i is x, times
 //!                                    j is y; road is 1, 0 or `-`
+//! X <route s> <x> <y> <z> <kind>     an explosion was set off
 //! V <zone> <bits>                    end of a zone in a track
 //! Z RELEASED | NOT-RELEASED <bits>   the last line: is everything given back, and
 //!                                    `shared::fault` bits, 0 if nothing went wrong
@@ -24,7 +25,7 @@
 
 use crate::flight::{Phase, Timing};
 use crate::ready::Look;
-use crate::shared::fault;
+use crate::shared::{ExplosionParam, fault};
 
 pub const VERSION: u32 = 2;
 
@@ -126,6 +127,8 @@ pub enum Record {
     },
     Probe(Probe),
     Map(MapCell),
+    /// With the time on the route at which it was set off.
+    Explosion(ExplosionParam),
 }
 
 impl Record {
@@ -150,6 +153,9 @@ impl Record {
             Record::Map(MapCell { cell: [i, j], ground, water, road }) => {
                 let road = or_none(road.map(u32::from));
                 format!("K {i} {j} {} {} {road}", or_none(*ground), or_none(*water))
+            }
+            Record::Explosion(ExplosionParam { t, pos, kind }) => {
+                format!("X {t} {} {kind}", three(*pos))
             }
         }
     }
@@ -220,6 +226,7 @@ pub struct Log {
     pub teleport: Option<(i64, [f32; 3])>,
     pub probes: Vec<Probe>,
     pub map: Vec<MapCell>,
+    pub explosions: Vec<ExplosionParam>,
     pub release: Option<i64>,
     /// The last line's bits; none if the log just ends.
     pub end: Option<u32>,
@@ -436,6 +443,11 @@ impl Log {
                     _ => return None,
                 },
             }),
+            ("X", 5) => self.explosions.push(ExplosionParam {
+                t: num(&w, 0)?,
+                pos: v(1)?,
+                kind: num(&w, 4)?,
+            }),
             ("R", 1) if self.release.is_none() => self.release = Some(num(&w, 0)?),
             ("Z", 2) => {
                 let bits = num(&w, 1)?;
@@ -489,6 +501,7 @@ mod tests {
     use crate::flight::TIMING;
 
     const SKY: Sky = Sky { at: 999_001, hour: 5, minute: 59, from: 11, to: 12 };
+    const BLAST: ExplosionParam = ExplosionParam { t: 4.7, pos: [-1287.6, 413.7, 2.45], kind: 3 };
 
     fn sample() -> String {
         let write = Write {
@@ -528,6 +541,7 @@ mod tests {
             Record::Phase { phase: Phase::Route, at: 12 }.line(),
             Record::Frame(frame).line(),
             Record::Frame(Frame { seq: 1, write: None, ..frame }).line(),
+            Record::Explosion(BLAST).line(),
             Record::Release { at: 99 }.line(),
             Log::last_line(0),
         ]
@@ -545,6 +559,7 @@ mod tests {
         assert_eq!((log.looks[1].at, log.looks[1].player), (999_000, None));
         assert_eq!((log.weathers.as_slice(), log.meant), (&[11][..], Some((10, 11))));
         assert_eq!(log.skies, [SKY]);
+        assert_eq!(log.explosions, [BLAST]);
         let w = log.frames[0].write.unwrap();
         assert_eq!((w.t, w.pos[0], w.done), (1.234567890123, -1234.567, 1_000_123));
         assert!(log.frames[0].pos[1].is_nan() && log.frames[1].write.is_none());

@@ -21,7 +21,7 @@ use crate::flight::{Flight, Phase, Plan, Timing};
 use crate::log::{Frame, MAP_CELL_M, MapCell, Probe, Record, Sky, Write};
 use crate::ready::{Gate, Look, Waiting};
 use crate::route::{ClockChangeParam, Path, Pose};
-use crate::shared::fault;
+use crate::shared::{ExplosionParam, fault};
 use crate::steer::{self, Free};
 use crate::title;
 
@@ -86,6 +86,7 @@ pub struct ZoneRequest {
     pub traffic: Option<f32>,
     pub probe_ground: bool,
     pub map_ground: bool,
+    pub explosions: Vec<ExplosionParam>,
 }
 
 /// Active scene controls for a zone, with what was saved to give back.
@@ -101,6 +102,11 @@ struct SceneHold {
     probe: Option<ProbeCmds>,
     probed: Option<i64>,
     map: Option<GroundMap>,
+    /// The command, and the explosions in the order of their times.
+    explosions: Option<(usize, Vec<ExplosionParam>)>,
+    /// How many of them are set off.
+    exploded: usize,
+    route_s: f64,
 }
 
 /// The cells around the camera, looked at in turn, and those that are done.
@@ -482,7 +488,10 @@ impl Flyer {
                 write = unsafe { put_zone(title, zone) };
                 if let Some(w) = write {
                     // SAFETY: as `script_ended`.
-                    unsafe { probe_tick(title, ticks_per_s, &mut zone.scene, w, read) };
+                    unsafe {
+                        probe_tick(title, ticks_per_s, &mut zone.scene, w, read);
+                        explosion_tick(title, &mut zone.scene, w);
+                    }
                 }
             }
         }
@@ -611,6 +620,17 @@ unsafe fn start_zone(
     } else {
         None
     };
+    let explosions = if !over && !req.explosions.is_empty() {
+        // SAFETY: `base` is the checked PE image.
+        let found = unsafe { track.natives.explosion(base) };
+        if found.is_none() {
+            faults |= fault::NO_SUCH_COMMAND;
+            over = true;
+        }
+        found.map(|rva| (rva, req.explosions))
+    } else {
+        None
+    };
     if faults != 0 {
         ZONE_FAULTS.store(faults, Release);
         if let Some(s) = shared() {
@@ -648,6 +668,9 @@ unsafe fn start_zone(
             probe,
             probed: None,
             map: req.map_ground.then(GroundMap::new),
+            explosions,
+            exploded: 0,
+            route_s,
         },
         fov,
         teleport,
@@ -700,6 +723,23 @@ unsafe fn scene_tick(title: Title, ticks_per_s: i64, scene: &mut SceneHold, read
             title.set_max_wanted(nw, 0);
             title.set_police_ignore(nw, p, true);
         }
+    }
+}
+
+/// Sets off the explosions whose time on the route has come, in their order.
+/// One at the very end of the route comes with the first frame after it.
+unsafe fn explosion_tick(title: Title, scene: &mut SceneHold, w: Write) {
+    let Some((rva, all)) = &scene.explosions else { return };
+    let t = match w.phase {
+        Phase::Route => w.t,
+        Phase::Done => scene.route_s,
+        _ => return,
+    };
+    while let Some(e) = all.get(scene.exploded).filter(|e| e.t <= t) {
+        // SAFETY: as `script_ended`.
+        unsafe { title.add_explosion(*rva, e.pos, e.kind) };
+        RECORDS.push(Record::Explosion(ExplosionParam { t, ..*e }));
+        scene.exploded += 1;
     }
 }
 

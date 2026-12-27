@@ -233,6 +233,7 @@ impl Run<'_> {
                 fov: route.fov_deg,
                 clock_changes: route.clock_changes.clone(),
                 place: None,
+                explosions: vec![],
             },
         );
         report.camera(&v);

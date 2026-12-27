@@ -606,11 +606,11 @@ fn locate_virage(paths: &ReceiptPaths) -> (Option<PathBuf>, Option<PathBuf>) {
 
 fn locate_frames(paths: &ReceiptPaths, primary: Option<&Path>, secondary: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = &paths.frames { return Some(path.clone()); }
+    // Only beside a receipt, as the help says. A `frames.csv` further up belongs to another flight, and a capture of
+    // another flight is a valid capture: with it, a flight that has lost its own passed G3 and G5.
     for file in [primary, secondary].into_iter().flatten() {
-        for base in ancestor_dirs(file) {
-            let candidate = base.join("frames.csv");
-            if candidate.is_file() { return Some(candidate); }
-        }
+        let candidate = file.parent().unwrap_or(Path::new("")).join("frames.csv");
+        if candidate.is_file() { return Some(candidate); }
     }
     None
 }
@@ -1812,6 +1812,19 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         assert_eq!(report.verdict, GateStatus::Hold, "unchecked gates hold until evidence is supplied");
         assert_eq!(report.gates["G5"].counts["raw_frames"], json!(3));
         assert_eq!(report.gates["G5"].counts["generated_frames"], json!(0));
+    }
+
+    /// The capture of another flight, one folder up, is not this flight's capture.
+    #[test]
+    fn a_capture_in_a_folder_above_the_receipt_is_not_taken() {
+        let dir = TestDir::new("stray-frames");
+        let result = dir.write("flight/run/result.json", &runner_result().to_string());
+        dir.write("flight/frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
+        let report = verify_receipts(&ReceiptPaths { result: Some(result), ..ReceiptPaths::default() });
+        for id in ["G3", "G5"] {
+            assert_eq!(report.gates[id].status, GateStatus::Fail, "{id}: {:?}", report.gates[id]);
+            assert!(report.gates[id].detail.contains("frames.csv is missing"), "{:?}", report.gates[id]);
+        }
     }
 
     #[test]

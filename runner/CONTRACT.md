@@ -69,6 +69,7 @@ Progress goes to stdout, one JSON object per line, everything else to stderr:
 
 - `frames.csv`: PresentMon's rows, unchanged, of the game's process.
 - `camera.log`, `game-stdout.txt`, `game-stderr.txt`, `report.txt`.
+- `result.json` is written as `result.json.part` and then moved to its name, so a reader never finds half of it.
 
 A value that was not measured is `null`, never 0.
 
@@ -251,6 +252,7 @@ Keeps every key of a single-route flight and adds `track` and `zones`:
 | `traffic` | `"natural"` (default) or number `0.0..=1.0` | Supported: sets vehicle and pedestrian density multipliers each frame; returns to natural on give-back |
 | `probe_ground` | `bool` (default `false`) | Supported, for scouting only: 10 times a second on the route, `camera.log` gets a line `G <route s> <x> <y> <ground> <water>` with the heights below the camera, `-` for none. A zone that fails the camera check still makes the run `failed`, but does not stop the track. Not for measured flights |
 | `map_ground` | `bool` (default `false`) | Supported, for scouting only: all of `probe_ground`, and a line `K <i> <j> <ground> <water> <road>` once for each 3 m cell within 250 m of the camera (x is 3 i, y is 3 j, road is 1, 0 or `-`) |
+| `explosions` | list of `{"t": f64, "east_m": f64, "north_m": f64, "up_m": f64, "kind": u32}` (default `[]`; `up_m` and `kind` default to 0) | Supported, not flown in the game yet: at route second `t` an explosion of `kind` (0 to 255, an entry of the title's table of explosions) is set off `east_m` and `north_m` metres from the zone's `place` and `up_m` above it, with full damage and without a shake of the camera. At most 256, each within 1000 m, in the order of their times, `t` from 0 to the length of the route. The zone needs a `place` and `invincible: true`; else the track is refused before the game starts (exit code 2). `camera.log` gets a line `X <route s> <x> <y> <z> <kind>` for each one. The zone fails if one is missing in the log, or if the game does not have the command |
 | `riot` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (no riot native exists in NativeDB); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `gang_war` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (gang/police relationship group hashes and read-back are not documented); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `enemies` | list of `{"t": f64, "model": "0x...", "east_m": f64, "north_m": f64}` (default `[]`) | Unsupported in build 1.0.2.1 (ped spawning/arming require async GC-pinned tasks inside an active script fiber, and combat task parameters are unverified); tracks with non-empty `enemies` are refused before the game starts (exit code 2) |

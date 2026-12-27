@@ -6,6 +6,7 @@ use crate::flight::{Phase, Plan, TRIES, TRY_M, try_number};
 use crate::log::{Frame, Log, TrackLog, Write};
 use crate::ready::{Gate, Waiting};
 use crate::route::{ClockChange, Pose, clock_at, distance, turn_between};
+use crate::shared::ExplosionParam;
 use crate::title::weather_text;
 
 pub const MAX_POS_M: f64 = 0.10;
@@ -44,6 +45,8 @@ pub struct Asked {
     pub clock_changes: Vec<ClockChange>,
     /// Player place to teleport to before taking the camera (zones only).
     pub place: Option<[f64; 3]>,
+    /// The explosions of the zone's scene, in the order of their times.
+    pub explosions: Vec<ExplosionParam>,
 }
 
 /// What a log shows. A pass has no `failed` lines.
@@ -165,7 +168,33 @@ fn judge_body(v: &mut Verdict, log: &Log, asked: &Asked) {
     }
     samples(v, log, asked.plan.path.seconds());
     sky(v, log, asked);
+    explosions(v, log, asked);
     given_back(v, log);
+}
+
+/// An explosion that comes this long after its time is named.
+const EXPLOSION_LATE_S: f64 = 1.0;
+
+/// Every explosion of the scene was set off, in its order, at its place and
+/// not before its time. Without them the frames are those of a quieter scene
+/// than the one asked for. One that came late is only named: a long frame
+/// holds it back, and that frame is in the measurement.
+fn explosions(v: &mut Verdict, log: &Log, asked: &Asked) {
+    let (want, got) = (&asked.explosions, &log.explosions);
+    v.check(got.len() == want.len(), || {
+        format!("{} explosions were set off, the scene has {}", got.len(), want.len())
+    });
+    let other = |(w, g): &(&ExplosionParam, &ExplosionParam)| {
+        (w.pos, w.kind) != (g.pos, g.kind) || g.t.is_nan() || g.t < w.t
+    };
+    if let Some(i) = want.iter().zip(got).position(|pair| other(&pair)) {
+        v.failed.push(format!("explosion {} in the log is not the one of the scene", i + 1));
+        return;
+    }
+    let late = want.iter().zip(got).map(|(w, g)| g.t - w.t).fold(0.0, f64::max);
+    if late > EXPLOSION_LATE_S {
+        v.notes.push(format!("an explosion came {late:.2} s after its time"));
+    }
 }
 
 /// Judges the log of a recording: everything was given back. The samples were

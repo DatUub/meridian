@@ -187,6 +187,11 @@ pub const ON_ROAD: ScannedCommand = scanned("IS_POINT_ON_ROAD", 0x03AC94F6EDA40B
 
 pub const PROBE_CMDS: [ScannedCommand; 4] = [REQUEST_COLLISION, GROUND_Z, WATER_HEIGHT, ON_ROAD];
 
+/// The command for `explosions`, by VIper's name and number for it (see
+/// SOURCES.md): a place, a kind from the title's table of explosions, one cell
+/// that VIper leaves 0, the damage, heard, unseen, and the shake of the camera.
+pub const ADD_EXPLOSION: ScannedCommand = scanned("ADD_EXPLOSION", 0xC5985661AC45DA60, 8);
+
 /// Names of weathers of an earlier title, as QFV lists them. Whether this title
 /// has them is only known in the running game; the DLL logs its whole table.
 pub const WEATHER_NAMES: [&str; 15] = [

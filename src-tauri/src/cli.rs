@@ -362,7 +362,55 @@ fn elevated_kit_args(build: &str, console: CliKitConsole, mcp: bool, reply_file:
     args
 }
 
-/// Re-launches `meridian-cli kit run` elevated via Windows UAC and forwards its one-line JSON reply.
+/// The id of the run in the line that a started run prints. None for a refusal, which is the whole answer.
+#[cfg(any(windows, test))]
+fn started_run(exit: i32, line: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(line).ok().filter(|_| exit == 0)?;
+    if reply["state"] != "running" { return None; }
+    reply["run_id"].as_str().map(str::to_string)
+}
+
+/// Stays until a run that another process does has ended, and ends as that process does: 0 only for a kit run
+/// that left a results ZIP. `pause`: the time between two looks at the record.
+#[cfg(any(windows, test))]
+fn stay_until_it_ends(runs: &Runs, id: &str, pause: Duration) -> i32 {
+    let mut missing = 0;
+    loop {
+        match runs.read(id) {
+            Some(record) if record["state"] == "running" => missing = 0,
+            // A kit run without a results ZIP is `completed` too, and its record says so in its message.
+            Some(record) => return i32::from(!(record["state"] == "completed" && record["message"].is_null())),
+            // The record is replaced as a whole when it changes, so one look that finds none says nothing yet.
+            None => {
+                missing += 1;
+                if missing >= 10 { return 1; }
+            }
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// What is left for the command that asked for elevation once the elevated copy has started the run: it stays
+/// as long as the run, so that a script which waits for it goes on only when there are results. Ctrl+C here
+/// stops the run, whose own window is hidden.
+#[cfg(windows)]
+fn follow_elevated(runs: &'static Runs, id: String) -> i32 {
+    let wait = {
+        let id = id.clone();
+        move || stay_until_it_ends(runs, &id, Duration::from_millis(500))
+    };
+    match new_runtime() {
+        Ok(runtime) => runtime.block_on(async move {
+            tokio::spawn(cancel_on_ctrl_c(runs, id));
+            tokio::task::spawn_blocking(wait).await.unwrap_or(INTERNAL)
+        }),
+        // Then without Ctrl+C.
+        Err(_) => wait(),
+    }
+}
+
+/// Re-launches `meridian-cli kit run` elevated via Windows UAC, forwards its one-line JSON reply and stays until
+/// that run has ended.
 #[cfg(windows)]
 fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
     use std::os::windows::process::CommandExt;
@@ -417,9 +465,14 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
             let mut lines = text.lines();
             let exit = lines.next().and_then(|line| line.trim().parse::<i32>().ok()).unwrap_or(INTERNAL);
             if let Some(json_line) = lines.next() {
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{json_line}").and_then(|_| out.flush());
-                return exit;
+                {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{json_line}").and_then(|_| out.flush());
+                }
+                return match started_run(exit, json_line) {
+                    Some(id) => follow_elevated(run_record::runs(), id),
+                    None => exit,
+                };
             }
             break;
         }
@@ -812,6 +865,40 @@ mod tests {
         assert_eq!(lines.next(), Some("0"));
         let parsed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
+    }
+
+    /// From a shell without administrator rights an elevated copy does the kit run. The command that was typed
+    /// used to end with 0 as soon as that copy had started: a script took that for a finished run.
+    #[test]
+    fn the_command_that_asked_for_elevation_ends_with_the_run() {
+        assert_eq!(started_run(0, &started("r1", "slug", "Name", "both").to_string()).as_deref(), Some("r1"));
+        assert_eq!(started_run(BUSY, &busy(None).1.to_string()), None, "a refusal is the whole answer");
+        assert_eq!(started_run(0, "no JSON"), None);
+
+        let dir = build_repairs::ScratchFolder::new("cli-elevated").unwrap();
+        // Two `Runs` of one folder stand for the two processes.
+        let (elevated, asking) = (Runs::new(dir.0.join("runs")), Runs::new(dir.0.join("runs")));
+        let pause = Duration::from_millis(20);
+        let lock = elevated.acquire().unwrap();
+        let ends = |id: &str, state: &str, message: &str| {
+            let record = elevated.begin(id, "kit", "Game", Some("both"), "2026-12-27T10:00:00Z");
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| stay_until_it_ends(&asking, id, pause));
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!waiting.is_finished(), "{id}: the run has not ended yet");
+                record.finish(state, message);
+                waiting.join().unwrap()
+            })
+        };
+        assert_eq!(ends("zip", "completed", ""), 0);
+        assert_eq!(ends("no-zip", "completed", "The kit ended without a results ZIP."), 1);
+        assert_eq!(ends("failed", "failed", "The run failed."), 1);
+        assert_eq!(ends("stopped", "cancelled", ""), 1);
+        // The elevated copy was ended from outside, so nothing wrote a last word.
+        elevated.begin("lost", "kit", "Game", Some("both"), "2026-12-27T10:00:00Z");
+        drop(lock);
+        assert_eq!(stay_until_it_ends(&asking, "lost", pause), 1);
+        assert_eq!(stay_until_it_ends(&asking, "never", pause), 1, "a run without a record");
     }
 
     #[test]

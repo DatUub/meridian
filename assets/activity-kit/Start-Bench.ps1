@@ -151,9 +151,11 @@ exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
     Write-Host 'Frame times need administrator rights: asking Windows to relaunch elevated (accept the UAC prompt)...' -ForegroundColor Yellow
+    $elevated = $null
     try {
         # Hidden: the elevated run writes everything to $elevLog, which this window and Dora's live console follow.
-        Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -ErrorAction Stop | Out-Null
+        # -PassThru: this window has to see when that run is gone.
+        $elevated = Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -PassThru -ErrorAction Stop
     } catch {
         Write-Host ''
         Write-Host 'STOP: elevation was declined or could not start.' -ForegroundColor Red
@@ -164,9 +166,16 @@ exit `$rc
     $offset = 0L
     $isUnicode = $false
     $detected = $false
+    $stuck = 0
     while ($true) {
+        # First whether the elevated run is gone, then its completion marker, which it writes before it ends. A run
+        # that is gone without a marker was closed or ended by Windows: nothing more comes from it, and this
+        # window would wait for ever.
+        $gone = $false
+        if ($elevated) { try { $gone = $elevated.HasExited } catch { } }
         $logExists = Test-Path -LiteralPath $elevLog
         $doneExists = Test-Path -LiteralPath $donePath
+        $before = $offset
         if ($logExists) {
             $fs = $null
             try {
@@ -205,10 +214,13 @@ exit `$rc
                 if ($fs) { $fs.Dispose() }
             }
         }
-        if ($doneExists) {
+        if ($doneExists -or $gone) {
             if (-not $logExists) { break }
             $len = (Get-Item -LiteralPath $elevLog -ErrorAction SilentlyContinue).Length
             if ($null -eq $len -or $len -le $offset) { break }
+            # Nothing writes to the log any more: an end that cannot be read in ten tries is not waited for.
+            if ($offset -eq $before) { $stuck++ } else { $stuck = 0 }
+            if ($stuck -ge 10) { break }
         }
         Start-Sleep -Milliseconds 300
     }
@@ -217,6 +229,8 @@ exit `$rc
     if (Test-Path -LiteralPath $donePath) {
         try { $elevRc = [int]((Get-Content -LiteralPath $donePath -Raw -ErrorAction Stop).Trim()) } catch { $elevRc = 1 }
         Remove-Item -LiteralPath $donePath -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Host 'STOP: the elevated run is gone and left no result: something closed it, or Windows ended it. Close the game if it is still open, then start the bench again.' -ForegroundColor Red
     }
     exit $elevRc
 }

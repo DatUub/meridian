@@ -21,6 +21,8 @@ impl EventSink for AppHandle {
 pub(crate) struct Landed {
     pub report: freecam::Report,
     pub log: String,
+    /// The logs that are longer than what is read of them, so `log` has only their end.
+    pub cut: Vec<String>,
     pub exit_note: Option<&'static str>,
 }
 

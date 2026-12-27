@@ -130,11 +130,13 @@ impl FlightBackend for Runner {
         let result: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|err| format!("{} is not valid: {}", display_path(&file), err))?;
         if result["schema"] != 1 { return Err(format!("{} is from a newer runner than this Meridian knows.", display_path(&file))); }
         let report = report(&result);
-        let log = ["game-stdout.txt", "game-stderr.txt"].iter()
-            .filter_map(|name| audit::read_log_tail(&out.join(name), freecam_run::LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
+        let logs = ["game-stdout.txt", "game-stderr.txt"].map(|name| out.join(name));
+        let log = logs.iter()
+            .filter_map(|file| audit::read_log_tail(file, freecam_run::LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
+        let cut = freecam_run::cut_logs(&logs);
         // The runner's own reason says more than its exit code.
         let exit_note = exit_note.filter(|_| report.reason.is_none());
-        Ok(Landed { report, log, exit_note })
+        Ok(Landed { report, log, cut, exit_note })
     }
 
     fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> { Some(runs_dir.join(OUT).join("game-stdout.txt")) }
@@ -283,6 +285,23 @@ mod tests {
         result["reason"] = Value::Null;
         let flown = landed(result, 1);
         assert!(!flown.report.complete() && flown.exit_note.is_some());
+    }
+
+    #[test]
+    fn a_log_that_is_longer_than_what_is_read_is_named() {
+        let dir = build_repairs::ScratchFolder::new("runner-cut").unwrap();
+        let out = dir.0.join(OUT);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("result.json"), json!({"schema": 1, "status": "ok", "reason": null, "route": {"name": "pier", "sha256": "ab"}, "game_exit_code": 0,
+            "capture": {"frames": 3000, "fps": 50.0, "low_1pct_fps": 40.0, "p50_ms": 20.0, "p95_ms": 22.0, "p99_ms": null}}).to_string()).unwrap();
+        // One line more than is read: the gates do not see the first line.
+        let (mut long, line) = (String::from("the first line\n"), "x".repeat(1023) + "\n");
+        while long.len() as u64 <= freecam_run::LOG_TAIL_BYTES { long.push_str(&line); }
+        fs::write(out.join("game-stdout.txt"), &long).unwrap();
+        fs::write(out.join("game-stderr.txt"), "from the game").unwrap();
+        let flown = runner().read(&dir.0, 0, None).unwrap();
+        assert_eq!(flown.cut, ["game-stdout.txt"]);
+        assert!(!flown.log.contains("the first line") && flown.log.contains("from the game"));
     }
 
     #[test]

@@ -256,6 +256,19 @@ fn a_capture_that_fails_fails_the_flight() {
     });
 }
 
+/// PresentMon writes `NA` where it did not measure the GPU. Such a flight
+/// counts, and its report says what `meridian-audit` makes of the capture.
+#[test]
+fn a_capture_without_gpu_times_counts_and_is_named_for_the_verifier() {
+    let mut t = Test::new("nogpu", &[]);
+    t.capture = "nogpu";
+    let f = t.fly();
+    f.ends(0, Status::Ok, "");
+    f.all_given_back();
+    f.says(&["capture: ", " frames have NA for MsGPUBusy and 0 rows have no time; meridian-audit"]);
+    assert_eq!(f.report.capture.gpu_busy_mean_ms, None);
+}
+
 #[test]
 fn a_wrong_entry_stops_before_the_dll_is_loaded() {
     let f = Test::new("entry", &["entry=bad"]).fly();

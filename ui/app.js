@@ -2729,6 +2729,12 @@
     return Object.keys(rows).length ? `<details class="flight-findings"><summary>PC tuning</summary>${kvRows(rows)}</details>` : "";
   }
 
+  /** The notes of the log check: what it found, and the logs of which only the end was read. */
+  function logNotes(check) {
+    const cut = Array.isArray(check.cut_logs) ? check.cut_logs.map((what) => ({ what, evidence: "" })) : [];
+    return (Array.isArray(check.findings) ? check.findings : []).concat(cut);
+  }
+
   function renderFlight(flight) {
     const report = flight.measured || flight.warmup || {};
     const measured = Boolean(flight.measured);
@@ -2748,7 +2754,7 @@
     const closest = (Array.isArray(flight.closest_values) ? flight.closest_values : []).map((c) =>
       pill(`Closest available: ${c.key} ${c.used}`, "hold", `The console uses ${c.want}. This build does not offer it, so the flight used the closest value it has.${flight.comparable ? " It costs fidelity points." : " It is not comparable."}`)).join("");
     const fidelity = fidelityPill(flight.fidelity);
-    const findings = Array.isArray(check.findings) ? check.findings : [];
+    const findings = logNotes(check);
     const disturbed = passes.filter((p) => p.disturbances?.length).map((p) => `${zoneLabel(p)}: ${p.disturbances.join(", ")}.`);
     // The Reason box says it already when the outcome has a reason.
     const why = outcomeInfo(flight)?.reason ? "" : flight.crash ? `${flight.crash.title}. ${flight.crash.advice}` : (!flight.complete && !flight.cancelled && (report.reason || flight.note)) || "";
@@ -2994,7 +3000,7 @@
       id: flightRowId(flight), build: flight.slug || flight.build || "", name: [flight.build || flight.slug || "Flight", version].filter(Boolean).join(" "),
       time: Date.parse(flight.started_utc || "") || 0, label: [flightDateShort(flight.started_utc), flight.console_label || flight.console, flightTrack(flight)].filter(Boolean).join(DOT),
       overall: check.overall || "", gates: { ...(check.parity ? { Parity: check.parity } : {}), ...(check.gates || {}) }, settings: check.parity?.status || "",
-      findings: Array.isArray(check.findings) ? check.findings : [], status: flightStatusPill(flight), reason: outcomeReasonHtml(flight),
+      findings: logNotes(check), status: flightStatusPill(flight), reason: outcomeReasonHtml(flight),
       folder: flight.dir ? `<button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button>` : "",
     };
   }

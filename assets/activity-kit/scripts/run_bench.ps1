@@ -635,3 +635,6 @@ try {
 } finally {
     Restore-NvidiaHeapDefault
 }
+# The run came to its end. Start-Bench.ps1 reads this number: without it, it would be the exit code of the last
+# program that the run started, and a run that stopped with "exit 1" above could not be told from a finished one.
+exit 0

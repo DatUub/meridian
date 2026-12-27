@@ -414,21 +414,32 @@ pub fn with_closest(profile_ini: &str, closest: &[Closest]) -> String {
     }).collect()
 }
 
-/// The newest warm-up log of an earlier flight of this build, for a flight without a warm-up. A log older
-/// than the build's exe is from another version of the build.
-pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe: &Path) -> Option<PathBuf> {
+/// The newest warm-up log of an earlier flight of this build, for a flight without a warm-up: its files, to be
+/// read in this order. A log older than the build's exe is from another version of the build.
+/// The runner writes what the game said to `warmup\run\game-stdout.txt` and `game-stderr.txt`. Flights up to
+/// v0.3 have one `victory.log` beside a `run.json`.
+pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe: &Path) -> Option<Vec<PathBuf>> {
     let built = fs::metadata(build_exe).and_then(|meta| meta.modified()).ok()?;
     let wanted = format!("{slug}-{}", console.id());
-    let mut logs: Vec<(SystemTime, PathBuf)> = fs::read_dir(root).ok()?.flatten()
+    let written = |log: &Path| fs::metadata(log).and_then(|meta| meta.modified()).ok();
+    let mut logs: Vec<(SystemTime, Vec<PathBuf>)> = fs::read_dir(root).ok()?.flatten()
         .filter(|entry| entry.file_name().to_string_lossy().split_once('-').is_some_and(|(_, rest)| rest == wanted))
         .filter_map(|entry| {
-            let log = find_run(&entry.path().join("warmup")).ok()?.join("victory.log");
-            let written = fs::metadata(&log).and_then(|meta| meta.modified()).ok()?;
-            (written > built).then_some((written, log))
+            let warmup = entry.path().join("warmup");
+            let run = warmup.join(crate::runner::OUT);
+            let said = run.join("game-stdout.txt");
+            let (at, files) = match written(&said) {
+                Some(at) => (at, [said, run.join("game-stderr.txt")].into_iter().filter(|file| file.is_file()).collect()),
+                None => {
+                    let log = find_run(&warmup).ok()?.join("victory.log");
+                    (written(&log)?, vec![log])
+                }
+            };
+            (at > built).then_some((at, files))
         })
         .collect();
     logs.sort();
-    logs.pop().map(|(_, log)| log)
+    logs.pop().map(|(_, files)| files)
 }
 
 /// Read the title's profile settings (`storage\settings\settings.xml`) from the kit's saves.
@@ -1748,7 +1759,32 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         let log = earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe).expect("a log");
-        assert_eq!(fs::read_to_string(log).unwrap(), "new");
+        assert_eq!(log.len(), 1);
+        assert_eq!(fs::read_to_string(&log[0]).unwrap(), "new");
+        fs::write(&exe, "newer build").unwrap();
+        assert_eq!(earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe), None);
+    }
+
+    /// The runner keeps what the game said in two files beside result.json, and has no run.json.
+    #[test]
+    fn a_flight_without_a_warm_up_reads_the_log_that_the_runner_wrote() {
+        let guard = TempDir::new("earlierrunnerlog");
+        let exe = guard.path().join("build.exe");
+        fs::write(&exe, "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let run = |flight: &str| guard.path().join(flight).join("warmup").join("run");
+        for (flight, said, errors) in [("20260101T000000Z-my-build-series-s", "old", Some("old errors")), ("20260102T000000Z-my-build-series-s", "new", Some("new errors")),
+            ("20260103T000000Z-my-build-series-x", "other console", None)] {
+            fs::create_dir_all(run(flight)).unwrap();
+            fs::write(run(flight).join("result.json"), "{}").unwrap();
+            fs::write(run(flight).join("game-stdout.txt"), said).unwrap();
+            if let Some(errors) = errors { fs::write(run(flight).join("game-stderr.txt"), errors).unwrap(); }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let read = |console: &Console| earlier_warmup_log(guard.path(), "my-build", console, &exe).expect("a log")
+            .iter().map(|file| fs::read_to_string(file).unwrap()).collect::<Vec<_>>();
+        assert_eq!(read(&Console::S), ["new", "new errors"]);
+        assert_eq!(read(&Console::X), ["other console"], "a file that is not there is left out");
         fs::write(&exe, "newer build").unwrap();
         assert_eq!(earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe), None);
     }

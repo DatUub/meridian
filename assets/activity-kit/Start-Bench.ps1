@@ -14,6 +14,9 @@ param(
     [string]$SwitchesPath = '',               # preflight check/restore target (defaults to fair\switches.json); test hook
     [string]$PresentMonPath = ''              # PresentMon override, validated by the Intel check; test hook
 )
+# A program that reads this output through a pipe gets the paths of the ZIPs from it. Windows PowerShell writes a
+# pipe in the PC's OEM code page, which turns the letters of a folder name that it does not have into "?".
+if ([Console]::IsOutputRedirected) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {} }
 $dir = $PSScriptRoot
 
 # Checks fair\switches.json: non-empty (48 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
@@ -374,8 +377,11 @@ try {
         if ($f.Count -gt 6 -and $f[6]) { $a.DataEnv = $f[6] }
         $a.Rt = if ($f.Count -gt 7 -and $f[7]) { $f[7] } else { 'none' }
         & "$dir\scripts\run_bench.ps1" @a *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log"
+        $runExit = $LASTEXITCODE   # run_bench.ps1 ends with "exit 0"; another number is a run that stopped before
         # switches.json must be pristine before this run is packed (Find-Culprit is in-memory only; this catches leaks).
         Restore-Switches
+        # A run that stopped before it measured anything is not done: the next start of the bench runs it again.
+        if ($runExit) { "$($next.Name) stopped before it measured anything (exit $runExit), so it is not marked as done."; exit $runExit }
         Add-Content "$resultsDir\done.txt" $next.Name
         $sessionDone += $next.Name
         & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log" -Append

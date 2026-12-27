@@ -903,6 +903,30 @@ mod tests {
         }
     }
 
+    /// The kit packs one ZIP per console and names each. Windows PowerShell writes a redirected console in the
+    /// OEM code page, so a line with a letter outside ASCII is not UTF-8: the lines after it still count.
+    #[test]
+    fn a_kit_run_keeps_every_zip_and_reads_on_after_a_line_that_is_not_utf8() {
+        assert_eq!(crate::decode_child_line("J\u{f6}rg\r\n".as_bytes()), "J\u{f6}rg");
+        let read = crate::decode_child_line(b"FAIRBENCH_ZIP=D:\\Bench\\J\x94rg\\x-ss.zip\r\n");
+        assert!(read.starts_with("FAIRBENCH_ZIP=D:\\Bench\\J") && read.ends_with("rg\\x-ss.zip"), "{read}");
+        assert_eq!(read.chars().count(), "FAIRBENCH_ZIP=D:\\Bench\\Jxrg\\x-ss.zip".len(), "one letter for the one byte: {read}");
+
+        let dir = build_repairs::ScratchFolder::new("cli-kit-zips").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        let _lock = runs.acquire().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut kit = stand_in("$o = [Console]::OpenStandardOutput(); $b = [byte[]](0x4A,0x94,0x72,0x67,0x0D,0x0A); $o.Write($b, 0, $b.Length); $o.Flush(); \
+                'FAIRBENCH_ZIP=D:\\zips\\game-ss.zip'; 'FAIRBENCH_ZIP=D:\\zips\\game-sx.zip'; 'FAIRBENCH_ZIP=D:\\zips\\game-sx.zip'", &dir.0);
+            let (ctx, record) = (context(), runs.begin("z", "kit", "Game", None, "2026-12-25T10:00:00Z"));
+            let mut child = kit.command.spawn().unwrap();
+            let finished = monitor_child(&ctx, &mut child, &kit, &record).await;
+            assert_eq!(finished.exit_code, 0);
+            assert_eq!(finished.earlier_zips, ["D:\\zips\\game-ss.zip"]);
+            assert_eq!(finished.zip_marker.as_deref(), Some("D:\\zips\\game-sx.zip"));
+        });
+    }
+
     #[test]
     fn a_kit_run_without_a_window_reports_and_can_be_cancelled() {
         let dir = build_repairs::ScratchFolder::new("cli-kit").unwrap();

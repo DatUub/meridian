@@ -833,6 +833,14 @@ fn gate_g1(
     let receipt = nr_seen || since_seen || dnr_seen || made_seen || mwb || cwb || made_nz;
     let window = made_max > 0.0 || mwb || cwb || made_nz;
     let empty = cold_text.trim().is_empty();
+    // A counter the log never printed is not a zero: "counters all zero" needs both of them.
+    let mut missing: Vec<&str> = Vec::new();
+    if !(nr_seen || since_seen) {
+        missing.push("not_ready_skips");
+    }
+    if !dnr_seen {
+        missing.push("draws_and_dispatches_not_run");
+    }
     let (status, detail) = if nr_max > 0.0 {
         (GateStatus::Fail, format!("{scope}: not_ready_skips_max={nr_max}"))
     } else if since_max > 0.0 {
@@ -851,6 +859,11 @@ fn gate_g1(
         (
             GateStatus::Hold,
             format!("no G1 counter receipt emitted in {scope}"),
+        )
+    } else if !missing.is_empty() {
+        (
+            GateStatus::Hold,
+            format!("missing counters in {scope}: {}", missing.join(", ")),
         )
     } else if wiped != Some(true) {
         let why = if wiped == Some(false) {
@@ -1196,6 +1209,21 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     });
     let receipt = ls_seen || la_seen || llh_seen || ll_seen || dll_seen || mz_seen || id_seen
         || ipf_seen || dm_seen || ei_seen;
+    // Like G2 and G3: every build is asked for the same counters, and one that the log never
+    // printed is not a zero.
+    let mut missing: Vec<&str> = Vec::new();
+    if !ls_seen {
+        missing.push("loops_stopped");
+    }
+    if !(ll_seen || dll_seen) {
+        missing.push("loop_limit");
+    }
+    if !mz_seen {
+        missing.push("mesh_yz_ignored");
+    }
+    if !id_seen {
+        missing.push("indirect_dropped");
+    }
     let (status, detail) = if ls_max > 0.0 || la_max > 0.0 || llh_max > 0.0 {
         (
             GateStatus::Fail,
@@ -1214,6 +1242,8 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
         (GateStatus::Fail, format!("dropped per frame: {ipf_max} indirect executions"))
     } else if !receipt {
         (GateStatus::Hold, "no G4 counter receipt".to_string())
+    } else if !missing.is_empty() {
+        (GateStatus::Hold, format!("missing counters: {}", missing.join(", ")))
     } else if dm_sum == 0.0 || ei_sum == 0.0 {
         (
             GateStatus::Hold,
@@ -1653,8 +1683,10 @@ pub fn audit(input: &Input) -> Audit {
 
     // Like the kits: an option the build does not have is listed, not held
     // against it. A readback with none of the expected options proves nothing.
+    // Without expected values there is nothing to hold the readback against: that is no proof either.
     let missingv = missing_keys.len();
-    let unverified = readbacks == 0 || (missingv > 0 && missingv == input.expect.len());
+    let nothing_expected = input.expect.is_empty();
+    let unverified = readbacks == 0 || nothing_expected || (missingv > 0 && missingv == input.expect.len());
     let parity_problems: Vec<String> = findings.iter().map(|f| f.what.clone()).collect();
     if missingv > 0 {
         findings.push(Finding {
@@ -1730,6 +1762,8 @@ pub fn audit(input: &Input) -> Audit {
     }
     let mut pdetail = if pstatus == GateStatus::Fail {
         parity_problems.join("; ")
+    } else if nothing_expected && readbacks > 0 {
+        "no expected console values to compare the readback with; console values unverified".to_string()
     } else if unverified {
         "no usable readback in either log; console values unverified".to_string()
     } else {
@@ -1934,6 +1968,12 @@ run complete\n";
 {"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_((HOST_)?NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|\\b([A-Z0-9]+_)?FAST_MATH[ \\t]*=[ \\t]*([1-9]|(all|on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
+    /// What `MEASURED_OK` reads back. A run with nothing expected proves nothing, so `base` expects this.
+    fn base_expect() -> &'static BTreeMap<String, String> {
+        static BASE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+        BASE.get_or_init(|| BTreeMap::from([("frame_rate".to_string(), "60".to_string())]))
+    }
+
     fn empty_expect() -> &'static BTreeMap<String, String> {
         static EMPTY: OnceLock<BTreeMap<String, String>> = OnceLock::new();
         EMPTY.get_or_init(BTreeMap::new)
@@ -1944,7 +1984,7 @@ run complete\n";
             cold_log: cold,
             measured_log: measured,
             console: "series-s",
-            expect: empty_expect(),
+            expect: base_expect(),
             cuts: &[],
             fps_cap: 60,
             frames: 500,
@@ -2262,6 +2302,23 @@ run complete\n";
         assert_eq!(a.overall, Verdict::Hold);
     }
 
+    /// A counter that the log never printed is not a zero.
+    #[test]
+    fn g1_holds_when_a_counter_was_never_printed() {
+        let made = "cold cache wipe complete\n60 fps; dropped per frame: 0 without a host pipeline (2 being made)\n";
+        let a = audit(&base(made, MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Hold, "detail was {}", a.g1.detail);
+        assert!(a.g1.detail.contains("missing counters in warmup-6zone: not_ready_skips, draws_and_dispatches_not_run"), "detail was {}", a.g1.detail);
+        let a = audit(&base(&COLD_OK.replace("draws_and_dispatches_not_run=0\n", ""), MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Hold);
+        assert!(a.g1.detail.contains("missing counters in warmup-6zone: draws_and_dispatches_not_run"), "detail was {}", a.g1.detail);
+        let a = audit(&base("cold cache wipe complete\nmade_without_blob=0\n", MEASURED_OK));
+        assert_eq!((a.g1.status, a.overall), (GateStatus::Hold, Verdict::Hold));
+        // A counter above zero still fails, whatever else is missing.
+        let a = audit(&base("cold cache wipe complete\n947 pipelines being made\nnot_ready_skips=5\n", MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Fail);
+    }
+
     #[test]
     fn g1_holds_when_the_cold_wipe_is_not_confirmed() {
         let mut inp = base(COLD_OK, MEASURED_OK);
@@ -2572,6 +2629,27 @@ structures_mb=800.5\n";
         assert!(a.g4.detail.contains("no G4 counter receipt"));
     }
 
+    /// The two sums alone say nothing about loops that were stopped or work that was dropped.
+    #[test]
+    fn g4_holds_when_a_counter_was_never_printed() {
+        let sums = "pass 2 measured\nDispatchMesh (X): 54000\nExecuteIndirect (X): 12000\n";
+        let a = audit(&base(COLD_OK, sums));
+        assert_eq!(a.g4.status, GateStatus::Hold, "detail was {}", a.g4.detail);
+        assert!(a.g4.detail.contains("missing counters: loops_stopped, loop_limit, mesh_yz_ignored, indirect_dropped"), "detail was {}", a.g4.detail);
+        for (gone, name) in [("loops_stopped=0 ", "loops_stopped"), ("loop_limit=0 mesh", "loop_limit"),
+            ("mesh_yz_ignored=0 ", "mesh_yz_ignored"), (" indirect_dropped=0", "indirect_dropped")] {
+            let a = audit(&base(COLD_OK, &MEASURED_OK.replace(gone, if name == "loop_limit" { "mesh" } else { "" })));
+            assert_eq!(a.g4.status, GateStatus::Hold, "without {name}: {}", a.g4.detail);
+            assert_eq!(a.g4.detail, format!("missing counters: {name}"));
+        }
+        // DEFAULT_LOOP_LIMIT says the loop limit as well.
+        let a = audit(&base(COLD_OK, &MEASURED_OK.replace("loop_limit=0 mesh", "DEFAULT_LOOP_LIMIT=0 mesh")));
+        assert_eq!(a.g4.status, GateStatus::Pass, "detail was {}", a.g4.detail);
+        // A counter above zero still fails, whatever else is missing.
+        let a = audit(&base(COLD_OK, &format!("{sums}indirect_dropped=3\n")));
+        assert_eq!(a.g4.status, GateStatus::Fail);
+    }
+
     #[test]
     fn g4_word_boundaries_stop_false_counters() {
         let m = format!("{MEASURED_OK}xindirect_dropped=9 xloops_stopped=9\n");
@@ -2640,6 +2718,17 @@ structures_mb=800.5\n";
         assert_eq!(a.parity.status, GateStatus::Hold);
         assert!(a.parity.detail.contains("console values unverified"));
         assert_eq!(a.readbacks, 0);
+    }
+
+    /// A profile's .expect file that is missing or empty leaves nothing to hold the readback against.
+    #[test]
+    fn parity_holds_when_nothing_is_expected() {
+        let a = audit(&expect_input(COLD_OK, MEASURED_OK, empty_expect()));
+        assert_eq!((a.parity.status, a.overall, a.readbacks), (GateStatus::Hold, Verdict::Hold, 1));
+        assert!(a.parity.detail.contains("no expected console values"), "detail was {}", a.parity.detail);
+        // Another console is still a fail.
+        let m = format!("console  Xbox Series X\n{MEASURED_OK}");
+        assert_eq!(audit(&expect_input(COLD_OK, &m, empty_expect())).parity.status, GateStatus::Fail);
     }
 
     #[test]

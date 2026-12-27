@@ -953,6 +953,16 @@ fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
 }
 
 fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
+    bundled_assets_places(project, cfg!(debug_assertions)).into_iter().find(|assets| {
+        assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() || assets.join(KIT_ZIP).is_file()
+    }).or_else(embedded_assets_root)
+}
+
+/// Where the kit's files may be, the first place first. `from_source` adds the places of a source checkout: the
+/// folder Meridian was built in, and `assets` in the folders above the exe and the working folder. A released
+/// Meridian does not look there. Without a kit beside it, it would take the scripts that it runs from a folder
+/// such as `C:\assets`, which any account of the PC can make, instead of the kit that is inside the exe.
+fn bundled_assets_places(project: &Value, from_source: bool) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(value) = std::env::var("BENCH_STUDIO_ASSETS") {
         if !value.trim().is_empty() {
@@ -976,6 +986,7 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
             candidates.push(repo.join("assets"));
         }
     }
+    if !from_source { return candidates; }
     if let Some(repo) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         candidates.push(repo.join("assets"));
     }
@@ -991,9 +1002,7 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|assets| {
-        assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() || assets.join(KIT_ZIP).is_file()
-    }).or_else(embedded_assets_root)
+    candidates
 }
 
 /// The kit compiled into the exe, so a downloaded Meridian works without an assets folder next to it.
@@ -1590,6 +1599,26 @@ fn permission_repair_targets() -> Vec<PathBuf> {
     targets
 }
 
+/// The folders in which a permission repair may be asked for: the kit folders of the project, its work folder, and
+/// where Meridian keeps its own data and the results of a kit that it cannot write to.
+fn permission_repair_scope(project: &Value) -> Vec<PathBuf> {
+    let kits = kit_roots(project);
+    let mut scope: Vec<PathBuf> = kits.iter().filter_map(|root| Some(results_fallback_root(root).parent()?.to_path_buf())).collect();
+    scope.extend(kits);
+    scope.extend([project_root(project), work_dir(project), app_data_dir()]);
+    scope.extend(persisted_results_fallback(project));
+    scope.retain(|folder| folder.is_absolute());
+    scope
+}
+
+/// Whether `folder` is one of `scope` or inside one of them, with links and `..` followed.
+fn inside_scope(folder: &Path, scope: &[PathBuf]) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    // A folder that denies everything cannot be resolved itself, but the one above it can.
+    let Some(folder) = real(folder).or_else(|| Some(real(folder.parent()?)?.join(folder.file_name()?))) else { return false };
+    scope.iter().filter_map(|root| real(root)).any(|root| folder.starts_with(root))
+}
+
 /// The folders of these that deny access and that a permission repair may change.
 fn locked_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
     folders.iter()
@@ -1797,6 +1826,13 @@ fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
     let existing: Vec<PathBuf> = requested.into_iter().filter(|path| path.is_dir()).collect();
     if existing.is_empty() {
         return json!({"ok": false, "message": "No existing kit folders were found to repair."});
+    }
+    // The page reads the folder names from a STOP message, and a build can print such a line with any folder in it.
+    let scope = permission_repair_scope(active_project(&read_state()));
+    if let Some(outside) = existing.iter().find(|path| !inside_scope(path, &scope)) {
+        return json!({"ok": false, "message": format!(
+            "Meridian repairs permissions only in the kit and work folders of this project. {} is not one of them, so nothing was changed.",
+            display_path(outside))});
     }
     if let Err(message) = run_elevated_permission_reset(&existing) {
         return json!({"ok": false, "message": message});
@@ -3642,12 +3678,11 @@ fn collect_process_tree(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     order
 }
 
+/// A process that Windows says nothing about counts as alive: a run that is taken for ended has no Abort any
+/// more, and a second run can start beside it.
 #[cfg(windows)]
 fn is_process_alive(pid: u32) -> bool {
-    let output = no_window(&mut Command::new("tasklist"))
-        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
-        .output();
-    output.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false)
+    memguard::process_runs(pid).unwrap_or(true)
 }
 
 #[cfg(not(windows))]
@@ -6779,14 +6814,27 @@ async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
             None => json!({"ok": false, "message": "This was not started in this window, and Abort cannot reach it now. Stop it where it was started."}),
         });
     }
+    let again = state.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
     if let Ok(mut q) = state.queue_running.lock() { *q = false; }
+    let flying = state.job_pid.lock().ok().is_some_and(|pid| pid.is_some())
+        && state.job_status.lock().ok().is_some_and(|status| flight_is_stopped_by_itself(&status));
+    // The flight sees the flag and asks its runner to stop, which keeps the zones that are done and closes the
+    // game. Ended from here, all of the flight is lost. A second Abort ends it at once.
+    if flying && !again {
+        return Ok(json!({"ok": true, "message": "Abort requested. The flight closes the game; press Abort again to end it at once."}));
+    }
     let pids = [state.job_pid.lock().ok().and_then(|g| *g), state.build_pid.lock().ok().and_then(|g| *g)];
     for pid in pids.into_iter().flatten() { kill_tree(pid).await; }
     if let Ok(mut guard) = state.job_pid.lock() { *guard = None; }
     if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
     if let Ok(mut started) = state.started_at.lock() { *started = None; }
     Ok(json!({"ok": true, "message": "Abort requested"}))
+}
+
+/// Whether what runs is a flight of the freecam kit, from its live status. Its loop looks for an Abort once a second.
+fn flight_is_stopped_by_itself(status: &Value) -> bool {
+    status["running"] == true && matches!(status["state"].as_str(), Some("WARM-UP" | "FREECAM"))
 }
 
 #[tauri::command]
@@ -8592,6 +8640,38 @@ mod tests {
         assert!(may_repair_permissions(tmp.path()));
     }
 
+    /// A Meridian without a kit beside it uses the kit inside its exe, not an `assets` folder that happens to be above it.
+    #[test]
+    fn a_released_meridian_does_not_look_for_kit_files_above_its_folder() {
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let above = [exe_dir.join("assets"), exe_dir.parent().unwrap().join("assets"), std::env::current_dir().unwrap().join("bench-studio-rs").join("assets")];
+        let (released, from_source) = (bundled_assets_places(&json!({}), false), bundled_assets_places(&json!({}), true));
+        assert!(released.contains(&exe_dir), "the kit of the release zip is beside the exe");
+        for place in above {
+            assert!(from_source.contains(&place), "{}", place.display());
+            assert!(!released.contains(&place), "{}", place.display());
+        }
+    }
+
+    /// The folder for Fix Permissions comes from a line of the log, which a build can write.
+    #[test]
+    fn permission_repair_stays_in_the_folders_of_the_project() {
+        let tmp = TestDir::new("repair-scope");
+        let (kit, work, other) = (tmp.path().join("kit"), tmp.path().join("work"), tmp.path().join("kit-of-another"));
+        for folder in [kit.join("results"), work.clone(), other.clone()] { fs::create_dir_all(folder).unwrap(); }
+        let scope = [kit.clone(), work.clone(), tmp.path().join("not-there")];
+        for inside in [kit.clone(), kit.join("results"), kit.join("results").join("new"), work.join(".").join("demo")] {
+            assert!(inside_scope(&inside, &scope), "{}", inside.display());
+        }
+        for outside in [other, tmp.path().to_path_buf(), kit.join(".."), kit.join("results").join("..").join("..").join("kit-of-another"),
+            tmp.path().join("not-there").join("a").join("b")] {
+            assert!(!inside_scope(&outside, &scope), "{}", outside.display());
+        }
+        let project = json!({"root": kit.to_string_lossy(), "build_dir": work.to_string_lossy()});
+        let own = permission_repair_scope(&project);
+        assert!(inside_scope(&work.join("demo"), &own) && !inside_scope(tmp.path(), &own));
+    }
+
     #[test]
     fn a_new_folder_needs_no_right_to_write_files_beside_it() {
         let tmp = TestDir::new("folders-only");
@@ -9156,6 +9236,14 @@ mod tests {
         );
         assert_eq!(may_start(Some(42), true), Err("A run is already active."));
         assert_eq!(may_start(None, false), Ok(()));
+    }
+
+    #[test]
+    fn abort_leaves_only_a_flight_to_end_by_itself() {
+        for state in ["WARM-UP", "FREECAM"] { assert!(flight_is_stopped_by_itself(&json!({"state": state, "running": true}))); }
+        for status in [json!({}), json!({"state": "FREECAM", "running": false}), json!({"state": "RECORDER", "running": true}), json!({"state": "RUNNING", "running": true})] {
+            assert!(!flight_is_stopped_by_itself(&status), "{status}");
+        }
     }
 
     /// Run Queue pressed during a queue must not put the item that runs, and the ones that are done, back to "queued".

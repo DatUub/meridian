@@ -553,7 +553,8 @@ foreach ($b in $chosen) {
         # Compile.
         $blog = Join-Path $BuildsDir "logs\build-$($b.Name).log"
         $rc = Invoke-Cargo $src $pk.Package $blog $true
-        if ($rc -ne 0 -and (Select-String -LiteralPath $blog -Pattern 'lock file|--locked' -SimpleMatch -Quiet)) {
+        # Two patterns, not one with "|": with -SimpleMatch a "|" is a character of the text, which no log has.
+        if ($rc -ne 0 -and (Select-String -LiteralPath $blog -Pattern 'lock file', '--locked' -SimpleMatch -Quiet)) {
             Info 'its Cargo.lock is out of date; compiling without --locked ...'
             $rc = Invoke-Cargo $src $pk.Package $blog $false
         }

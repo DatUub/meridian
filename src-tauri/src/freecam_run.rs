@@ -10,6 +10,8 @@ use crate::{audit, preflight};
 pub(crate) const MOST_REPEATS: u32 = 10;
 
 pub(crate) const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+/// How long a backend that was asked to stop has for it, before it is ended from outside.
+const STOP_GRACE: Duration = Duration::from_secs(30);
 
 pub(crate) fn flights_root(project: &Value) -> PathBuf {
     let work = work_dir(project);
@@ -475,6 +477,7 @@ impl Flight {
         };
         self.backend.prepare(&plan)?;
         let mut command = self.command(console, &plan, flight);
+        if self.backend.stop_line().is_some() { command.stdin(std::process::Stdio::piped()); }
         let which = if warmup { "Warm-up" } else { "Measured" };
         self.set_live(console.label(), warmup, "Starting");
         self.note(json!({"phase": if warmup { "warmup" } else { "measured" }, "scene": "Starting", "progress": 0.0, "live_fps": null}));
@@ -504,6 +507,9 @@ impl Flight {
 
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut stopped = false;
+        // Open up to the end: a closed stdin is not a stop for the backend, and `stop` is written to it.
+        let mut stdin = child.stdin.take();
+        let mut end_at = None::<Instant>;
         let exit = loop {
             tokio::select! {
                 result = child.wait() => break result.ok().and_then(|status| status.code()).unwrap_or(-1),
@@ -514,14 +520,32 @@ impl Flight {
                         if let Some(record) = &self.record { record.set(json!({"live_fps": fps.parse::<f64>().ok()})); }
                         self.sink.send("run:telemetry", json!({"fps": fps}));
                     }
-                    if let Some(record) = &self.record {
-                        record.save();
-                        // Abort in this process ends the backend itself.
-                        if !stopped && record.cancel_requested() {
-                            stopped = true;
+                    if let Some(record) = &self.record { record.save(); }
+                    if !stopped && self.aborted() {
+                        stopped = true;
+                        if self.record.as_ref().is_some_and(|record| record.cancel_requested()) {
                             log(&*self.sink, "stderr", "Freecam: stopped from another Meridian window or program.".to_string());
-                            if let Some(pid) = child.id() { kill_tree(pid).await; }
                         }
+                        // A backend that knows the word ends itself: it gives the camera back, keeps the zones that
+                        // are done and closes the game. Ended from outside, all of the flight is lost.
+                        let asked = match (self.backend.stop_line(), stdin.as_mut()) {
+                            (Some(line), Some(pipe)) => {
+                                use tokio::io::AsyncWriteExt;
+                                pipe.write_all(format!("{line}\n").as_bytes()).await.is_ok() && pipe.flush().await.is_ok()
+                            }
+                            _ => false,
+                        };
+                        if asked {
+                            log(&*self.sink, "stdout", format!("Freecam: asked {} to stop. It keeps the zones that are done and closes the game.", self.backend.program()));
+                            end_at = Some(Instant::now() + STOP_GRACE);
+                        } else if let Some(pid) = child.id() {
+                            kill_tree(pid).await;
+                        }
+                    }
+                    if end_at.is_some_and(|at| Instant::now() >= at) {
+                        end_at = None;
+                        log(&*self.sink, "stderr", format!("Freecam: {} did not end by itself, so it is ended now.", self.backend.program()));
+                        if let Some(pid) = child.id() { kill_tree(pid).await; }
                     }
                 }
             }
@@ -1078,6 +1102,49 @@ mod tests {
             let log = "`0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1), ignored\nreadback #1: grass_lod=1 frame_rate=60\n".to_string();
             self.0.read(runs_dir, exit, exit_note).map(|landed| Landed { log, ..landed })
         }
+    }
+
+    /// A program that waits for a line on its stdin, writes it down and ends, as the runner does for `stop`.
+    struct Listens(Pretend);
+
+    impl FlightBackend for Listens {
+        fn program(&self) -> &'static str { self.0.program() }
+        fn tool(&self) -> &freecam::Tool { self.0.tool() }
+        fn command(&self, _: &freecam::Plan) -> tokio::process::Command {
+            let mut command = tokio::process::Command::new("powershell");
+            command.args(["-NoProfile", "-NonInteractive", "-Command", "$said = [Console]::In.ReadLine(); Set-Content -LiteralPath said.txt -Value $said"]);
+            command
+        }
+        fn progress(&self, line: &str) -> Option<freecam::Progress> { self.0.progress(line) }
+        fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> { self.0.live_log(runs_dir) }
+        fn describe(&self, summary: &mut Value) { self.0.describe(summary) }
+        fn explain_exit(&self, exit: i32) -> Option<&'static str> { self.0.explain_exit(exit) }
+        fn stop_line(&self) -> Option<&'static str> { Some("stop") }
+        fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String> { self.0.read(runs_dir, exit, exit_note) }
+    }
+
+    /// Abort asks the runner to stop and lets it end by itself: ended from outside, it cannot keep the zones
+    /// that are done or close the game the normal way.
+    #[cfg(windows)]
+    #[test]
+    fn a_cancelled_flight_asks_its_backend_to_stop_before_it_ends_it() {
+        let dir = build_repairs::ScratchFolder::new("cancel-stop").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        let mut flight = flight(&dir.0, Arc::default(), Arc::new(Listens(Pretend { tool: tool(), line: "" })));
+        flight.lock = runs.acquire().ok();
+        let begun = flight.begin(&runs, Console::S);
+        let id = begun.run_id().to_string();
+        let started = Instant::now();
+        let finished = tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // The flight has started its backend by then.
+            let ask = async { tokio::time::sleep(Duration::from_secs(8)).await; runs.request_cancel(&id).unwrap(); };
+            tokio::join!(flight.run(&runs, vec![Console::S], Some(begun)), ask).0
+        });
+        assert!(!finished);
+        assert!(started.elapsed() < STOP_GRACE, "it ended by itself: {:?}", started.elapsed());
+        assert_eq!(runs.read(&id).unwrap()["state"], "cancelled");
+        let said = fs::read_to_string(dir.0.join("freecam").join(&id).join("said.txt")).expect("the backend was ended before it could answer");
+        assert_eq!(said.trim(), "stop");
     }
 
     /// The flights of a series are one run flown several times: the ones without a warm-up use the closest value

@@ -53,7 +53,8 @@ static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 const REFUSED: i32 = 2;
 
 /// Programs that must not run beside a measurement: games, benchmarks,
-/// compilers. The names' starts, in lower case.
+/// compilers. The names' starts, in lower case. After a start without a
+/// dot at its end the name must not go on with a letter.
 const BUSY: [&str; 16] = [
     "mothercore",
     "oreo",
@@ -77,9 +78,17 @@ fn busy<'a>(names: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
     names
         .filter(|n| {
             let n = n.to_lowercase();
-            BUSY.iter().any(|b| n.starts_with(b))
+            BUSY.iter().any(|b| starts_with_word(&n, b))
         })
         .collect()
+}
+
+/// A build is `revive.exe` or `revive-2.exe`, but `ReviveOverlay.exe` is a
+/// tool for VR headsets, and `clangd.exe` waits for an editor and compiles
+/// nothing: a name that goes on with a letter is another program.
+fn starts_with_word(name: &str, start: &str) -> bool {
+    name.strip_prefix(start)
+        .is_some_and(|rest| start.ends_with('.') || !rest.starts_with(char::is_alphabetic))
 }
 
 /// One line on stdout.
@@ -371,6 +380,23 @@ mod tests {
     fn other_games_and_builds_forbid_a_flight() {
         let running = ["explorer.exe", "Mothercore-launcher.exe", "cl.exe", "clipboard.exe"];
         assert_eq!(busy(running.into_iter()), ["Mothercore-launcher.exe", "cl.exe"]);
+    }
+
+    #[test]
+    fn a_program_whose_name_only_starts_like_a_build_does_not_forbid_a_flight() {
+        let other = ["ReviveOverlay.exe", "ReviveInjector_x64.exe", "clangd.exe", "linkedin.exe"];
+        assert_eq!(busy(other.into_iter()), [""; 0]);
+        let builds = [
+            "revive.exe",
+            "Revive-2.exe",
+            "clang.exe",
+            "clang++.exe",
+            "clang-cl.exe",
+            "game_scarlett_master.exe",
+            "link.exe",
+            "victory2.exe",
+        ];
+        assert_eq!(busy(builds.into_iter()), builds);
     }
 
     #[test]

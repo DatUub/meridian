@@ -310,7 +310,13 @@ fn started(id: &str, slug: &str, name: &str, console: &str) -> Value {
 
 /// Ctrl+C ends the game too.
 async fn cancel_on_ctrl_c(runs: &Runs, id: String) {
-    while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&id); }
+    while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&run_to_cancel(runs, &id)); }
+}
+
+/// The run that this process flies now. Each flight of `--repeat` has an id of its own, and a cancel file for the
+/// first one is read by nobody once the second flies. `first`: the id that was printed, for the time before a record.
+fn run_to_cancel(runs: &Runs, first: &str) -> String {
+    runs.active().and_then(|run| Some(run["run_id"].as_str()?.to_string())).unwrap_or_else(|| first.to_string())
 }
 
 /// Quotes one argument for Windows `CommandLineToArgvW` (used by `Start-Process -ArgumentList`).
@@ -925,6 +931,22 @@ mod tests {
             assert_eq!(finished.earlier_zips, ["D:\\zips\\game-ss.zip"]);
             assert_eq!(finished.zip_marker.as_deref(), Some("D:\\zips\\game-sx.zip"));
         });
+    }
+
+    /// Ctrl+C in the second flight of a series must reach that flight.
+    #[test]
+    fn ctrl_c_cancels_the_flight_that_flies_now() {
+        let dir = build_repairs::ScratchFolder::new("cli-ctrl-c").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        assert_eq!(run_to_cancel(&runs, "first"), "first", "nothing flies yet");
+        let _lock = runs.acquire().unwrap();
+        let first = runs.begin("first", "freecam", "Game", None, "2026-12-27T10:00:00Z");
+        assert_eq!(run_to_cancel(&runs, "first"), "first");
+        first.finish("completed", "");
+        let second = runs.begin("second", "freecam", "Game", None, "2026-12-27T10:10:00Z");
+        assert_eq!(run_to_cancel(&runs, "first"), "second");
+        runs.request_cancel(&run_to_cancel(&runs, "first")).unwrap();
+        assert!(second.cancel_requested());
     }
 
     #[test]

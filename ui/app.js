@@ -2030,7 +2030,8 @@
   function seriesHtml(flight) {
     if (!flight.series) return "";
     const spread = seriesSpread(seriesFlights(flight));
-    const place = `Flight ${flight.series.index} of ${flight.series.count}`;
+    // freecam.json is a file on the disk, and one from somewhere else can hold anything in these two.
+    const place = `Flight ${esc(flight.series.index)} of ${esc(flight.series.count)}`;
     if (!spread) return `<div class="hint">${place} in one go. The spread shows when two of them have a result.</div>`;
     const line = (label, one) => one ? `<div class="kv"><span class="k">${label}</span><span class="v">mean ${oneDecimal(one.mean)}, median ${oneDecimal(one.median)}, from ${oneDecimal(one.min)} to ${oneDecimal(one.max)} FPS (spread ${oneDecimal(one.percent)}%)</span></div>` : "";
     return `<details class="flight-findings" open><summary>${place}, ${spread.count} with a result</summary>${line("Average FPS", spread.avg)}${line("1% low", spread.low1)}</details>`;

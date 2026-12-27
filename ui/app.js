@@ -829,26 +829,26 @@
 
   function setupChecklist() {
     const rows = [];
-    const row = (ok, name, detail) => rows.push(`<li><span class="setup-mark">${ok ? "✓" : "○"}</span><div><strong>${esc(name)}</strong><div>${esc(detail)}</div></div></li>`);
+    const row = (ok, name, detail) => rows.push(`<li title="${esc(detail)}"><span class="setup-mark ${ok ? "ok" : ""}">${ok ? "✓" : "○"}</span><div class="setup-text"><strong>${esc(name)}</strong><span>${esc(detail)}</span></div></li>`);
     const project = state.project || {};
-    row(capture?.gameReady, "Game executable", !capture ? "Checking game path…" : capture.gameReady ? (project.game || "Found in the kit configuration.") : "Check the game path in Settings.");
+    row(capture?.gameReady, "Game", !capture ? "Checking…" : capture.gameReady ? "Ready" : "Set in Settings");
     const card = selectedBenchBuild();
-    row(card && !card.blocked && buildHasExe(card), "Build", card ? `${card.name || card.slug} · ${buildStatusFor(card)}` : "Add a build to get started.");
+    row(card && !card.blocked && buildHasExe(card), "Build", card ? `${card.name || card.slug} · ${buildStatusFor(card)}` : "None selected");
     if (project.platform === "linux") {
-      row(capture?.proton, "Proton", capture?.proton ? "Proton found." : capture?.multiple ? "Select one Proton version in config.linux.json." : capture ? "Check the Proton path with run-linux.sh --check." : "Checking Steam folders…");
-      row(capture?.mangohud, "MangoHud", capture?.mangohud ? "Vulkan layer found. Logging is checked during the first pass." : capture?.disabled ? "Logging disabled in config.linux.json." : capture ? "Check the MangoHud Vulkan layer with run-linux.sh --check." : "Checking Vulkan layers…");
+      row(capture?.proton, "Proton", capture?.proton ? "Found" : capture?.multiple ? "Pick in config" : capture ? "Check config" : "Checking…");
+      row(capture?.mangohud, "MangoHud", capture?.mangohud ? "Layer found" : capture?.disabled ? "Disabled" : capture ? "Check layer" : "Checking…");
     } else if (project.platform === "windows") {
-      const problem = state.presentmonProblem || (capture?.mayRecord === false ? "Frame capture requires permission. Check Settings." : "");
-      row(!problem && capture?.mayRecord, "PresentMon", problem || (capture?.mayRecord ? "Capture permissions available." : "Checking capture permissions…"));
+      const problem = state.presentmonProblem || (capture?.mayRecord === false ? "Needs permission" : "");
+      row(!problem && capture?.mayRecord, "PresentMon", problem || (capture?.mayRecord ? "Ready" : "Checking…"));
     }
     const count = (state.queue || []).filter(q => !q.paused).length;
-    row(count, "Run queue", count ? `${count} unpaused. Choose Run Selected or Run Queue.` : "Queue a build from Builds.");
-    return `<section id="benchChecklist"><h3>Before you run</h3><ul>${rows.join("")}</ul></section>`;
+    row(count, "Queue", count ? `${count} ready` : "Empty");
+    return `<div class="field-label">Checks</div><ul class="sidebar-checks-list">${rows.join("")}</ul>`;
   }
 
   function refreshChecklist() {
-    const list = $("#benchChecklist");
-    if (list) list.outerHTML = setupChecklist();
+    const box = $("#sidebarChecks");
+    if (box) box.innerHTML = setupChecklist();
   }
 
   function renderBenchmarks() {
@@ -893,7 +893,7 @@
         <section class="bench-main">
           <div class="glass-card console-card">
             <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open the folder with the logs">Open Logs Folder</button></div></div>
-            ${!liveLogLines.length && !state.live?.running ? setupChecklist() : ""}
+            ${!liveLogLines.length && !state.live?.running ? `<div class="muted" style="padding:12px;">Idle — select a build and click Run Selected or Run Queue.</div>` : ""}
             <pre class="live-console ${!liveLogLines.length && !state.live?.running ? "hidden" : ""}" id="liveConsole">${esc(consoleText)}</pre>
           </div>
         </section>

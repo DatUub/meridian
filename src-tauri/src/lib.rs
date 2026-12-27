@@ -6588,21 +6588,101 @@ async fn run_selected_build(app: AppHandle, state: State<'_, AppState>, slug: Op
     spawn_run(app, &state, slug, false).await
 }
 
+/// Estimated free disk space needed per unbuilt queued build (source + target + shader cache).
+const QUEUE_BUILD_ESTIMATE_GB: f64 = 12.0;
+
+fn check_queue_storage(project: &Value, unbuilt_count: usize) -> Result<(), String> {
+    if unbuilt_count == 0 { return Ok(()); }
+    let work = work_dir(project);
+    let check_path = if work.exists() { work } else { project_root(project) };
+    let Some(free_bytes) = free_disk_bytes(&check_path) else { return Ok(()); };
+    let free_gb = free_bytes as f64 / (1u64 << 30) as f64;
+    let needed_gb = (unbuilt_count as f64) * QUEUE_BUILD_ESTIMATE_GB + RUN_MIN_FREE_GB;
+    if free_gb < needed_gb {
+        return Err(format!(
+            "Not enough free disk space for {} unbuilt queue item(s): {:.1} GB free on {}, need at least {:.0} GB ({:.0} GB/build + {:.0} GB floor).",
+            unbuilt_count, free_gb, check_path.display(), needed_gb, QUEUE_BUILD_ESTIMATE_GB, RUN_MIN_FREE_GB
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
     // Reset every unpaused item to queued so the sequential runner processes the whole queue.
     let mut st = read_state();
     let idx = active_index(&st);
-    if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-        for item in queue.iter_mut() {
-            let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !paused {
-                item["status"] = json!("queued");
-                item["last_result"] = json!("");
+    let mut unbuilt_slugs: Vec<String> = Vec::new();
+    {
+        let project = &mut st["projects"][idx];
+        if let Some(queue) = project["run_queue"].as_array_mut() {
+            for item in queue.iter_mut() {
+                let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !paused {
+                    item["status"] = json!("queued");
+                    item["last_result"] = json!("");
+                }
             }
+        }
+        if let Some(queue) = project["run_queue"].as_array() {
+            for item in queue {
+                let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+                let slug = item.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let source = item.get("source").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if !paused && !slug.is_empty() && !source.is_empty() && resolve_executable_path(project, item, slug).is_empty() {
+                    if !unbuilt_slugs.iter().any(|s| s.eq_ignore_ascii_case(slug)) {
+                        unbuilt_slugs.push(slug.to_string());
+                    }
+                }
+            }
+        }
+        if let Err(msg) = check_queue_storage(project, unbuilt_slugs.len()) {
+            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Queue blocked: {}", msg)}));
+            return Ok(json!({"ok": false, "message": msg}));
         }
     }
     let _ = write_state(&st);
+    if !unbuilt_slugs.is_empty() {
+        let count = unbuilt_slugs.len();
+        let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Queue pre-build: storage check passed; building {} unbuilt item(s) first...", count)}));
+        if let Ok(mut q) = state.queue_running.lock() { *q = true; }
+        if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
+        let app_bg = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let st_handle = app_bg.state::<AppState>();
+            for (i, slug) in unbuilt_slugs.iter().enumerate() {
+                if st_handle.abort_flag.lock().map(|a| *a).unwrap_or(false) {
+                    let _ = app_bg.emit("run:log", json!({"stream":"stderr","line":"Queue pre-build aborted."}));
+                    if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
+                    return;
+                }
+                let st_now = read_state();
+                if let Err(msg) = check_queue_storage(active_project(&st_now), unbuilt_slugs.len() - i) {
+                    let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build stopped: {}", msg)}));
+                    if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
+                    return;
+                }
+                let _ = app_bg.emit("run:log", json!({"stream":"stdout","line": format!("Queue pre-build ({}/{}): building {}...", i + 1, unbuilt_slugs.len(), slug)}));
+                let res = start_build(app_bg.clone(), &st_handle, slug.clone(), None).await;
+                let started = res.as_ref().ok().and_then(|v| v.get("ok")).and_then(|v| v.as_bool()).unwrap_or(false);
+                if !started {
+                    let detail = res.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from)).unwrap_or_else(|| "Build failed to start".into());
+                    let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build: skipping {} ({})", slug, detail)}));
+                    continue;
+                }
+                while st_handle.build_active.lock().map(|b| *b).unwrap_or(false) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+            if st_handle.abort_flag.lock().map(|a| *a).unwrap_or(false) {
+                if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
+                return;
+            }
+            let _ = app_bg.emit("run:log", json!({"stream":"stdout","line":"Queue pre-build finished; starting queued runs..."}));
+            let _ = spawn_run(app_bg.clone(), &st_handle, None, true).await;
+        });
+        return Ok(json!({"ok": true, "message": format!("Building {} unbuilt queue item(s) first, then running queue...", count)}));
+    }
     spawn_run(app, &state, None, true).await
 }
 

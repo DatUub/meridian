@@ -10,7 +10,7 @@
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-0f766e?style=flat-square"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-334155?style=flat-square">
   <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-334155?style=flat-square">
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-334155?style=flat-square">
+  <img alt="Platform: Windows | Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-334155?style=flat-square">
 </p>
 
 **Uniform benchmarking & parity verification.**
@@ -24,17 +24,22 @@ Meridian was called **Dora Bench** until v0.2.0-rc3a. See [Coming from Dora Benc
 - **Verified:** a gate receipt says what the log proves and what it does not.
 - **Offline first:** no telemetry and no automatic network requests. You upload result files yourself, if you want to.
 
-Meridian runs on Windows and has two kits. They keep separate results and never run at the same time:
+Meridian runs on **Windows and Linux** and has two kits. They keep separate results and never run at the same time:
 
-- **Freecam (default)** flies the camera along the same track for every build. See [Freecam](#freecam).
-- **Activity Kit** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene.
+- **Freecam (default)** flies the camera along the same track for every build (PresentMon on Windows, MangoHud on Linux). See [Freecam](#freecam).
+- **Activity Kit** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Supports Windows builds, Proton on Linux, and native Linux builds (`run.sh` / ELF). Scripted input can get stuck on scenery or in a scene.
 
 ## Quick Start
 
-1. Download the latest release from the [Releases page](https://github.com/ERROR890/meridian/releases). Take `Meridian-<version>-win-x64.zip`; the `-update-` zip is for the in-app updater.
+**Windows**
+1. Download `Meridian-<version>-win-x64.zip` from the [Releases page](https://github.com/ERROR890/meridian/releases) (the `-update-` zip is for the in-app updater).
 2. Extract the archive and start `Meridian.exe`. Both kits need the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results**: **Gates** there shows every gate of the build and run you choose.
+
+**Linux**
+1. Download `Meridian-<version>-linux-x86_64.AppImage` from the [Releases page](https://github.com/ERROR890/meridian/releases), make it executable (`chmod +x`), and launch it.
+2. Ensure **MangoHud** and **Proton** (or a native Linux build with `run.sh` / ELF binary) are installed. See [assets/activity-kit/docs/LINUX.md](assets/activity-kit/docs/LINUX.md) for setup details.
 
 ## Architecture
 

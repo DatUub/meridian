@@ -394,6 +394,16 @@ class Rerun(Folder):
         self.assertEqual([p.name for p in run.iterdir()], ["city.stdout.log"])
 
 
+class KitConfig(Folder):
+    def test_a_path_with_letters_outside_ascii_is_read_with_or_without_the_mark(self):
+        # Setup saves config.ps1 with a byte order mark when a path has such a letter, for Windows PowerShell.
+        game = "D:\\Spiele\\J\u00f6rg\\game.exe"
+        for encoding in ("utf-8-sig", "utf-8"):
+            (self.dir / "config.ps1").write_text(f"# kit\n$GameExe = '{game}'\n$BuildsDir = 'E:\\work'\n", encoding=encoding)
+            self.assertEqual(fairkit_mode.parse_kit_config(self.dir),
+                             {"game_exe": game, "builds_dir": "E:\\work", "bench_presentmon": ""}, encoding)
+
+
 class Zip(Folder):
     def test_no_personal_paths_saves_or_dumps(self):
         run = self.dir / "results" / "a-ss"

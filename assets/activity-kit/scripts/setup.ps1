@@ -119,7 +119,10 @@ function Set-ConfigValue([string]$name, [string]$value) {
     $re = '(?m)^\$' + $name + " = '[^\r\n]*'"
     if (-not [regex]::IsMatch($t, $re)) { Fail "config.ps1 has no line for $name. Unzip the kit again." }
     $t = [regex]::Replace($t, $re, { param($m) $line })
-    [IO.File]::WriteAllText($p, $t)
+    # Windows PowerShell reads a script without a byte order mark in the code page of the PC, not as UTF-8. A path
+    # with a letter outside ASCII then comes back as other letters, and the bench says "Game not found". With the
+    # mark the path is read as it was saved. A file with ASCII only stays as it was.
+    [IO.File]::WriteAllText($p, $t, (New-Object Text.UTF8Encoding ($t -cmatch '[^\x00-\x7F]')))
 }
 # Runs a program with its output in a log file (Windows PowerShell treats a program's progress text as errors
 # otherwise). Returns the exit code.

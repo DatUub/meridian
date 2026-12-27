@@ -6,6 +6,17 @@
 - Prepare shaders with the pass environment, including the console, ray tracing switches and restored defaults.
 - Retry black output unchanged. Confirm that the original settings fail and changing only the suspect switch works.
 
+## 27 Dec 2026: game paths with other letters, and a bench window that ends
+
+- Setup saved `config.ps1` as UTF-8 without a byte order mark, and Windows PowerShell reads such a script in the code
+  page of the PC. A game path with a letter outside ASCII (an umlaut, an accent, Cyrillic) came back as other letters,
+  so the bench said "Game not found" although Setup had found the game. Setup now saves the file with the mark when
+  it has such a letter. If you have this problem, run Setup again: it asks for the game once more and saves the path
+  right. A file with ASCII only stays as it was.
+- Without administrator rights, "2 - Run bench.cmd" starts the bench in a hidden elevated window and shows its log.
+  When something closed that window, or Windows ended it, the first window waited for ever. It now ends with a STOP
+  message and exit code 1.
+
 ## 27 Dec 2026: a rerun no longer carries the results of an earlier run
 
 - The results folder of a build is used again when the build is run again, and by the PowerShell kit for its second

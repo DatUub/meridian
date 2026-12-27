@@ -888,7 +888,7 @@ fn carry_over_kit_settings(exe_dir: &Path) {
     let configs = OLD_KIT_DIRS.iter().map(|dir| exe_dir.join(dir).join("config.ps1"));
     let new = exe_dir.join(KIT_DIR).join("config.ps1");
     let Ok(current) = fs::read_to_string(&new) else { return; };
-    let merged = configs.filter_map(|old| fs::read_to_string(old).ok()).fold(current.clone(), |text, old| merge_kit_config(&text, &old));
+    let merged = marked_kit_config(&configs.filter_map(|old| fs::read_to_string(old).ok()).fold(current.clone(), |text, old| merge_kit_config(&text, &old)));
     if merged != current {
         if let Err(err) = fs::write(&new, merged) { eprintln!("[kit-sync] Could not write {}: {}", new.display(), err); }
     }
@@ -1448,7 +1448,7 @@ fn sync_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
 fn sync_kit_config(src: &Path, dst: &Path) -> Result<(), String> {
     let read = |path: &Path| fs::read_to_string(path).map_err(|e| format!("Could not read {}: {}", path.display(), e));
     let installed = read(dst)?;
-    let merged = merge_kit_config(&read(src)?, &installed);
+    let merged = marked_kit_config(&merge_kit_config(&read(src)?, &installed));
     if merged == installed { return Ok(()); }
     fs::write(dst, merged).map_err(|e| format!("Could not write {}: {}", dst.display(), e))
 }
@@ -1856,7 +1856,27 @@ fn resolve_results_root(kit_root: &Path, project: &Value) -> (ResultsRoot, Vec<S
 /// reset, then re-probes every folder. With no `paths`, it covers the current project's
 /// kit roots. Returns per-folder results so the UI can show what is still blocked.
 #[tauri::command]
-fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
+async fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
+    // The repair waits for the answer to a Windows prompt and for the reset itself. A command that is not async
+    // runs on the thread of the window, which would not answer for that long.
+    tokio::task::spawn_blocking(move || repair_permissions(paths)).await
+        .unwrap_or_else(|err| json!({"ok": false, "message": err.to_string()}))
+}
+
+/// Set while a permission repair runs. Several views have a button for it, and the window answers during one.
+static PERMISSION_REPAIR_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn repair_permissions(paths: Option<Vec<String>>) -> Value {
+    use std::sync::atomic::Ordering;
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) { PERMISSION_REPAIR_RUNNING.store(false, Ordering::SeqCst); }
+    }
+    // A second one would ask Windows again and reset the same folders at the same time.
+    if PERMISSION_REPAIR_RUNNING.swap(true, Ordering::SeqCst) {
+        return json!({"ok": false, "message": "A permission repair is already running. Answer the Windows prompt, or wait until it has ended."});
+    }
+    let _running = Running;
     let mut requested: Vec<PathBuf> = paths.into_iter().flatten()
         .map(|path| PathBuf::from(path.trim()))
         .filter(|path| !path.as_os_str().is_empty())
@@ -5585,7 +5605,7 @@ fn linux_game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
 fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
     let config = fs::read(kit_root.join("config.ps1")).ok()?;
     let config = String::from_utf8_lossy(&config);
-    let own = config.lines().find_map(|line| line.trim().strip_prefix("$GameExe")?.trim_start().strip_prefix('='))?;
+    let own = config.trim_start_matches(BYTE_ORDER_MARK).lines().find_map(|line| line.trim().strip_prefix("$GameExe")?.trim_start().strip_prefix('='))?;
     let game = if game_exe.is_empty() { own.trim().trim_matches(['\'', '"']) } else { game_exe };
     if game.is_empty() {
         return Some("No game is chosen yet. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again. The build is fine and does not need to be built again.".to_string());
@@ -6002,10 +6022,21 @@ fn kit_builds_dir(project: &Value, kit_root: &Path) -> PathBuf {
     kit_root.ancestors().last().unwrap_or(kit_root).join("activity-bench-work")
 }
 
+/// What a config.ps1 with a letter outside ASCII starts with. See `marked_kit_config`.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// A config.ps1 as it is saved: with a byte order mark when it has a letter outside ASCII, as the kit's Setup
+/// saves it. Windows PowerShell reads a script without the mark in the code page of the PC, so a game path
+/// with such a letter would come back as other letters, and the bench would not find the game.
+fn marked_kit_config(text: &str) -> String {
+    let text = text.trim_start_matches(BYTE_ORDER_MARK);
+    if text.is_ascii() { text.to_string() } else { format!("{BYTE_ORDER_MARK}{text}") }
+}
+
 /// The non-empty value of a `$Name = '...'` line in the kit's config.ps1.
 fn kit_config_value(config: &str, name: &str) -> Option<String> {
     let prefix = format!("${} = '", name);
-    config.lines()
+    config.trim_start_matches(BYTE_ORDER_MARK).lines()
         .find_map(|line| line.strip_prefix(prefix.as_str())?.trim_end().strip_suffix('\''))
         .map(|value| value.replace("''", "'"))
         .filter(|value| !value.trim().is_empty())
@@ -6014,7 +6045,7 @@ fn kit_config_value(config: &str, name: &str) -> Option<String> {
 /// The bundled config.ps1 with the values Setup saved in the installed one (game path, work
 /// folder), so a kit sync does not forget them.
 fn merge_kit_config(bundled: &str, installed: &str) -> String {
-    let mut merged = bundled.to_string();
+    let mut merged = bundled.trim_start_matches(BYTE_ORDER_MARK).to_string();
     for name in ["GameExe", "BuildsDir"] {
         let empty = format!("${} = ''", name);
         let at = if merged.starts_with(&empty) { Some(0) } else { merged.find(&format!("\n{}", empty)).map(|i| i + 1) };
@@ -7971,6 +8002,104 @@ mod tests {
         assert_eq!(merge_kit_config(&bundled, "$GameExe = ''\r\n"), bundled);
     }
 
+    /// Setup saved config.ps1 as UTF-8 without a byte order mark, and Windows PowerShell reads such a script in the
+    /// code page of the PC. A game in a folder with a letter outside ASCII was "not found" by the bench although
+    /// Setup had just found it.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_path_with_letters_outside_ascii_is_read_back_as_setup_saved_it() {
+        let tmp = TestDir::new("config-letters");
+        let kit = tmp.path().join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        let config = kit.join("config.ps1");
+        let setup = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/setup.ps1")).unwrap().replace("\r\n", "\n");
+        let start = setup.find("function Set-ConfigValue").unwrap();
+        let save = &setup[start..start + setup[start..].find("# Runs a program with its output in a log file").unwrap()];
+        fs::write(tmp.path().join("save.ps1"), format!("param($Kit, $Name, $Value)\nfunction Fail($m) {{ throw $m }}\n{save}\nSet-ConfigValue $Name $Value\n")).unwrap();
+        // The letters go out as numbers, so that the code page of the pipe does not count.
+        fs::write(tmp.path().join("read.ps1"),
+            "param($Kit)\n. (Join-Path $Kit 'config.ps1')\n(($GameExe + '|' + $BuildsDir).ToCharArray() | ForEach-Object { [int]$_ }) -join ' '\n").unwrap();
+        let powershell = |script: &str, args: &[&str]| {
+            let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(tmp.path().join(script)).arg(&kit).args(args).output().unwrap();
+            assert!(done.status.success(), "{script}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).trim().to_string()
+        };
+        let read_back = || powershell("read.ps1", &[]).split(' ').map(|code| char::from_u32(code.parse().unwrap()).unwrap()).collect::<String>();
+        let marked = || fs::read(&config).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]);
+
+        fs::write(&config, "# kit\n$GameExe = ''\n$BuildsDir = ''\n").unwrap();
+        powershell("save.ps1", &["BuildsDir", "E:\\work"]);
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# kit\n$GameExe = ''\n$BuildsDir = 'E:\\work'\n", "a file with ASCII only stays as it was");
+        // One letter that the code page of most PCs has, and some that it does not have.
+        let game = "D:\\Spiele\\J\u{f6}rg\\\u{438}\u{433}\u{440}\u{430}\\game.exe";
+        powershell("save.ps1", &["GameExe", game]);
+        assert!(marked());
+        assert_eq!(read_back(), format!("{game}|E:\\work"));
+        powershell("save.ps1", &["BuildsDir", "F:\\other"]);
+        assert_eq!(read_back(), format!("{game}|F:\\other"), "a second save reads the mark and keeps it");
+
+        // Meridian reads the same file, and its kit sync writes it again.
+        assert_eq!(kit_config_value(&fs::read_to_string(&config).unwrap(), "GameExe").as_deref(), Some(game));
+        assert!(game_path_problem("", &kit).is_some_and(|problem| problem.contains(game)));
+        let bundled = tmp.path().join("bundled.ps1");
+        fs::write(&bundled, "# a newer kit\n$GameExe = ''\n$BuildsDir = ''\n").unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert!(marked() && fs::read_to_string(&config).unwrap().contains("# a newer kit"));
+        assert_eq!(read_back(), format!("{game}|F:\\other"));
+        let synced = fs::read(&config).unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), synced, "a second sync changes nothing");
+        // What an older Setup saved without the mark gets it with the next sync.
+        fs::write(&config, format!("# a newer kit\n$GameExe = '{game}'\n$BuildsDir = ''\n")).unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert!(marked());
+        assert_eq!(read_back(), format!("{game}|"));
+    }
+
+    /// "2 - Run bench.cmd" without administrator rights starts the bench elevated and shows its log. It waited only
+    /// for the completion marker of that run, so a run that was closed left the first window waiting for ever.
+    #[cfg(windows)]
+    #[test]
+    fn the_window_that_follows_an_elevated_bench_ends_when_that_bench_is_gone() {
+        let tmp = TestDir::new("elevated-gone");
+        let text = fs::read_to_string(repo_assets().join(KIT_DIR).join("Start-Bench.ps1")).unwrap().replace("\r\n", "\n");
+        let (from, to) = ("    $offset = 0L\n", "    exit $elevRc\n");
+        let start = text.find(from).unwrap();
+        let follow = &text[start..start + text[start..].find(to).unwrap() + to.len()];
+        // The stand-in for the elevated bench writes a line to the log, and then its marker or nothing.
+        let script = tmp.path().join("follow.ps1");
+        fs::write(&script, format!("param($Log, $Marker)\n$elevLog = $Log\n$donePath = $Log + '.done'\n\
+            $work = \"Add-Content -LiteralPath '$Log' -Value 'pass 1 of 2' -Encoding Unicode\"\n\
+            if ($Marker) {{ $work += \"; Set-Content -LiteralPath '$donePath' -Value $Marker -Encoding ascii\" }}\n\
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($work))\n\
+            $elevated = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-EncodedCommand', $encoded\n{follow}")).unwrap();
+        let run = |marker: Option<&str>| {
+            let log = tmp.path().join(format!("elevated-{}.log", marker.unwrap_or("none")));
+            let mut child = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(&log).args(marker)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let begun = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if begun.elapsed() > Duration::from_secs(120) {
+                    let _ = child.kill();
+                    panic!("the window still waits for a bench that is gone");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let done = child.wait_with_output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&done.stderr), "", "no PowerShell error dump");
+            (done.status.code(), String::from_utf8_lossy(&done.stdout).to_string())
+        };
+        let (code, shown) = run(Some("7"));
+        assert_eq!(code, Some(7), "the exit code of the bench: {shown}");
+        assert!(shown.contains("pass 1 of 2") && !shown.contains("STOP:"), "{shown}");
+        let (code, shown) = run(None);
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("pass 1 of 2"), "what the bench wrote before it was gone is shown: {shown}");
+        let stop = shown.lines().find_map(kit_stop_reason).expect("a STOP line that Meridian reads as the reason");
+        assert!(stop.starts_with("STOP: the elevated run is gone") && !stop.to_lowercase().contains("cannot write"), "{stop}");
+    }
+
     #[test]
     fn builds_are_found_without_a_build_folder_setting() {
         let tmp = TestDir::new("default-work");
@@ -8755,6 +8884,24 @@ mod tests {
             assert!(from_source.contains(&place), "{}", place.display());
             assert!(!released.contains(&place), "{}", place.display());
         }
+    }
+
+    /// The repair no longer holds the window, so a second click can come while Windows still asks for the first.
+    #[test]
+    fn a_second_permission_repair_does_not_start_beside_the_first() {
+        use std::sync::atomic::Ordering;
+        // A folder that does not exist: nothing is repaired and Windows asks nothing. Never an empty list, which
+        // means the folders of the project of this PC.
+        let nowhere = || Some(vec!["Z:\\no\\such\\folder".to_string()]);
+        let message = |reply: Value| reply["message"].as_str().unwrap_or_default().to_string();
+        let through_the_command = tokio::runtime::Runtime::new().unwrap().block_on(repair_results_permissions(nowhere()));
+        assert_eq!(message(through_the_command), "No existing kit folders were found to repair.");
+        PERMISSION_REPAIR_RUNNING.store(true, Ordering::SeqCst);
+        let second = repair_permissions(nowhere());
+        assert!(PERMISSION_REPAIR_RUNNING.swap(false, Ordering::SeqCst), "the refused one must not end the first");
+        assert_eq!(second["ok"], json!(false));
+        assert!(message(second).starts_with("A permission repair is already running."));
+        assert_eq!(message(repair_permissions(nowhere())), "No existing kit folders were found to repair.", "the first one has ended");
     }
 
     /// The folder for Fix Permissions comes from a line of the log, which a build can write.

@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -164,6 +164,19 @@ fn app_is_busy(state: &crate::AppState) -> bool {
     job || build || build_pid || crate::run_record::runs().elsewhere().is_some()
 }
 
+/// Where the archive, the helper and its log wait until Meridian has closed. The helper runs with Meridian's rights.
+/// When Meridian runs elevated under another account than the person at the screen, its data folder is that
+/// person's, who could then change the helper before it starts. So the files wait in the folder of Meridian's own
+/// account. `own_local`: the LOCALAPPDATA of this process.
+fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Path>) -> Result<PathBuf, String> {
+    if !behind_elevation { return Ok(app_data.join("updates")); }
+    match own_local.filter(|local| local.is_absolute()) {
+        Some(local) => Ok(local.join("Meridian").join("updates")),
+        // Never the shared folder instead: nothing is installed.
+        None => Err("Meridian runs as an administrator and did not find the data folder of that account (LOCALAPPDATA), so the update was not installed. Download the latest ZIP from GitHub Releases.".into()),
+    }
+}
+
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
 fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
     let mut command = Command::new("powershell.exe");
@@ -260,7 +273,8 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
 
     if app_is_busy(&state) { return Err(busy_message().into()); }
 
-    let updates = crate::app_data_dir().join("updates");
+    let own_local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let updates = staging_folder(&crate::app_data_dir(), crate::session_user::behind_elevation().is_some(), own_local.as_deref())?;
     fs::create_dir_all(&updates).map_err(|err| format!("Could not create {}: {}", updates.display(), err))?;
     let zip_path = updates.join(format!("Meridian-{}-update.zip", update.version));
     let script_path = updates.join("apply-update.ps1");
@@ -338,6 +352,20 @@ mod tests {
         assert_eq!(beta.len(), 2);
         assert!(stable.iter().all(|u| u.as_str().ends_with("/updater/meridian-latest.json")));
         assert!(beta.iter().all(|u| u.as_str().ends_with("/updater/meridian-beta.json")));
+    }
+
+    /// A standard user who gave an administrator's password has Meridian's data in their own folder. The helper
+    /// runs as that administrator, so it must not wait where the standard user can write.
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_waits_where_only_meridians_own_account_can_write() {
+        let (shared, own) = (Path::new(r"D:\Profiles\guest\Local\Meridian"), Path::new(r"D:\Profiles\admin\Local"));
+        assert_eq!(staging_folder(shared, false, Some(own)).unwrap(), shared.join("updates"), "one account: its own data folder, as before");
+        assert_eq!(staging_folder(shared, false, None).unwrap(), shared.join("updates"));
+        assert_eq!(staging_folder(shared, true, Some(own)).unwrap(), own.join("Meridian").join("updates"));
+        for unknown in [None, Some(Path::new("Local"))] {
+            assert!(staging_folder(shared, true, unknown).unwrap_err().contains("was not installed"), "never the shared folder: {unknown:?}");
+        }
     }
 
     /// Runs the helper on a folder. It writes down what it would start.

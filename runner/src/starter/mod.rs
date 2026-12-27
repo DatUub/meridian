@@ -183,12 +183,18 @@ pub fn main() -> i32 {
             let job = Job {
                 target: &ready.target,
                 task: match &ready.what {
-                    What::Fly { route, presentmon } => {
-                        Task::Fly { route, presentmon, session: capture::SESSION }
-                    }
-                    What::Track { track, presentmon } => {
-                        Task::Track { track, presentmon, session: capture::SESSION }
-                    }
+                    What::Fly { route, presentmon, mangohud } => Task::Fly {
+                        route,
+                        presentmon,
+                        mangohud: mangohud.as_deref(),
+                        session: capture::SESSION,
+                    },
+                    What::Track { track, presentmon, mangohud } => Task::Track {
+                        track,
+                        presentmon,
+                        mangohud: mangohud.as_deref(),
+                        session: capture::SESSION,
+                    },
                     What::Record { name, routes, light } => {
                         let (lines, open): (_, &Open) = (&LINES, &open_window);
                         Task::Record(Recording { light, name, routes, lines, open })
@@ -239,8 +245,8 @@ struct Ready {
 }
 
 enum What {
-    Fly { route: Route, presentmon: PathBuf },
-    Track { track: Track, presentmon: PathBuf },
+    Fly { route: Route, presentmon: PathBuf, mangohud: Option<PathBuf> },
+    Track { track: Track, presentmon: PathBuf, mangohud: Option<PathBuf> },
     Record { name: String, routes: PathBuf, light: Light },
 }
 
@@ -260,17 +266,25 @@ fn prepare(o: &Options, report: &mut Report, note: &dyn Fn(&str)) -> Result<Read
 
     let default_pm = || own.with_file_name("tools").join("PresentMon.exe");
     let what = match &o.asked {
-        Asked::Fly { route: file, presentmon } => {
+        Asked::Fly { route: file, presentmon, mangohud } => {
             let text = std::fs::read_to_string(file).map_err(|e| format!("--route: {e}"))?;
             let route = Route::parse(&text).map_err(|e| format!("--route: {e}"))?;
             report.route(&route, capture::sha256(file)?);
-            What::Fly { route, presentmon: presentmon.clone().unwrap_or_else(default_pm) }
+            What::Fly {
+                route,
+                presentmon: presentmon.clone().unwrap_or_else(default_pm),
+                mangohud: mangohud.clone(),
+            }
         }
-        Asked::Track { track: file, presentmon } => {
+        Asked::Track { track: file, presentmon, mangohud } => {
             let track = Track::load(file).map_err(|e| format!("--track: {e}"))?;
             report.track(&track);
             track.check_supported().map_err(|e| format!("--track: {e}"))?;
-            What::Track { track, presentmon: presentmon.clone().unwrap_or_else(default_pm) }
+            What::Track {
+                track,
+                presentmon: presentmon.clone().unwrap_or_else(default_pm),
+                mangohud: mangohud.clone(),
+            }
         }
         Asked::Record { name, routes, light } => {
             report.light(light);
@@ -286,16 +300,21 @@ fn prepare(o: &Options, report: &mut Report, note: &dyn Fn(&str)) -> Result<Read
     if !busy.is_empty() {
         return Err(format!("another game, benchmark or build is running: {}", busy.join(", ")));
     }
-    let presentmon = match &what {
-        What::Fly { presentmon, .. } | What::Track { presentmon, .. } => Some(presentmon),
-        What::Record { .. } => None,
+    let (presentmon, mangohud) = match &what {
+        What::Fly { presentmon, mangohud, .. } | What::Track { presentmon, mangohud, .. } => {
+            if mangohud.is_some() { (None, mangohud.as_ref()) } else { (Some(presentmon), None) }
+        }
+        What::Record { .. } => (None, None),
     };
     for file in [Some(&o.build), Some(&o.game), Some(&dll), presentmon, o.settings.as_ref()] {
         if let Some(file) = file.filter(|f| !f.is_file()) {
             return Err(format!("{} is missing", file.display()));
         }
     }
-    if let Some(presentmon) = presentmon {
+    if let Some(dir) = mangohud {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        (report.capture.tool, report.capture.sha256) = (Some(capture::MANGOHUD_TOOL.into()), None);
+    } else if let Some(presentmon) = presentmon {
         let sha = capture::sha256(presentmon)?;
         if sha != capture::SHA256 {
             let (file, tool) = (presentmon.display(), capture::TOOL);

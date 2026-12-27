@@ -398,7 +398,11 @@
         }
         return res;
       },
-      save_settings: async (payload) => await tauriInvoke("save_project_settings", { payload }),
+      save_settings: async (payload) => {
+        const res = await tauriInvoke("save_project_settings", { payload });
+        tauriInvoke("capture_readiness").then(info => { capture = info || {}; refreshChecklist(); }).catch(() => {});
+        return res;
+      },
       reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
       set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
@@ -829,7 +833,6 @@
     if (project.platform === "linux") {
       row(capture?.proton, "Proton", capture?.proton ? "Proton found." : capture?.multiple ? "Select one Proton version in config.linux.json." : capture ? "Check the Proton path with run-linux.sh --check." : "Checking Steam folders…");
       row(capture?.mangohud, "MangoHud", capture?.mangohud ? "Vulkan layer found. Logging is checked during the first pass." : capture?.disabled ? "Logging disabled in config.linux.json." : capture ? "Check the MangoHud Vulkan layer with run-linux.sh --check." : "Checking Vulkan layers…");
-      if (activeKitKey() === "freecam") row(false, "Linux runs", "Select Activity Kit. Freecam requires Windows.");
     } else if (project.platform === "windows") {
       const problem = state.presentmonProblem || (capture?.mayRecord === false ? "Frame capture requires permission. Check Settings." : "");
       row(!problem && capture?.mayRecord, "PresentMon", problem || (capture?.mayRecord ? "Capture permissions available." : "Checking capture permissions…"));

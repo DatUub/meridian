@@ -30,7 +30,15 @@ pub(crate) fn find_tool(project: &Value, program: Option<&Path>) -> Result<Tool,
         own => PathBuf::from(own),
     };
     let exe = folder.join(EXE);
-    for needed in [&exe, &folder.join("runner_camera.dll"), &folder.join("tools").join("PresentMon.exe")] {
+    let dll = folder.join("runner_camera.dll");
+    let pm = folder.join("tools").join("PresentMon.exe");
+    #[cfg(target_os = "linux")]
+    let required: [&Path; 2] = [&exe, &dll];
+    #[cfg(not(target_os = "linux"))]
+    let required: [&Path; 3] = [&exe, &dll, &pm];
+    #[cfg(target_os = "linux")]
+    let _ = &pm;
+    for needed in required {
         if !needed.is_file() { return Err(format!("Meridian's own flight program is not complete: {} is missing.", display_path(needed))); }
     }
     Ok(Tool { exe, version: None, verified: false })
@@ -70,17 +78,73 @@ impl FlightBackend for Runner {
     fn tool(&self) -> &Tool { &self.tool }
 
     fn command(&self, plan: &freecam::Plan) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.tool.exe);
-        match &self.job {
-            Job::Fly(route) => command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(&route.file),
-            Job::Record { name, routes } => command.arg("--record-route").arg(name).arg("--routes").arg(routes),
-        };
-        command.arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
-            .arg("--console").arg(plan.console.id())
-            .arg("--cache").arg(&plan.cache_dir).arg("--data").arg(plan.runs_dir.join(DATA)).arg("--out").arg(plan.runs_dir.join(OUT));
-        for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
-        if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(settings.join("settings.ini")); }
-        command
+        #[cfg(target_os = "linux")]
+        {
+            let to_wine = |p: &Path| {
+                let s = p.to_string_lossy();
+                if s.starts_with('/') {
+                    format!("Z:{}", s.replace('/', "\\"))
+                } else {
+                    s.into_owned()
+                }
+            };
+            let proton = crate::linux_setup::proton_path().unwrap_or_else(|| PathBuf::from("proton"));
+            let mangohud_dir = plan.runs_dir.join("mangohud");
+            let proton_dir = plan.runs_dir.join("proton");
+            let _ = fs::create_dir_all(&mangohud_dir);
+            let _ = fs::create_dir_all(&proton_dir);
+            let inhibit = Path::new("/usr/bin/systemd-inhibit").is_file();
+            let mut command = if inhibit {
+                let mut c = tokio::process::Command::new("/usr/bin/systemd-inhibit");
+                c.args(["--what=sleep:idle", "--who=Meridian", "--why=Freecam benchmark running", "--"]);
+                c.arg(&proton);
+                c
+            } else {
+                tokio::process::Command::new(&proton)
+            };
+            crate::appimage::as_host_async(&mut command);
+            command.arg("run").arg(to_wine(&self.tool.exe));
+            command.env("STEAM_COMPAT_DATA_PATH", &proton_dir);
+            command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", crate::linux_setup::steam_root());
+            command.env("MANGOHUD", "1");
+            command.env(
+                "MANGOHUD_CONFIG",
+                format!(
+                    "output_folder={},autostart_log=1,log_duration=0,log_interval=0,alpha=0,background_alpha=0",
+                    mangohud_dir.display()
+                ),
+            );
+            match &self.job {
+                Job::Fly(route) => {
+                    command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(to_wine(&route.file));
+                    command.arg("--mangohud").arg(to_wine(&mangohud_dir));
+                }
+                Job::Record { name, routes } => {
+                    command.arg("--record-route").arg(name).arg("--routes").arg(to_wine(routes));
+                }
+            }
+            command.arg("--build").arg(to_wine(&plan.build_exe)).arg("--game").arg(to_wine(&plan.game_exe))
+                .arg("--console").arg(plan.console.id())
+                .arg("--cache").arg(to_wine(&plan.cache_dir)).arg("--data").arg(to_wine(&plan.runs_dir.join(DATA)))
+                .arg("--out").arg(to_wine(&plan.runs_dir.join(OUT)));
+            for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
+            if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(to_wine(&settings.join("settings.ini"))); }
+            return command;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut command = tokio::process::Command::new(&self.tool.exe);
+            match &self.job {
+                Job::Fly(route) => command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(&route.file),
+                Job::Record { name, routes } => command.arg("--record-route").arg(name).arg("--routes").arg(routes),
+            };
+            command.arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
+                .arg("--console").arg(plan.console.id())
+                .arg("--cache").arg(&plan.cache_dir).arg("--data").arg(plan.runs_dir.join(DATA)).arg("--out").arg(plan.runs_dir.join(OUT));
+            for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
+            if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(settings.join("settings.ini")); }
+            command
+        }
     }
 
     /// The runner starts the game with exactly this data folder and adds only `settings.ini` to it.

@@ -13,9 +13,13 @@ use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
     WinBuiltinAdministratorsSid, WinBuiltinPerfLoggingUsersSid,
 };
+use windows_sys::Win32::System::Performance::{
+    QueryPerformanceCounter, QueryPerformanceFrequency,
+};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 pub const TOOL: &str = "PresentMon 2.6.1";
+pub const MANGOHUD_TOOL: &str = "MangoHud";
 pub const SHA256: &str = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a";
 /// Our own fixed name: a session that a crash has left over is replaced.
 pub const SESSION: &str = "MeridianRunner";
@@ -76,12 +80,49 @@ fn runs(exe: &Path) -> bool {
     running.iter().any(|p| p.name.eq_ignore_ascii_case(&name))
 }
 
+enum CaptureKind {
+    PresentMon {
+        exe: PathBuf,
+        session: String,
+        /// None once it has ended.
+        child: Option<Child>,
+    },
+    MangoHud {
+        dir: PathBuf,
+        csv_out: PathBuf,
+        started_qpc: i64,
+        qpc_freq: i64,
+        seen_csv: Option<PathBuf>,
+        ended: bool,
+    },
+}
+
+fn qpc_now() -> i64 {
+    let mut v = 0i64;
+    // SAFETY: valid pointer to i64.
+    unsafe { QueryPerformanceCounter(&mut v) };
+    v
+}
+
+fn qpc_freq() -> i64 {
+    let mut v = 0i64;
+    // SAFETY: valid pointer to i64.
+    unsafe { QueryPerformanceFrequency(&mut v) };
+    v.max(1)
+}
+
+fn newest_csv(dir: &Path) -> Option<PathBuf> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("csv")))
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
+}
+
 /// A running capture. It is ended when it is dropped, at the latest.
 pub struct Capture {
-    exe: PathBuf,
-    session: String,
-    /// None once it has ended.
-    child: Option<Child>,
+    kind: CaptureKind,
 }
 
 impl Capture {
@@ -113,41 +154,103 @@ impl Capture {
         c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         c.creation_flags(CREATE_NO_WINDOW);
         let child = c.spawn().map_err(|e| format!("{} did not start: {e}", exe.display()))?;
-        Ok(Capture { exe: exe.into(), session: session.into(), child: Some(child) })
+        Ok(Capture {
+            kind: CaptureKind::PresentMon {
+                exe: exe.into(),
+                session: session.into(),
+                child: Some(child),
+            },
+        })
+    }
+
+    /// Watches `dir` for a MangoHud CSV written by the Linux Vulkan layer and
+    /// copies it to `csv_out` when the capture ends.
+    pub fn start_mangohud(dir: &Path, csv_out: &Path) -> Result<Capture, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let seen_csv = newest_csv(dir);
+        Ok(Capture {
+            kind: CaptureKind::MangoHud {
+                dir: dir.into(),
+                csv_out: csv_out.into(),
+                started_qpc: qpc_now(),
+                qpc_freq: qpc_freq(),
+                seen_csv,
+                ended: false,
+            },
+        })
+    }
+
+    /// Returns `(started_qpc, qpc_freq)` when capturing via MangoHud.
+    pub fn mangohud_clock(&self) -> Option<(i64, i64)> {
+        match &self.kind {
+            CaptureKind::MangoHud { started_qpc, qpc_freq, .. } => Some((*started_qpc, *qpc_freq)),
+            CaptureKind::PresentMon { .. } => None,
+        }
     }
 
     /// An error if it has ended although nobody ended it.
     pub fn still_runs(&mut self) -> Result<(), String> {
-        let ended = self.child.as_mut().and_then(|c| c.try_wait().ok().flatten());
-        let Some(status) = ended else { return Ok(()) };
-        let said = said(self.child.take());
-        let code = status.code().unwrap_or(-1);
-        Err(format!("PresentMon ended by itself with exit code {code}: {said}"))
+        match &mut self.kind {
+            CaptureKind::PresentMon { child, .. } => {
+                let ended = child.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                let Some(status) = ended else { return Ok(()) };
+                let said = said(child.take());
+                let code = status.code().unwrap_or(-1);
+                Err(format!("PresentMon ended by itself with exit code {code}: {said}"))
+            }
+            CaptureKind::MangoHud { dir, started_qpc, seen_csv, .. } => {
+                if seen_csv.is_none() {
+                    if let Some(found) = newest_csv(dir) {
+                        *started_qpc = qpc_now();
+                        *seen_csv = Some(found);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Ends the session, waits for PresentMon to write everything, and
     /// answers with what it said. A warning in there is no failure.
     pub fn end(&mut self) -> Result<String, String> {
-        let Some(mut child) = self.child.take() else { return Ok(String::new()) };
-        let ended = end_session(&self.exe, &self.session);
-        let from = Instant::now();
-        while from.elapsed() < END_WAIT {
-            if let Ok(Some(status)) = child.try_wait() {
-                let said = said(Some(child));
-                return match status.code() {
-                    Some(0) => Ok(said),
-                    code => Err(format!("PresentMon ended with exit code {code:?}: {said}")),
-                };
+        match &mut self.kind {
+            CaptureKind::PresentMon { exe, session, child } => {
+                let Some(mut child) = child.take() else { return Ok(String::new()) };
+                let ended = end_session(exe, session);
+                let from = Instant::now();
+                while from.elapsed() < END_WAIT {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let said = said(Some(child));
+                        return match status.code() {
+                            Some(0) => Ok(said),
+                            code => {
+                                Err(format!("PresentMon ended with exit code {code:?}: {said}"))
+                            }
+                        };
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(format!(
+                    "PresentMon did not end within {} s and was stopped by force (ending its \
+                     session: {ended:?})",
+                    END_WAIT.as_secs()
+                ))
             }
-            std::thread::sleep(Duration::from_millis(20));
+            CaptureKind::MangoHud { dir, csv_out, seen_csv, ended, .. } => {
+                if *ended {
+                    return Ok(String::new());
+                }
+                *ended = true;
+                let src = newest_csv(dir).or_else(|| seen_csv.clone()).ok_or_else(|| {
+                    format!("MangoHud wrote no CSV file in {}", dir.display())
+                })?;
+                std::fs::copy(&src, &*csv_out)
+                    .map_err(|e| format!("copying {} to {}: {e}", src.display(), csv_out.display()))?;
+                Ok(format!("MangoHud CSV copied from {}", src.display()))
+            }
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        Err(format!(
-            "PresentMon did not end within {} s and was stopped by force (ending its session: \
-             {ended:?})",
-            END_WAIT.as_secs()
-        ))
     }
 }
 

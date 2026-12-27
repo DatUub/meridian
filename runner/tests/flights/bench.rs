@@ -187,12 +187,12 @@ impl Test {
     pub fn fly(&self) -> Flown {
         let session = format!("{}-{}{}", self.name, std::process::id(), self.capture);
         let route = &Route::parse(&self.route).unwrap();
-        self.run(Task::Fly { route, presentmon: dummy(), session: &session })
+        self.run(Task::Fly { route, presentmon: dummy(), mangohud: None, session: &session })
     }
 
     pub fn fly_track(&self, track: &Track) -> Flown {
         let session = format!("{}-{}{}", self.name, std::process::id(), self.capture);
-        self.run(Task::Track { track, presentmon: dummy(), session: &session })
+        self.run(Task::Track { track, presentmon: dummy(), mangohud: None, session: &session })
     }
 
     /// The dummy's command line. Its mark is the name of the folder.

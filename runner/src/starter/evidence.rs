@@ -8,7 +8,7 @@
 use std::sync::atomic::Ordering::SeqCst;
 
 use super::game::Module;
-use crate::shared::{CRASH_FRAMES, Shared};
+use crate::shared::{CRASH_FRAMES, CRASH_SLOTS, Shared};
 
 /// One access violation with its stack, from either source.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,11 +77,19 @@ pub fn with_image(mut modules: Vec<Module>, image: &Module) -> Vec<Module> {
     modules
 }
 
-/// The crashes that our DLL noted. `dll` is where it is or was loaded;
-/// `modules` was read before the crash.
+/// How many access violations our DLL saw and no longer has: it keeps the
+/// last `CRASH_SLOTS`.
+pub fn written_over(shared: &Shared) -> u32 {
+    shared.crashes.load(SeqCst).saturating_sub(CRASH_SLOTS as u32)
+}
+
+/// The crashes that our DLL noted, the oldest first. `dll` is where it is or
+/// was loaded; `modules` was read before the crash.
 pub fn from_shared(shared: &Shared, dll: Option<&Module>, modules: &[Module]) -> Vec<Crash> {
-    let slots = shared.crash.iter().filter(|s| s.done.load(SeqCst) != 0);
+    let mut slots: Vec<_> = shared.crash.iter().filter(|s| s.done.load(SeqCst) != 0).collect();
+    slots.sort_by_key(|s| s.done.load(SeqCst));
     slots
+        .into_iter()
         .map(|s| {
             let count = (s.count.load(SeqCst) as usize).min(CRASH_FRAMES);
             let frames: Vec<u64> = s.frames[..count].iter().map(|f| f.load(SeqCst)).collect();
@@ -206,6 +214,31 @@ VIctory: unhandled exception 0xc0000005 at victory-image-b99f876b74d4a77f.dll+0x
             let crashes = from_text(&text, Some(&dll()));
             assert_eq!(Blame::of(&crashes, true), Blame::Ours, "{frame}");
         }
+    }
+
+    #[test]
+    fn the_last_crashes_are_kept_when_there_are_more_than_slots() {
+        use std::sync::atomic::Ordering::Relaxed;
+        // SAFETY: a block of zeroes is a valid `Shared`.
+        let shared: Box<Shared> = unsafe { Box::new(std::mem::zeroed()) };
+        // As the DLL writes them: 20 that the build caught, then the real one.
+        for number in 0..21u32 {
+            let slot = &shared.crash[crate::shared::crash_slot(number)];
+            slot.address.store(0x1000 + u64::from(number), Relaxed);
+            slot.frames[0].store(0x1000 + u64::from(number), Relaxed);
+            slot.count.store(1, Relaxed);
+            slot.done.store(number + 1, Relaxed);
+            shared.crashes.store(number + 1, Relaxed);
+        }
+        let crashes = from_shared(&shared, Some(&dll()), &[]);
+        let at: Vec<&str> = crashes.iter().map(|c| c.at.as_str()).collect();
+        assert_eq!(at.len(), CRASH_SLOTS);
+        // The oldest first, the real one last.
+        assert_eq!((at[0], at[CRASH_SLOTS - 1]), ("0x1005", "0x1014"));
+        assert_eq!(written_over(&shared), 5);
+        // SAFETY: as above.
+        let none: Box<Shared> = unsafe { Box::new(std::mem::zeroed()) };
+        assert!(from_shared(&none, None, &[]).is_empty() && written_over(&none) == 0);
     }
 
     #[test]

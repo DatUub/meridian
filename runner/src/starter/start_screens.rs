@@ -18,8 +18,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RETURN, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, GetClientRect, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+    BringWindowToTop, GA_ROOT, GetAncestor, GetClientRect, GetForegroundWindow,
+    GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
+    WindowFromPoint,
 };
 
 use super::game::Game;
@@ -122,6 +123,16 @@ fn in_front() -> (HWND, u32) {
     }
 }
 
+/// Whether a click at `point` of the screen reaches `window`. A window that
+/// stays on top of all others takes the click without being in front.
+fn is_at(window: HWND, point: POINT) -> bool {
+    // SAFETY: plain queries; no window is a valid answer.
+    unsafe {
+        let hit = WindowFromPoint(point);
+        !hit.is_null() && (hit == window || GetAncestor(hit, GA_ROOT) == window)
+    }
+}
+
 impl Desktop for Windows {
     fn front(&self, game: &Game) -> Front {
         match game.window() {
@@ -190,8 +201,10 @@ impl Desktop for Windows {
                     x: (rect.left + rect.right) / 2,
                     y: (rect.top + rect.bottom) / 2,
                 };
+                // No click into a window of another program that lies over the
+                // center: the key alone goes to the game, as it has the focus.
                 // SAFETY: valid window handle and POINT pointer.
-                if unsafe { ClientToScreen(window, &mut center) } != 0 {
+                if unsafe { ClientToScreen(window, &mut center) } != 0 && is_at(window, center) {
                     // SAFETY: plain cursor move + mouse click while game is in front.
                     unsafe {
                         SetCursorPos(center.x, center.y);
@@ -228,6 +241,10 @@ impl Desktop for Windows {
             // SAFETY: one structure of the size that is given.
             unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
         };
+        // The click can bring up another window, which would get the key.
+        if self.front(game) != Front::Game {
+            return Err("the game's window did not stay in front".into());
+        }
         if !send(0) {
             return Err("Windows did not take the key".into());
         }

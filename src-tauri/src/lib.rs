@@ -4780,6 +4780,9 @@ fn refresh_stale_kit_scripts(root: &Path, assets_root: Option<&Path>) -> Vec<Str
 }
 
 fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: &[String]) -> String {
+    if cfg!(not(windows)) {
+        return "Building from source is Windows-only. On Linux, use Import local build for your executable or run.sh.".to_string();
+    }
     if root.as_os_str().is_empty() {
         return "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe".to_string();
     }

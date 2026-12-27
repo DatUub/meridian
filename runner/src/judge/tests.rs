@@ -31,6 +31,7 @@ fn asked() -> Asked {
         fov: None,
         clock_changes: vec![],
         place: None,
+        explosions: vec![],
     }
 }
 
@@ -358,6 +359,35 @@ fn a_log_with_something_missing_fails() {
     fails(&with(|l| l.samples = 4), "of another route");
     fails(&with(|l| l.timing.steady_s = 9.0), "of other settings");
     fails(&with(|l| l.meant = Some((5, 5))), "of other settings");
+}
+
+#[test]
+fn every_explosion_of_the_scene_has_to_be_in_the_log() {
+    let blast = |t, x| ExplosionParam { t, pos: [x, 720.0, 36.0], kind: 0 };
+    let scene = Asked { explosions: vec![blast(2.0, 500.0), blast(9.0, 520.0)], ..asked() };
+    let good = GOOD.log();
+    let with = |set_off: &[ExplosionParam]| {
+        judge(&Log { explosions: set_off.to_vec(), ..good.clone() }, &scene)
+    };
+    // Each one with the first frame after its time.
+    let v = with(&[blast(2.01, 500.0), blast(9.01, 520.0)]);
+    passes(&v);
+    assert!(!v.notes.iter().any(|n| n.contains("explosion")), "{:?}", v.notes);
+    fails(&with(&[blast(2.01, 500.0)]), "1 explosions were set off, the scene has 2");
+    fails(&with(&[]), "0 explosions were set off");
+    // At another place, of another kind, or before its time.
+    fails(&with(&[blast(2.01, 500.0), blast(9.01, 521.0)]), "explosion 2 in the log");
+    let other_kind = ExplosionParam { kind: 1, ..blast(2.01, 500.0) };
+    fails(&with(&[other_kind, blast(9.01, 520.0)]), "explosion 1 in the log");
+    fails(&with(&[blast(1.9, 500.0), blast(9.01, 520.0)]), "explosion 1 in the log");
+    // A long frame holds one back. That is named, and it is no failure.
+    let v = with(&[blast(2.01, 500.0), blast(10.5, 520.0)]);
+    passes(&v);
+    let late = "an explosion came 1.50 s after its time";
+    assert!(v.notes.iter().any(|n| n == late), "{:?}", v.notes);
+    // A flight without a scene has none.
+    let v = judge(&Log { explosions: vec![blast(2.0, 500.0)], ..good.clone() }, &asked());
+    fails(&v, "1 explosions were set off, the scene has 0");
 }
 
 /// No flight counts if its log does not show the end of loading.

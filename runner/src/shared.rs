@@ -47,7 +47,8 @@ pub struct StartParams {
 }
 
 /// Handed to the exported `begin_zone` in track mode (`free == MODE_TRACK`).
-/// Followed by `[Sample; samples]` and `[ClockChangeParam; clock_changes]`.
+/// Followed by `[Sample; samples]`, `[ClockChangeParam; clock_changes]` and
+/// `[ExplosionParam; explosions]`.
 #[repr(C)]
 pub struct ZoneParams {
     pub magic: u64,
@@ -75,6 +76,22 @@ pub struct ZoneParams {
     /// 2: also map the ground around the camera.
     pub probe_ground: u32,
     pub traffic_factor: f64,
+    /// Number of [`ExplosionParam`] entries behind the clock changes.
+    pub explosions: u32,
+    /// Fills the gap that would be here.
+    pub unused: u32,
+}
+
+/// One explosion of a zone, set off when the route reaches `t`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct ExplosionParam {
+    /// Seconds of the route.
+    pub t: f64,
+    /// Where, in the world.
+    pub pos: [f32; 3],
+    /// An entry of the title's table of explosions.
+    pub kind: u32,
 }
 
 pub const CRASH_SLOTS: usize = 16;

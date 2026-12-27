@@ -1,0 +1,580 @@
+{
+  "schema": 1,
+  "name": "meridian-heavy",
+  "origin": "Made by BZRK for Meridian (GPL-3.0-only).",
+  "zones": [
+    {
+      "name": "sky-run",
+      "route": "sky-run.json",
+      "place": {
+        "x": -412.1,
+        "y": -2868.8,
+        "z": 9.6
+      },
+      "settle_s": 6.0,
+      "scene": {
+        "invincible": true,
+        "no_wanted": true
+      }
+    },
+    {
+      "name": "blast-plaza",
+      "route": "blast-plaza.json",
+      "place": {
+        "x": -1301.6,
+        "y": 420.2,
+        "z": 1.45
+      },
+      "settle_s": 6.0,
+      "scene": {
+        "invincible": true,
+        "no_wanted": true,
+        "traffic": 1.0,
+        "explosions": [
+          {
+            "t": 4.0,
+            "east_m": -6.5,
+            "north_m": 41.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 4.7,
+            "east_m": -32.3,
+            "north_m": 14.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 5.4,
+            "east_m": 21.9,
+            "north_m": 22.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 6.1,
+            "east_m": 26.6,
+            "north_m": 28.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 6.8,
+            "east_m": -25.0,
+            "north_m": 5.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 7.5,
+            "east_m": -21.0,
+            "north_m": 26.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 8.2,
+            "east_m": -18.3,
+            "north_m": -12.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 8.9,
+            "east_m": -2.6,
+            "north_m": 32.2,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 9.6,
+            "east_m": 24.4,
+            "north_m": -28.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 10.3,
+            "east_m": 18.5,
+            "north_m": -1.2,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 11.0,
+            "east_m": 23.3,
+            "north_m": -13.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 11.7,
+            "east_m": 24.5,
+            "north_m": 13.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 12.4,
+            "east_m": 22.3,
+            "north_m": 32.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 13.1,
+            "east_m": -5.4,
+            "north_m": -35.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 13.8,
+            "east_m": -23.9,
+            "north_m": 18.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 14.5,
+            "east_m": -7.1,
+            "north_m": 38.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 15.2,
+            "east_m": 31.8,
+            "north_m": 28.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 15.9,
+            "east_m": 31.2,
+            "north_m": -19.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 16.6,
+            "east_m": -4.5,
+            "north_m": -27.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 17.3,
+            "east_m": -7.7,
+            "north_m": 12.9,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 18.0,
+            "east_m": 27.3,
+            "north_m": 7.9,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 18.7,
+            "east_m": 39.3,
+            "north_m": 17.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 19.4,
+            "east_m": -19.2,
+            "north_m": 7.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 20.1,
+            "east_m": 11.5,
+            "north_m": -12.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 20.8,
+            "east_m": 31.0,
+            "north_m": -22.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 21.5,
+            "east_m": -22.4,
+            "north_m": -17.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 22.2,
+            "east_m": 13.5,
+            "north_m": -3.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 22.9,
+            "east_m": 14.7,
+            "north_m": -36.9,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 23.6,
+            "east_m": -15.4,
+            "north_m": -34.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 24.3,
+            "east_m": -2.7,
+            "north_m": 15.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 25.0,
+            "east_m": 29.5,
+            "north_m": 23.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 25.7,
+            "east_m": -0.1,
+            "north_m": 36.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 26.4,
+            "east_m": 24.5,
+            "north_m": 22.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 27.1,
+            "east_m": 15.3,
+            "north_m": -5.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 27.8,
+            "east_m": -12.0,
+            "north_m": 11.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 28.5,
+            "east_m": -15.4,
+            "north_m": 0.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 29.2,
+            "east_m": -42.3,
+            "north_m": 10.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 29.9,
+            "east_m": -37.3,
+            "north_m": -8.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 30.6,
+            "east_m": 19.3,
+            "north_m": 2.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 31.3,
+            "east_m": 14.0,
+            "north_m": -37.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 32.0,
+            "east_m": 8.8,
+            "north_m": 23.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 32.7,
+            "east_m": -7.2,
+            "north_m": 11.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 33.4,
+            "east_m": -2.9,
+            "north_m": -17.9,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 34.1,
+            "east_m": 10.7,
+            "north_m": -18.2,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 34.8,
+            "east_m": -13.9,
+            "north_m": 3.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 35.5,
+            "east_m": 11.5,
+            "north_m": -4.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 36.2,
+            "east_m": 18.0,
+            "north_m": 15.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 36.9,
+            "east_m": -28.7,
+            "north_m": -22.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 37.6,
+            "east_m": 18.3,
+            "north_m": 19.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 38.3,
+            "east_m": 21.8,
+            "north_m": 4.2,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 39.0,
+            "east_m": 19.8,
+            "north_m": -7.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 39.7,
+            "east_m": 5.6,
+            "north_m": -39.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 40.4,
+            "east_m": -24.4,
+            "north_m": 25.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 41.1,
+            "east_m": 17.1,
+            "north_m": 34.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 41.8,
+            "east_m": 10.1,
+            "north_m": -28.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 42.5,
+            "east_m": -9.6,
+            "north_m": 38.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 43.2,
+            "east_m": -20.6,
+            "north_m": 7.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 43.9,
+            "east_m": -14.4,
+            "north_m": 27.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 44.6,
+            "east_m": -22.5,
+            "north_m": 20.7,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 45.3,
+            "east_m": 23.5,
+            "north_m": 2.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 46.0,
+            "east_m": -9.1,
+            "north_m": -29.3,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 46.7,
+            "east_m": 21.5,
+            "north_m": -8.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 47.4,
+            "east_m": 14.3,
+            "north_m": -5.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 48.1,
+            "east_m": 10.2,
+            "north_m": -25.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 48.8,
+            "east_m": -20.0,
+            "north_m": 39.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 49.5,
+            "east_m": -16.0,
+            "north_m": 25.8,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 50.2,
+            "east_m": -9.5,
+            "north_m": -11.9,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 50.9,
+            "east_m": 33.6,
+            "north_m": -13.1,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 51.6,
+            "east_m": 40.2,
+            "north_m": -20.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 52.3,
+            "east_m": 20.9,
+            "north_m": 11.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 53.0,
+            "east_m": -28.4,
+            "north_m": -1.6,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 53.7,
+            "east_m": -9.5,
+            "north_m": -8.0,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 54.4,
+            "east_m": -18.1,
+            "north_m": 17.4,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 55.1,
+            "east_m": 20.5,
+            "north_m": -15.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 55.8,
+            "east_m": -13.7,
+            "north_m": -23.5,
+            "up_m": 1.0,
+            "kind": 0
+          },
+          {
+            "t": 56.5,
+            "east_m": -23.1,
+            "north_m": 37.5,
+            "up_m": 1.0,
+            "kind": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "river-motorway",
+      "route": "river-motorway.json",
+      "place": {
+        "x": -2739.0,
+        "y": 882.0,
+        "z": 3.65
+      },
+      "settle_s": 6.0
+    }
+  ]
+}

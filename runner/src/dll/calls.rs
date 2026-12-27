@@ -110,6 +110,7 @@ pub struct SceneNatives {
     pub no_wanted: Option<Result<NoWantedCmds, ()>>,
     pub traffic: Option<Result<TrafficCmds, ()>>,
     pub probe: Option<Result<ProbeCmds, ()>>,
+    pub explosion: Option<Result<usize, ()>>,
 }
 
 impl SceneNatives {
@@ -147,6 +148,20 @@ impl SceneNatives {
             let found = unsafe { scan::resolve_in_image(base, &want) };
             let rvas: Option<Vec<usize>> = found.into_iter().collect();
             rvas.and_then(|v| v.try_into().ok()).map(|rvas| TrafficCmds { rvas }).ok_or(())
+        });
+        res.ok()
+    }
+
+    /// Resolves the command for `explosions` uniquely in `base`, caching the
+    /// result.
+    ///
+    /// # Safety
+    /// `base` is the checked PE image of the title.
+    pub unsafe fn explosion(&mut self, base: usize) -> Option<usize> {
+        let res = *self.explosion.get_or_insert_with(|| {
+            // SAFETY: checked PE image.
+            let found = unsafe { scan::resolve_in_image(base, &[title::ADD_EXPLOSION.number]) };
+            found.first().copied().flatten().ok_or(())
         });
         res.ok()
     }
@@ -437,6 +452,12 @@ impl Title {
     }
 
     /// At once, and the title keeps it.
+    /// Sets off an explosion at `pos`, found by `SceneNatives::explosion`.
+    pub unsafe fn add_explosion(self, rva: usize, pos: [f32; 3], kind: u32) {
+        // SAFETY: as `call_rva`.
+        unsafe { self.call_rva(rva, &explosion_cells(pos, kind)) };
+    }
+
     pub unsafe fn set_weather(self, hash: u32) {
         // SAFETY: as `call`.
         unsafe { self.call(&title::SET_WEATHER, &weather_cells(hash)) };
@@ -449,9 +470,28 @@ impl Title {
         unsafe { self.call(&title::SET_FOCUS, &[a, b, c, d]) };
     }
 }
+/// The cells of an explosion, in VIper's order: seen, heard and with its full
+/// damage. The camera is not shaken: a shake would move the picture away from
+/// the route, and the judge takes that for a camera that is not ours.
+pub fn explosion_cells(pos: [f32; 3], kind: u32) -> [u64; 8] {
+    let [a, b] = cells(pos);
+    let (damage, heard, unseen, shake) = (u64::from(1.0f32.to_bits()), 1, 0, 0);
+    [a, b, u64::from(kind), 0, damage, heard, unseen, shake]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explosion_has_the_cells_of_the_title() {
+        let c = explosion_cells([1.0, 2.0, 3.0], 7);
+        let bits = |f: f32| u64::from(f.to_bits());
+        assert_eq!(c.len(), title::ADD_EXPLOSION.argc);
+        assert_eq!((c[0], c[1]), (bits(1.0) | bits(2.0) << 32, bits(3.0)));
+        // The kind, VIper's 0, the damage, heard, not unseen, no shake.
+        assert_eq!(c[2..], [7, 0, bits(1.0), 1, 0, bits(0.0)]);
+    }
 
     #[test]
     fn a_put_has_the_cells_of_the_title() {

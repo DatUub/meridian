@@ -339,7 +339,12 @@ impl Run<'_> {
             // The module list is not read more often than needed.
             if image.is_none() && at_s - looked >= 0.5 {
                 looked = at_s;
-                let printed = std::fs::read_to_string(&printed).unwrap_or_default();
+                // Only the tests' game prints where its image is. A build can
+                // print many megabytes while it loads, twice a second.
+                let printed = match self.job.target.image {
+                    Image::Printed => std::fs::read_to_string(&printed).unwrap_or_default(),
+                    Image::Module => String::new(),
+                };
                 image = look::find_game(&mut self.game, self.job.target.image, &printed)
                     .map_err(Stop::Failed)?;
                 let mut news = vec![];

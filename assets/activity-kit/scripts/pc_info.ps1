@@ -21,6 +21,8 @@ $info = [ordered]@{
     presentMon = [bool](Test-Path $BenchPresentMon)
     kitDate = '2026-12-24'
 }
-New-Item -ItemType Directory -Force (Join-Path $Kit 'results') | Out-Null
-$info | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $Kit 'results\pc-info.json') -Encoding ascii
+# The results root, as in Start-Bench.ps1 and pack_run.ps1: BENCH_RESULTS_DIR when the kit's own folder cannot be written.
+$results = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $Kit 'results' }
+New-Item -ItemType Directory -Force $results | Out-Null
+$info | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $results 'pc-info.json') -Encoding ascii
 $info | ConvertTo-Json -Depth 4

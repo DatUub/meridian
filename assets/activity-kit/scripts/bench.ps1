@@ -454,7 +454,8 @@ while ($true) {
     } else {
         $w = ((Get-Date) - $world).TotalSeconds; $lastW = $w
         if ($w -ge $Seconds) { break }
-        $rows.Add(('{0},{1},{2}' -f [int]$w, $fps, $draws))
+        # In a string, not with -f: -f writes 59.9 as "59,9" on a PC with a decimal comma, which is one column more.
+        $rows.Add("$([int]$w),$fps,$draws")
         if ($w -ge $nextV) { $gu, $u, $tot, $gsrc, $gcore, $gmem, $gpow, $gtemp, $ghot = Gpu; $vrows.Add("$([int]$w),$u,$tot"); $grows.Add("$([int]$w),$gu,$u,$tot,$gsrc,$gcore,$gmem,$gpow,$gtemp,$ghot"); $nextV += 1 }
         if ($w -ge $nextRam) { $nextRam += 5
             # RAM every 5 s: the game's working set and private (committed) memory, and the PC's total commit.

@@ -322,8 +322,13 @@ impl Flight {
         // The warm-up shows which console values this build does not offer.
         let closest = match &warmup {
             Some(flown) => freecam::closest_values(&flown.log),
-            None => freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)
-                .and_then(|log| audit::read_log_tail(&log, LOG_TAIL_BYTES).ok())
+            // A flight of a series flies with what its first flight found, so that all of them are the same run.
+            None => self.warm.lock().ok().and_then(|kept| kept.clone()).filter(|_| self.series.is_object()).map(|(log, _)| log)
+                .or_else(|| {
+                    let files = freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)?;
+                    let log = files.iter().filter_map(|file| audit::read_log_tail(file, LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
+                    (!log.trim().is_empty()).then_some(log)
+                })
                 // Flights from before Meridian chose the console ran as a Series X.
                 .filter(|log| audit::other_console(log, console.id()).is_none())
                 .map(|log| freecam::closest_values(&log)).unwrap_or_default(),
@@ -589,10 +594,16 @@ impl Flight {
             // What the build said it ran with, to compare two flights setting by setting.
             let used = audit::last_readback(&measured.log);
             summary["settings"] = if used.is_empty() { Value::Null } else { json!(used) };
-            let expect = fs::read_to_string(self.fair_dir.join("profiles").join(format!("{}.expect", console.id()))).unwrap_or_default();
-            let cuts: Value = fs::read_to_string(self.fair_dir.join("cuts.json")).ok()
-                .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
+            // Rules that cannot be read are no rules: the flight is held, never passed on what is left.
+            let mut unread: Vec<String> = Vec::new();
+            let expect_name = format!("{}.expect", console.id());
+            let expect = fs::read_to_string(self.fair_dir.join("profiles").join(&expect_name)).unwrap_or_default();
+            let cuts: Option<Value> = fs::read_to_string(self.fair_dir.join("cuts.json")).ok()
+                .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok());
+            if cuts.as_ref().is_none_or(|cuts| !cuts.get("cuts").is_some_and(Value::is_array)) { unread.push("cuts.json".to_string()); }
+            let cuts = cuts.unwrap_or(Value::Null);
             let mut expect = audit::parse_expect(&expect);
+            if expect.is_empty() { unread.push(format!("profiles\\{expect_name}")); }
             for value in &measured.closest { expect.insert(value.key.clone(), value.used.clone()); }
             summary["closest_values"] = json!(measured.closest);
             let mut checked = audit::audit(&audit::Input {
@@ -607,6 +618,9 @@ impl Flight {
                 frame_generation_off: crate::quality::frame_generation_off(&summary["quality"]),
                 completed: report.is_some_and(|r| r.complete()),
             });
+            if !unread.is_empty() {
+                checked.hold(&format!("the fair-test rules could not be read ({}), so they were not checked", unread.join(", ")));
+            }
             if let Some(values) = freecam::substitutes(&summary) {
                 checked.hold(&format!("this build does not offer the console's value, so the flight used {values}"));
             }
@@ -1047,6 +1061,43 @@ mod tests {
         assert_eq!(flown, [(1, first.clone(), true), (2, first.clone(), false), (3, first, false)]);
         let heard = sink.0.lock().unwrap();
         assert_eq!(heard.last().unwrap().1["zips"].as_array().unwrap().len(), 3);
+    }
+
+    /// A build whose log says that it does not offer one of the console's values.
+    struct Picky(Pretend);
+
+    impl FlightBackend for Picky {
+        fn program(&self) -> &'static str { self.0.program() }
+        fn tool(&self) -> &freecam::Tool { self.0.tool() }
+        fn command(&self, plan: &freecam::Plan) -> tokio::process::Command { self.0.command(plan) }
+        fn progress(&self, line: &str) -> Option<freecam::Progress> { self.0.progress(line) }
+        fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> { self.0.live_log(runs_dir) }
+        fn describe(&self, summary: &mut Value) { self.0.describe(summary) }
+        fn explain_exit(&self, exit: i32) -> Option<&'static str> { self.0.explain_exit(exit) }
+        fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String> {
+            let log = "`0.8` is not a value of grass_lod (default, 0.25, 0.5, 0.75, 1), ignored\nreadback #1: grass_lod=1 frame_rate=60\n".to_string();
+            self.0.read(runs_dir, exit, exit_note).map(|landed| Landed { log, ..landed })
+        }
+    }
+
+    /// The flights of a series are one run flown several times: the ones without a warm-up use the closest value
+    /// that the first one found, not the console's value that the build refused.
+    #[cfg(windows)]
+    #[test]
+    fn repeated_flights_all_fly_with_the_closest_value_of_the_first() {
+        let dir = build_repairs::ScratchFolder::new("series-closest").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        let mut flight = flight(&dir.0, Arc::default(), Arc::new(Picky(Pretend { tool: tool(), line: "echo zone 6/6" })));
+        (flight.skip_warmup, flight.repeats) = (false, 3);
+        flight.lock = runs.acquire().ok();
+        assert!(tokio::runtime::Runtime::new().unwrap().block_on(flight.run(&runs, vec![Console::S], None)));
+        let mut flown: Vec<(i64, Value)> = fs::read_dir(dir.0.join("freecam")).unwrap().flatten().filter_map(|entry| {
+            let summary: Value = serde_json::from_str(&fs::read_to_string(entry.path().join("freecam.json")).ok()?).ok()?;
+            Some((summary["series"]["index"].as_i64()?, summary["closest_values"].clone()))
+        }).collect();
+        flown.sort_by_key(|(index, _)| *index);
+        let closest = json!([{"key": "grass_lod", "want": "0.8", "used": "0.75"}]);
+        assert_eq!(flown, [(1, closest.clone()), (2, closest.clone()), (3, closest)]);
     }
 
     #[cfg(windows)]

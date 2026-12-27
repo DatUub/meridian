@@ -109,7 +109,10 @@ struct PreparedRun {
 
 struct FinishedRun {
     exit_code: i32,
+    /// The last results ZIP the kit named: the run's result in the record.
     zip_marker: Option<String>,
+    /// The ZIPs it named before that one. The kit packs one per console, so "both consoles" names two.
+    earlier_zips: Vec<String>,
     cancel_marker: Option<String>,
     guard_reason: Option<String>,
     elevated_handoff: Option<String>,
@@ -788,10 +791,36 @@ fn write_state_to(path: &Path, state: &Value) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(blocked)?;
     }
     let text = serde_json::to_string_pretty(&state_for_save(state)).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(blocked)?;
-    fs::rename(&tmp, path).map_err(blocked)?;
-    Ok(())
+    // Its own name for each save: two that write at one time must not share the file they write to.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("json.{}-{}.tmp", std::process::id(), SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let saved = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path));
+    if saved.is_err() { let _ = fs::remove_file(&tmp); }
+    saved.map_err(blocked)
+}
+
+/// Held from the read of the saved settings to their write. Without it a run that ends while a page saves reads
+/// the same file as the page, and the one that writes last takes the other's change away.
+static STATE_CHANGES: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread holds `STATE_CHANGES`: a change inside a change does not wait for itself.
+    static CHANGES_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See `changing_state`. It cannot go to another thread, so it cannot be held over an `await`.
+struct StateChange(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for StateChange {
+    fn drop(&mut self) {
+        if self.0.is_some() { CHANGES_STATE.with(|held| held.set(false)); }
+    }
+}
+
+/// Call it before `read_state` wherever `write_state` follows, and keep what it gives until after the write.
+fn changing_state() -> StateChange {
+    if CHANGES_STATE.with(|held| held.replace(true)) { return StateChange(None); }
+    StateChange(Some(STATE_CHANGES.lock().unwrap_or_else(|err| err.into_inner())))
 }
 
 fn active_index(state: &Value) -> usize {
@@ -1698,6 +1727,7 @@ fn persisted_results_fallback(project: &Value) -> Option<PathBuf> {
 
 /// Records the fallback results root for the active project so later runs reuse it.
 fn persist_results_fallback(fallback: &Path) {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["results_fallback_dir"] = json!(fallback.to_string_lossy().to_string());
@@ -3686,6 +3716,7 @@ fn load_project_state(state: State<'_, AppState>) -> Value {
 
 #[tauri::command]
 fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let mut ok_msg = "Settings saved".to_string();
     let idx = active_index(&st);
@@ -3746,6 +3777,7 @@ fn save_build_settings(slug: String, payload: Value, state: State<'_, AppState>)
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
     let config = build_config_from_value(&payload);
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     if !write_build_config_to_state(&mut st, idx, &slug, &config) {
@@ -3767,6 +3799,7 @@ fn get_telemetry_enabled() -> Value {
 
 #[tauri::command]
 fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["telemetry_enabled"] = json!(enabled);
     write_state(&st)?;
@@ -3782,6 +3815,7 @@ pub(crate) fn beta_updates_enabled(state: &Value) -> bool {
 
 #[tauri::command]
 fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["beta_updates"] = json!(enabled);
     write_state(&st)?;
@@ -3793,6 +3827,7 @@ fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, 
 
 #[tauri::command]
 fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["mcp_flights"] = json!(enabled);
     write_state(&st)?;
@@ -3804,6 +3839,7 @@ fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, S
 
 #[tauri::command]
 fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let offer = st["projects"].as_array().and_then(|projects| saved_paths::suggestion(projects, idx));
@@ -3890,6 +3926,7 @@ fn normalize_build_entry(entry: &str) -> (String, String) {
 
 #[tauri::command]
 fn add_builds_batch(text: String) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let entries: Vec<String> = text.split(|c| c == '\n' || c == '\r' || c == ',')
         .map(|s| s.trim().trim_end_matches('/').to_string())
@@ -3969,6 +4006,7 @@ fn import_local_build(path: String) -> Result<Value, String> {
     let slug_base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let digest = sha256_file(&exe);
     let slug = format!("{}-{}", slug_base.trim_matches('-'), &digest[..digest.len().min(6)]);
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4015,6 +4053,7 @@ fn get_queue() -> Value {
 
 #[tauri::command]
 fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4033,6 +4072,7 @@ fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
 
 #[tauri::command]
 fn remove_queue_item(id: String) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4057,6 +4097,7 @@ fn remove_build(slug: &str) -> Result<Value, String> {
     if slug.is_empty() { return Ok(json!({"ok": false, "message": "Select a build first."})); }
     let is_it = |id: &str| id.trim().eq_ignore_ascii_case(slug);
     let is_its_row = |row: &Value| row["slug"].as_str().is_some_and(is_it);
+    let change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let project = &mut st["projects"][idx];
@@ -4097,6 +4138,7 @@ fn remove_build(slug: &str) -> Result<Value, String> {
     }
     // First the list: when it cannot be written, no file goes.
     write_state(&st)?;
+    drop(change);
     let left = cache_clean::delete_build_files(&st, &work, slug);
     let message = if left.is_empty() { format!("Removed {name} with its build files and shader caches.") }
         else { format!("Removed {name}. These could not be deleted or are in use by another build: {}.", left.join(", ")) };
@@ -4117,6 +4159,7 @@ fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
     if ids.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a queue item first"}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4277,6 +4320,7 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
         return Ok(json!({"ok": false, "message": "Kit folder not found."}));
     }
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("Kit").to_string();
+    let _change = changing_state();
     let mut st = read_state();
     let had_projects = st.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
     let previous = active_project(&st).clone();
@@ -4299,6 +4343,7 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
 
 #[tauri::command]
 fn remove_kit() -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let len = st["projects"].as_array().map(|a| a.len()).unwrap_or(0);
     if len <= 1 {
@@ -4382,6 +4427,7 @@ fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String 
 
 fn set_queue_status(item_id: Option<&str>, status: &str, last_result: &str) {
     let Some(item_id) = item_id.filter(|s| !s.is_empty()) else { return; };
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let mut changed = false;
@@ -5051,6 +5097,7 @@ fn record_heap_retry_metadata(zip_path: Option<&Path>, initial_exit_code: i32) {
         "applied_nvidia_heap_mb": 2048,
         "initial_exit_code": initial_exit_code,
     });
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let project = &mut st["projects"][idx];
@@ -5610,10 +5657,53 @@ fn note_progress(record: &RunRecord, status: &Mutex<Value>) {
     record.save();
 }
 
+/// The text of one line of a child's output, without its line end. Windows PowerShell writes a redirected
+/// console in the OEM code page, so a line with a letter outside ASCII is often not UTF-8: it is read
+/// in that code page then, and as a last resort with the bad bytes replaced.
+fn decode_child_line(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => oem_text(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+#[cfg(windows)]
+fn oem_text(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(code_page: u32, flags: u32, text: *const u8, text_len: i32, wide: *mut u16, wide_len: i32) -> i32;
+    }
+    const CP_OEMCP: u32 = 1;
+    let len = i32::try_from(bytes.len()).ok().filter(|len| *len > 0)?;
+    // No code page gives more UTF-16 units than it takes bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: both buffers are `len` long, and the call writes no more than `len` units.
+    let written = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    usize::try_from(written).ok().filter(|written| *written > 0).map(|written| String::from_utf16_lossy(&wide[..written]))
+}
+
+#[cfg(not(windows))]
+fn oem_text(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+/// The next line of a child's output, or `None` at its end. A line that is not UTF-8 does not end the
+/// reading: `Lines::next_line` fails on one, and everything the child says after it would be lost.
+async fn next_child_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, line: &mut Vec<u8>) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    line.clear();
+    match reader.read_until(b'\n', line).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(decode_child_line(line)),
+    }
+}
+
 async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun, record: &RunRecord) -> FinishedRun {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let zip_marker = Arc::new(Mutex::new(None::<String>));
+    let zip_marker = Arc::new(Mutex::new(Vec::<String>::new()));
     let cancel_marker = Arc::new(Mutex::new(None::<String>));
     let elevated_handoff = Arc::new(Mutex::new(None::<String>));
     let kit_reason = Arc::new(Mutex::new(None::<String>));
@@ -5628,9 +5718,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         let handoff2 = elevated_handoff.clone();
         let reason2 = kit_reason.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(stdout), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 sink2.send("run:log", json!({"stream":"stdout","line":line}));
                 let lower_line = line.to_ascii_lowercase();
                 if lower_line.contains("elevated window opened") && lower_line.contains("this one ends") {
@@ -5642,7 +5731,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 }
                 if let Some(value) = line.strip_prefix("FAIRBENCH_ZIP=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
-                    if !path.is_empty() { if let Ok(mut g) = zip2.lock() { *g = Some(path); } }
+                    // One ZIP per console: every one is kept, the last one last.
+                    if !path.is_empty() { if let Ok(mut g) = zip2.lock() { g.retain(|named| *named != path); g.push(path); } }
                     sink2.send("run:status", json!({"event": line}));
                 } else if let Some(value) = line.strip_prefix("FAIRBENCH_CANCELLED=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -5668,9 +5758,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     if let Some(stderr) = stderr {
         let sink3 = sink.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(stderr), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 sink3.send("run:log", json!({"stream":"stderr","line":line}));
             }
         }));
@@ -5759,12 +5848,13 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     }
     reset_kit_permissions(&prepared.reset_paths);
     for task in tasks { let _ = task.await; }
-    let zip = zip_marker.lock().ok().and_then(|g| g.clone());
+    let mut earlier_zips = zip_marker.lock().map(|g| g.clone()).unwrap_or_default();
+    let zip = earlier_zips.pop();
     let cancel = cancel_marker.lock().ok().and_then(|g| g.clone());
     let handoff = elevated_handoff.lock().ok().and_then(|g| g.clone());
     let _ = prepared;
     let kit_reason = kit_reason.lock().ok().and_then(|g| g.clone());
-    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff, kit_reason }
+    FinishedRun { exit_code, zip_marker: zip, earlier_zips, cancel_marker: cancel, guard_reason, elevated_handoff: handoff, kit_reason }
 }
 
 /// True when the kit runs its own memory watchdog during a bench.
@@ -6017,6 +6107,7 @@ async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRe
         let absolute = fs::canonicalize(&final_path).unwrap_or(final_path);
         if let Some(result) = kit_run_result(&absolute) { record.set(result); }
         let path_str = absolute.to_string_lossy().to_string();
+        let _change = changing_state();
         let mut st = read_state();
         let idx = active_index(&st);
         if !st["projects"][idx].get("imports").map(|v| v.is_array()).unwrap_or(false) {
@@ -6043,6 +6134,16 @@ async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRe
     }
 }
 
+/// Takes every results ZIP of a run in. `last` is taken in last, so the record keeps its result. False when one
+/// of them is not usable.
+async fn process_zip_markers(sink: &dyn flight_backend::EventSink, record: &RunRecord, earlier: Vec<String>, last: String) -> bool {
+    let mut all = true;
+    for marker in earlier {
+        all &= process_zip_marker(sink, record, marker).await;
+    }
+    process_zip_marker(sink, record, last).await && all
+}
+
 /// Runs a prepared build to its end, then the rest of the queue in `queue_mode`. `first_record`: the record of the first
 /// run when the caller has made it. True when the last run is complete and left a results ZIP.
 async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> bool {
@@ -6060,7 +6161,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         let mut had_zip = finished.zip_marker.is_some();
         let mut zip_ok = true;
         if let Some(marker) = finished.zip_marker.take() {
-            zip_ok = process_zip_marker(&*ctx.sink, &record, marker).await;
+            zip_ok = process_zip_markers(&*ctx.sink, &record, std::mem::take(&mut finished.earlier_zips), marker).await;
         }
         let mut had_cancel = finished.cancel_marker.is_some();
         if let Some(marker) = finished.cancel_marker.take() {
@@ -6114,7 +6215,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             aborted = ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
                             let retry_zip_ok = match retry_finished.zip_marker.clone() {
-                                Some(marker) => process_zip_marker(&*ctx.sink, &record, marker).await,
+                                Some(marker) => process_zip_markers(&*ctx.sink, &record, retry_finished.earlier_zips.clone(), marker).await,
                                 None => true,
                             };
                             let zip_path = retry_finished.zip_marker.as_ref()
@@ -6178,6 +6279,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         if final_status == "error" && !had_zip {
             let reason = guard_reason.clone().or_else(|| kit_reason.clone())
                 .unwrap_or_else(|| format!("The run failed with exit {}. The Live Console and the log folder show more.", finished.exit_code));
+            let _change = changing_state();
             let mut st = read_state();
             let idx = active_index(&st);
             record_failed_kit_run(&mut st["projects"][idx], &prepared.target_slug, &reason,
@@ -6556,6 +6658,7 @@ fn set_benchmark_console(state: State<'_, AppState>, console: String) -> Result<
         || *state.build_active.lock().map_err(|_| "Build unavailable")? {
         return Err("Wait for the current build or queue to finish.".into());
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["benchmark_console"] = if console.is_empty() {
@@ -6573,20 +6676,41 @@ async fn run_selected_build(app: AppHandle, state: State<'_, AppState>, slug: Op
 
 #[tauri::command]
 async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    // Reset every unpaused item to queued so the sequential runner processes the whole queue.
-    let mut st = read_state();
-    let idx = active_index(&st);
-    if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-        for item in queue.iter_mut() {
-            let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-            if !paused {
-                item["status"] = json!("queued");
-                item["last_result"] = json!("");
-            }
+    // First the question whether it may start: the items of a queue that runs keep what they have done.
+    let running = state.job_pid.lock().ok().and_then(|pid| *pid);
+    let active = state.build_active.lock().map(|active| *active).unwrap_or(false);
+    let queued = state.queue_running.lock().map(|queue| *queue).unwrap_or(false);
+    if let Err(message) = queue_may_start(running, active, queued) {
+        return Ok(json!({"ok": false, "message": message}));
+    }
+    {
+        // Reset every unpaused item to queued so the sequential runner processes the whole queue.
+        let _change = changing_state();
+        let mut st = read_state();
+        let idx = active_index(&st);
+        requeue_unpaused(&mut st["projects"][idx]);
+        let _ = write_state(&st);
+    }
+    spawn_run(app, &state, None, true).await
+}
+
+/// Decides whether Run Queue may start from the top. A queue that runs has no job between two of its items.
+fn queue_may_start(job_pid: Option<u32>, build_active: bool, queue_running: bool) -> Result<(), &'static str> {
+    may_start(job_pid, build_active)?;
+    if queue_running { return Err("The queue is already running."); }
+    Ok(())
+}
+
+/// Puts every item that is not paused back to "queued", without its last result.
+fn requeue_unpaused(project: &mut Value) {
+    let Some(queue) = project["run_queue"].as_array_mut() else { return };
+    for item in queue.iter_mut() {
+        let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !paused {
+            item["status"] = json!("queued");
+            item["last_result"] = json!("");
         }
     }
-    let _ = write_state(&st);
-    spawn_run(app, &state, None, true).await
 }
 
 /// Ends a process and everything it started.
@@ -6678,6 +6802,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -6812,9 +6937,8 @@ async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -
         let app_out = app.clone();
         let log_out = log.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(out), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 if let Ok(mut g) = log_out.lock() { g.push_str(&line); g.push('\n'); }
                 let _ = app_out.emit("run:log", json!({"stream":"stdout","line":line}));
             }
@@ -6824,9 +6948,8 @@ async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -
         let app_err = app.clone();
         let log_err = log.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(err_out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(err_out), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 if let Ok(mut g) = log_err.lock() { g.push_str(&line); g.push('\n'); }
                 let _ = app_err.emit("run:log", json!({"stream":"stderr","line":line}));
             }
@@ -7204,6 +7327,7 @@ fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Valu
     if let Err(err) = fs::copy(&src, &dest) {
         return Ok(json!({"ok": false, "message": format!("Could not copy image: {}", err)}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["background_image"] = json!(dest.to_string_lossy().to_string());
@@ -7222,6 +7346,7 @@ fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Valu
 
 #[tauri::command]
 fn clear_background_image(state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["background_image"] = json!("");
@@ -9031,6 +9156,48 @@ mod tests {
         );
         assert_eq!(may_start(Some(42), true), Err("A run is already active."));
         assert_eq!(may_start(None, false), Ok(()));
+    }
+
+    /// Run Queue pressed during a queue must not put the item that runs, and the ones that are done, back to "queued".
+    #[test]
+    fn run_queue_starts_from_the_top_only_when_nothing_runs() {
+        assert_eq!(queue_may_start(None, false, false), Ok(()));
+        assert_eq!(queue_may_start(Some(42), false, true), Err("A run is already active."));
+        assert_eq!(queue_may_start(None, true, false), Err("A build or a freecam flight is running. Wait for it to finish, or press Abort."));
+        assert_eq!(queue_may_start(None, false, true), Err("The queue is already running."), "between two of its items a queue has no job");
+
+        let mut project = json!({"run_queue": [
+            {"id": "a", "status": "done", "last_result": "PASS"},
+            {"id": "b", "status": "error", "last_result": "failed", "paused": true},
+        ]});
+        requeue_unpaused(&mut project);
+        assert_eq!(project["run_queue"], json!([
+            {"id": "a", "status": "queued", "last_result": ""},
+            {"id": "b", "status": "error", "last_result": "failed", "paused": true},
+        ]));
+    }
+
+    /// A run that ends and a page that saves each read the settings, change their own part and write them.
+    #[test]
+    fn changes_to_the_saved_settings_do_not_take_each_other_away() {
+        let tmp = TestDir::new("state-changes");
+        let path = tmp.path().join("projects.json");
+        write_state_to(&path, &json!({"projects": [{"name": "one", "imports": []}], "active": 0})).unwrap();
+        let add = |name: String| {
+            let _change = changing_state();
+            // A change inside a change, as `set_queue_status` inside a command, does not wait for itself.
+            let _inner = changing_state();
+            let mut st = read_state_from(&path);
+            st["projects"][0]["imports"].as_array_mut().unwrap().push(json!(name));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            write_state_to(&path, &st).unwrap();
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..4 { let add = &add; scope.spawn(move || for step in 0..10 { add(format!("{thread}-{step}")) }); }
+        });
+        assert_eq!(read_state_from(&path)["projects"][0]["imports"].as_array().unwrap().len(), 40);
+        let left: Vec<String> = fs::read_dir(tmp.path()).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["projects.json"], "no file of a save stays behind");
     }
 
     #[test]

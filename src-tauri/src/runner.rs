@@ -8,7 +8,7 @@ use crate::routes::Route;
 
 const EXE: &str = "meridian-runner.exe";
 /// The folder of one start below `Plan::runs_dir`. The runner wants it to be empty or missing.
-const OUT: &str = "run";
+pub(crate) const OUT: &str = "run";
 /// The game's own saves and settings. `flight_zip` leaves a folder of this name out.
 const DATA: &str = "data";
 

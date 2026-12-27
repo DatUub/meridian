@@ -29,6 +29,7 @@ mod flight_points;
 mod flight_report;
 mod freecam;
 mod flight_zip;
+mod forge_browser;
 mod freecam_run;
 mod hw_meta;
 mod integrity;
@@ -7485,6 +7486,8 @@ pub fn run() {
             set_mcp_flights,
             set_beta_updates,
             list_builds,
+            forge_browser::browse_forge_builds,
+            forge_browser::forge_repo_details,
             add_builds_batch,
             import_local_build,
             list_kits,

@@ -40,6 +40,13 @@
   let routeName = ""; // the name for the next recorded route, as typed
   let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
 
+  let buildsTab = "mine"; // "mine" or "browser"
+  const FORGE_PAGE_SIZE = 12;
+  const forge = {
+    loaded: false, loading: false, error: "", builds: [], scanned: 0, fetchedAt: 0,
+    search: "", os: "", gpu: "", page: 1, details: {}, pending: {},
+  };
+
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
   let runScene = ""; // the pass that runs now
   let pcSpec = {};
@@ -353,6 +360,8 @@
         return res;
       },
       add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      browse_forge_builds: async () => await tauriInvoke("browse_forge_builds"),
+      forge_repo_details: async (fullName) => await tauriInvoke("forge_repo_details", { fullName }),
       allow_without_admin: async () => await tauriInvoke("allow_without_admin"),
       // Wrapped: call() takes an answer with a "state" of its own for the state of the whole app.
       nvidia_heap_state: async (slug) => ({ heap: await tauriInvoke("nvidia_heap_state", { slug }) }),
@@ -1116,8 +1125,21 @@
   }
 
   function renderBuilds() {
+    const tab = buildsTab === "browser" ? "browser" : "mine";
+    const tabs = `<div class="builds-tabs" role="tablist" aria-label="Builds views">
+      <button class="builds-tab ${tab === "mine" ? "active" : ""}" data-builds-tab="mine" role="tab" aria-selected="${tab === "mine" ? "true" : "false"}">My Builds <span class="builds-tab-count">${(state.builds || []).length}</span></button>
+      <button class="builds-tab ${tab === "browser" ? "active" : ""}" data-builds-tab="browser" role="tab" aria-selected="${tab === "browser" ? "true" : "false"}">Build Browser <span class="builds-tab-count">${forge.loaded ? forge.builds.length : "…"}</span></button>
+    </div>`;
+    if (tab === "browser") {
+      return `<div class="view builds-view">
+        <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
+        ${tabs}
+        ${renderForgeBrowser()}
+      </div>`;
+    }
     return `<div class="view builds-view">
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
+      ${tabs}
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card builds-list-card">
         <div class="builds-list-head">
@@ -1137,7 +1159,349 @@
     </div>`;
   }
 
+  // ---------------------------------------------------------------------------
+  // Build Browser: build repositories from https://git.gtahub.st/explore/repos
+  // ---------------------------------------------------------------------------
+  function forgeGpusFor(build, detail) {
+    const gpus = [];
+    const add = (list) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((gpu) => { if (gpu && !gpus.includes(gpu)) gpus.push(gpu); });
+    };
+    add(build && build.gpus);
+    add(detail && detail.gpus);
+    const order = ["NVIDIA", "AMD", "Intel"];
+    return gpus.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  }
+
+  function forgeOsFor(build, detail) {
+    const base = String((build && build.os) || "Windows");
+    const extra = String((detail && detail.os) || "");
+    if (base.includes("Linux") || extra.includes("Linux")) return "Windows · Linux";
+    return base || "Windows";
+  }
+
+  function forgeDetailLoaded(fullName) {
+    return Object.prototype.hasOwnProperty.call(forge.details, fullName);
+  }
+
+  function forgeVersionHtml(build) {
+    if (!forgeDetailLoaded(build.fullName)) {
+      return `<span class="forge-ver mono pending" title="Reading the latest release or tag">…</span>`;
+    }
+    const version = String((forge.details[build.fullName] && forge.details[build.fullName].version) || "").trim();
+    return version
+      ? `<span class="forge-ver mono">${esc(version)}</span>`
+      : `<span class="forge-muted" title="No release or tag on this repository">—</span>`;
+  }
+
+  function forgeGpuHtml(build, detail) {
+    const gpus = forgeGpusFor(build, detail);
+    if (!gpus.length) {
+      return `<span class="forge-muted" title="GPU support is not stated in the repository description or README">—</span>`;
+    }
+    return gpus.map((gpu) => `<span class="forge-vg ${esc(String(gpu).toLowerCase())}">${esc(gpu)}</span>`).join("");
+  }
+
+  function forgeFamilyHue(family) {
+    const hues = { victory: 275, larp: 215, vodka: 25, darner: 175, jaxe: 90, mandy: 330, cnf: 210, tequila: 40, larp_neo: 200 };
+    if (hues[family]) return hues[family];
+    let hash = 0;
+    for (const ch of String(family || "")) hash = (hash * 31 + ch.charCodeAt(0)) % 360;
+    return hash;
+  }
+
+  function forgeFilteredRows() {
+    const q = forge.search.trim().toLowerCase();
+    return forge.builds.filter((build) => {
+      if (q) {
+        const haystack = `${build.name} ${build.fullName} ${build.owner} ${build.description} ${build.family} ${(build.gpus || []).join(" ")}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      if (forge.os) {
+        const os = forgeOsFor(build, forge.details[build.fullName]);
+        if (!os.includes(forge.os)) return false;
+      }
+      if (forge.gpu) {
+        const gpus = forgeGpusFor(build, forge.details[build.fullName]);
+        if (!gpus.includes(forge.gpu)) return false;
+      }
+      return true;
+    });
+  }
+
+  function forgePageRows() {
+    const rows = forgeFilteredRows();
+    const pages = Math.max(1, Math.ceil(rows.length / FORGE_PAGE_SIZE));
+    const page = Math.min(Math.max(1, forge.page), pages);
+    forge.page = page;
+    const start = (page - 1) * FORGE_PAGE_SIZE;
+    return { rows, pages, page, start, items: rows.slice(start, start + FORGE_PAGE_SIZE) };
+  }
+
+  function forgePageItems(page, pages) {
+    if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
+    const items = [1];
+    if (page > 4) items.push("…");
+    for (let p = Math.max(2, page - 1); p <= Math.min(pages - 1, page + 1); p++) items.push(p);
+    if (page < pages - 3) items.push("…");
+    items.push(pages);
+    return items;
+  }
+
+  function forgeTimeAgo(stamp) {
+    if (!stamp) return "";
+    const seconds = Math.max(0, Math.round((Date.now() - stamp) / 1000));
+    if (seconds < 60) return "just now";
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `${minutes} min ago`;
+    return `${Math.round(minutes / 60)} h ago`;
+  }
+
+  function forgeChip(label, active, attr, value) {
+    return `<button class="forge-chip${active ? " on" : ""}" ${attr}="${esc(value)}" aria-pressed="${active ? "true" : "false"}">${esc(label)}</button>`;
+  }
+
+  function renderForgeRow(build) {
+    const detail = forge.details[build.fullName];
+    const hue = forgeFamilyHue(build.family);
+    const initial = esc(String(build.name || "?").trim().charAt(0).toUpperCase() || "?");
+    const installed = Boolean(build.installed);
+    const action = build.inMeridian
+      ? `<span class="forge-in-meridian" title="${installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`
+      : `<button class="btn btn-sm btn-primary forge-add" data-forge-add="${esc(build.fullName)}">+ Add</button>`;
+    return `<tr data-forge-full="${esc(build.fullName)}">
+      <td><div class="forge-build-cell"><span class="forge-avatar" style="--fa-h:${hue}">${initial}</span><div class="forge-build-text"><div class="forge-build-name">${esc(build.name)}</div><div class="forge-build-full" title="${esc(build.fullName + (build.description ? " · " + build.description : ""))}">${esc(build.fullName)}</div></div></div></td>
+      <td data-forge-cell="version">${forgeVersionHtml(build)}</td>
+      <td><span class="forge-pill ${installed ? "installed" : "notinstalled"}"><span class="forge-dot"></span>${installed ? "Installed" : "Not installed"}</span></td>
+      <td data-forge-cell="os" class="forge-os">${esc(forgeOsFor(build, detail))}</td>
+      <td><span class="forge-fam" style="--fh:${hue}">${esc(build.family)}</span></td>
+      <td data-forge-cell="gpu">${forgeGpuHtml(build, detail)}</td>
+      <td class="forge-action-cell">${action}</td>
+    </tr>`;
+  }
+
+  function renderForgeBrowser() {
+    if (!forge.loaded && forge.loading) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span class="forge-spinner"></span><span>Scanning git.gtahub.st/explore/repos…</span></div></div>`;
+    }
+    if (!forge.loaded && forge.error) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span>${esc(forge.error)}</span><button class="btn btn-sm btn-primary" id="forgeRetry">Retry</button></div></div>`;
+    }
+    if (!forge.loaded) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span>Open the browser to load builds from git.gtahub.st.</span></div></div>`;
+    }
+    const info = forgePageRows();
+    const { rows, pages, page, start, items } = info;
+    const total = rows.length;
+    const first = total ? start + 1 : 0;
+    const last = Math.min(total, start + FORGE_PAGE_SIZE);
+    const body = items.length
+      ? items.map(renderForgeRow).join("")
+      : `<tr><td colspan="7" class="empty-state">No builds match these filters.</td></tr>`;
+    const pager = [
+      `<button class="forge-pg" data-forge-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="Previous page">‹</button>`,
+      ...forgePageItems(page, pages).map((item) => item === "…"
+        ? `<span class="forge-pg more">…</span>`
+        : `<button class="forge-pg${item === page ? " on" : ""}" data-forge-page="${item}" aria-current="${item === page ? "page" : "false"}">${item}</button>`),
+      `<button class="forge-pg" data-forge-page="${page + 1}" ${page >= pages ? "disabled" : ""} aria-label="Next page">›</button>`,
+    ].join("");
+    return `<div class="glass-card forge-card">
+      <div class="forge-toolbar">
+        <label class="forge-search" for="forgeSearch">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="forgeSearch" type="search" placeholder="Search builds, owners, families…" value="${esc(forge.search)}" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="forge-filter-group">
+          <span class="forge-filter-label">OS</span>
+          ${forgeChip("All", !forge.os, "data-forge-os", "")}
+          ${forgeChip("Windows", forge.os === "Windows", "data-forge-os", "Windows")}
+          ${forgeChip("Linux", forge.os === "Linux", "data-forge-os", "Linux")}
+        </div>
+        <div class="forge-filter-group">
+          <span class="forge-filter-label">GPU</span>
+          ${forgeChip("All", !forge.gpu, "data-forge-gpu", "")}
+          ${["NVIDIA", "AMD", "Intel"].map((gpu) => forgeChip(gpu, forge.gpu === gpu, "data-forge-gpu", gpu)).join("")}
+        </div>
+        <button class="btn btn-sm" id="forgeRefresh" ${forge.loading ? "disabled" : ""}>${forge.loading ? "Refreshing…" : "Refresh"}</button>
+      </div>
+      <div class="forge-meta">
+        <span>${total} build${total === 1 ? "" : "s"} matched · ${forge.scanned} repos scanned · cached ${esc(forgeTimeAgo(forge.fetchedAt))}${forge.error ? ` · ${esc(forge.error)}` : ""}${forge.loading ? " · refreshing…" : ""}</span>
+        <span>Versions load for the visible rows only</span>
+      </div>
+      <div class="table-wrap forge-table-wrap">
+        <table class="forge-table">
+          <thead><tr><th>Build</th><th>Version</th><th>Installed</th><th>OS</th><th>Family</th><th>GPU</th><th>Action</th></tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+      <div class="forge-pager">
+        <span>Showing ${first}–${last} of ${total} builds</span>
+        <div class="forge-pages">${pager}</div>
+      </div>
+    </div>
+    <div class="forge-note"><span class="forge-info">i</span><span>Repositories come from <span class="mono">git.gtahub.st/explore/repos</span>. Family, OS and GPU tags are inferred from the repo name, description and README; the version is the latest release or tag. Refresh re-scans the forge.</span></div>`;
+  }
+
+  function rerenderBuildsKeepScroll(focusSearch) {
+    if (current !== "builds") return;
+    const root = $("#viewRoot");
+    const top = root ? root.scrollTop : 0;
+    const active = document.activeElement;
+    const hadSearchFocus = focusSearch || Boolean(active && active.id === "forgeSearch");
+    renderView();
+    if (root) root.scrollTop = top;
+    if (hadSearchFocus) {
+      const input = $("#forgeSearch");
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        try { input.setSelectionRange(end, end); } catch (_) {}
+      }
+    }
+  }
+
+  async function loadForgeBuilds(force = false) {
+    if (forge.loading) return;
+    if (forge.loaded && !force) { ensureForgeDetails(); return; }
+    forge.loading = true;
+    forge.error = "";
+    rerenderBuildsKeepScroll(false);
+    try {
+      const bridge = api();
+      if (!bridge || typeof bridge.browse_forge_builds !== "function") throw new Error("Meridian bridge is not ready");
+      const res = await bridge.browse_forge_builds();
+      if (res && res.ok) {
+        forge.builds = Array.isArray(res.builds) ? res.builds : [];
+        forge.scanned = Number(res.scanned) || forge.builds.length;
+        forge.loaded = true;
+        forge.fetchedAt = Date.now();
+        forge.page = 1;
+        if (force) { forge.details = {}; forge.pending = {}; }
+      } else {
+        forge.error = (res && res.message) || "Could not load the build browser.";
+      }
+    } catch (err) {
+      forge.error = String(err && err.message ? err.message : err);
+    }
+    forge.loading = false;
+    rerenderBuildsKeepScroll(false);
+    ensureForgeDetails();
+  }
+
+  function updateForgeRow(fullName) {
+    if (current !== "builds" || buildsTab !== "browser") return;
+    const build = forge.builds.find((item) => item.fullName === fullName);
+    if (!build) return;
+    const detail = forge.details[fullName];
+    $$("tr[data-forge-full]", $("#viewRoot")).forEach((row) => {
+      if (row.dataset.forgeFull !== fullName) return;
+      const version = row.querySelector("[data-forge-cell='version']");
+      if (version) version.innerHTML = forgeVersionHtml(build);
+      const os = row.querySelector("[data-forge-cell='os']");
+      if (os) os.textContent = forgeOsFor(build, detail);
+      const gpu = row.querySelector("[data-forge-cell='gpu']");
+      if (gpu) gpu.innerHTML = forgeGpuHtml(build, detail);
+    });
+  }
+
+  function ensureForgeDetails() {
+    if (current !== "builds" || buildsTab !== "browser" || !forge.loaded) return;
+    const bridge = api();
+    const { items } = forgePageRows();
+    for (const build of items) {
+      const key = build.fullName;
+      if (forgeDetailLoaded(key) || forge.pending[key]) continue;
+      forge.pending[key] = true;
+      if (!bridge || typeof bridge.forge_repo_details !== "function") {
+        forge.details[key] = { version: "", os: "", gpus: [] };
+        delete forge.pending[key];
+        updateForgeRow(key);
+        continue;
+      }
+      bridge.forge_repo_details(key).then((res) => {
+        forge.details[key] = (res && res.ok)
+          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [] }
+          : { version: "", os: "", gpus: [] };
+      }).catch(() => {
+        forge.details[key] = { version: "", os: "", gpus: [] };
+      }).finally(() => {
+        delete forge.pending[key];
+        updateForgeRow(key);
+      });
+    }
+  }
+
+  function wireForgeBrowser() {
+    const retry = $("#forgeRetry");
+    if (retry) retry.onclick = () => loadForgeBuilds(true);
+    const refresh = $("#forgeRefresh");
+    if (refresh) refresh.onclick = () => loadForgeBuilds(true);
+    const search = $("#forgeSearch");
+    if (search) search.oninput = () => {
+      forge.search = search.value;
+      forge.page = 1;
+      rerenderBuildsKeepScroll(true);
+    };
+    $$("[data-forge-os]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        forge.os = btn.dataset.forgeOs || "";
+        forge.page = 1;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    $$("[data-forge-gpu]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        forge.gpu = btn.dataset.forgeGpu || "";
+        forge.page = 1;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    $$("[data-forge-page]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.disabled) return;
+        const page = Number(btn.dataset.forgePage);
+        if (!Number.isFinite(page) || page < 1) return;
+        forge.page = page;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    $$("[data-forge-add]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled) return;
+        const fullName = btn.dataset.forgeAdd;
+        const build = forge.builds.find((item) => item.fullName === fullName);
+        if (!build || !build.cloneUrl) return;
+        btn.disabled = true;
+        const result = await call("add_builds", build.cloneUrl);
+        if (result && result.ok) {
+          build.inMeridian = true;
+          rerenderBuildsKeepScroll(false);
+        } else {
+          btn.disabled = false;
+        }
+      };
+    });
+    ensureForgeDetails();
+  }
+
   function wireBuilds() {
+    $$("[data-builds-tab]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        const next = btn.dataset.buildsTab === "browser" ? "browser" : "mine";
+        if (next === buildsTab) return;
+        buildsTab = next;
+        renderView();
+        if (buildsTab === "browser") {
+          if (!forge.loaded && !forge.loading) loadForgeBuilds(false);
+          else if (forge.loaded) ensureForgeDetails();
+        }
+      };
+    });
+    if (buildsTab === "browser") {
+      wireForgeBrowser();
+      return;
+    }
     const add = $("#openAddBuild");
     if (add) add.onclick = openModal;
     const imp = $("#importLocalBuild");

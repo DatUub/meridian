@@ -1,11 +1,11 @@
 {
-  "version": "0.4.1",
-  "notes": "Meridian 0.4.1",
-  "pub_date": "2026-12-27T03:59:41Z",
+  "version": "0.4.3",
+  "notes": "Adds the Build Browser tab for browsing builds on git.gtahub.st.",
+  "pub_date": "2026-12-27T18:14:17Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbEYrM2ozNmVUcUFGTU9qRkh0NS9obnY0N2RNcjJ3RFJIOXk4RzhVNUwzNS93VFB4TU41RlFsMXhJb3FkOGlBdDJhSjNhcnd5czVCMis4ZWMwWGVMeVFVPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4MzQzOTU0CWZpbGU6TWVyaWRpYW4tMC40LjEtdXBkYXRlLXdpbi14NjQuemlwCXZlcnNpb246MC40LjEKVzlWWjB5NEtHZm9BVzAyZjljWEljOStIMHR6Y1NSWDlBOU1XeW1QdGMrUGVXKzdwUGNzSktUMUpxbS8xTWU0dkkweEF1SjQ5ZitNZStvZmV5aGNIQXc9PQo=",
-      "url": "https://github.com/ERROR890/meridian/releases/download/v0.4.1/Meridian-0.4.1-update-win-x64.zip"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbEJmdnh6RHRMc1VZYXVYYUhpYTR0K3hHTDdzVGUvR1ZEbE9jZUZuVHNEcWQ2QWo4V1I1a25vTmRtcVphTXlZaVJ6MnFsajNUYWdSQmVZWFc2Ymhza0FRPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4Mzk0OTA3CWZpbGU6TWVyaWRpYW4tMC40LjMtdXBkYXRlLXdpbi14NjQuemlwCXZlcnNpb246MC40LjMKRkFLRWw2SlR6VlBuN2xmNnMyQS9NZGozZmFURTIxSTV5NUkvMjQ0WXNZbklpWUltRHBYWlVNN3R6ZDVkUUVwaFB0QUpqQVRtdkFDdXRseEpQNHdJQVE9PQo=",
+      "url": "https://github.com/ERROR890/meridian/releases/download/v0.4.3/Meridian-0.4.3-update-win-x64.zip"
     }
   }
 }

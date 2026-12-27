@@ -3605,8 +3605,11 @@
     });
     const sidebarKit = $("#sidebarKit");
     if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
-    const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => call("add_kit");
-    const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => call("remove_kit");
+    // After these another kit is active. What stands in Settings was read from the kit before, and Save would
+    // write that kit's paths into this one.
+    const otherKit = async (method) => { const result = await call(method); if (result && result.ok) { settingsDraft = {}; renderAll(); } };
+    const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => otherKit("add_kit");
+    const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => otherKit("remove_kit");
     const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => { loadPcSpec(); refreshState(); if (["freecam", "results", "benchmarks"].includes(current)) loadFreecam(); };
     const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
     const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;

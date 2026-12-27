@@ -4345,11 +4345,29 @@ fn open_build_folder(slug: String) -> Value {
     }
 }
 
+/// A run, a build and a flight save what they made into the kit that is chosen when they end. A kit that was added
+/// or removed while one of them went on took its result, or was given the result of another kit.
+fn kit_list_may_change(job_pid: Option<u32>, build_active: bool, queue_running: bool) -> Result<(), &'static str> {
+    if job_pid.is_some() || build_active || queue_running {
+        return Err("A run, a build or a flight is active. Add or remove a kit when it has finished.");
+    }
+    Ok(())
+}
+
+fn kit_list_is_free(state: &AppState) -> Result<(), &'static str> {
+    kit_list_may_change(
+        state.job_pid.lock().ok().and_then(|pid| *pid),
+        state.build_active.lock().map(|active| *active).unwrap_or(false),
+        state.queue_running.lock().map(|queue| *queue).unwrap_or(false),
+    )
+}
+
 #[tauri::command]
-fn add_kit(path: Option<String>) -> Result<Value, String> {
+fn add_kit(state: State<'_, AppState>, path: Option<String>) -> Result<Value, String> {
     let Some(path) = path else {
         return Ok(json!({"ok": false, "message": "Kit folder path required."}));
     };
+    if let Err(message) = kit_list_is_free(&state) { return Ok(json!({"ok": false, "message": message})); }
     let p = PathBuf::from(path);
     if !p.is_dir() {
         return Ok(json!({"ok": false, "message": "Kit folder not found."}));
@@ -4377,7 +4395,8 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn remove_kit() -> Result<Value, String> {
+fn remove_kit(state: State<'_, AppState>) -> Result<Value, String> {
+    if let Err(message) = kit_list_is_free(&state) { return Ok(json!({"ok": false, "message": message})); }
     let _change = changing_state();
     let mut st = read_state();
     let len = st["projects"].as_array().map(|a| a.len()).unwrap_or(0);
@@ -6208,6 +6227,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         // Heap retry: when the first attempt failed without a heap profile
         // configured, re-run it once with a forced 2048 MB profile.
         let mut heap_retried = false;
+        // An Abort that came while the ZIP was taken in found no process to end: only the flag knows of it.
+        let stop_asked = || ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false) || record.cancel_requested();
+        aborted = aborted || stop_asked();
         if heap_retry_eligible(
             finished.exit_code, prepared.configured_heap_mb,
             aborted, had_cancel, guard_reason.as_deref(), elevated_handoff.as_deref(), false,
@@ -6241,8 +6263,13 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     for note in retry_prepared.pre_run_notes.iter() {
                         ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
-                    match retry_prepared.command.spawn() {
-                        Ok(mut retry_child) => {
+                    // Asked once more: getting the second try ready takes its time too.
+                    match (!stop_asked()).then(|| retry_prepared.command.spawn()) {
+                        None => {
+                            aborted = true;
+                            ctx.sink.send("run:log", json!({"stream":"stderr","line": "Abort: the 2048 MB heap retry is not started."}));
+                        }
+                        Some(Ok(mut retry_child)) => {
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = retry_child.id(); }
                             // What a ZIP of the first try said is not about this one.
                             record.set(json!({"result": null, "gate_receipt": null}));
@@ -6275,7 +6302,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             had_cancel = had_cancel || finished.cancel_marker.is_some();
                             zip_ok = retry_zip_ok;
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             let line = format!("Could not start the 2048 MB heap retry: {}", err);
                             ctx.sink.send("run:log", json!({"stream":"stderr","line": line}));
                             record_heap_retry_metadata(None, initial_exit_code);
@@ -7021,14 +7048,10 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
-    if let Ok(active) = state.build_active.lock() {
-        if *active { return Ok(json!({"ok": false, "message": "A build or a freecam flight is already running."})); }
-    }
-    if let Ok(pid) = state.job_pid.lock() {
-        if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
-    }
-    let lock = match run_record::lock_for_app() {
-        Ok(lock) => lock,
+    // Checked and taken in one step, as every other start does. The way from here to setup.ps1 is long, and a second
+    // Build that came in on it found nothing taken yet. `busy` gives the place back wherever this returns.
+    let (busy, lock) = match cache_clean::hold(state) {
+        Ok(held) => held,
         Err(message) => return Ok(json!({"ok": false, "message": message})),
     };
     let st = read_state();
@@ -7154,9 +7177,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             return Ok(json!({"ok": false, "message": format!("Could not start setup.ps1: {}", err)}));
         }
     };
-    if let Ok(mut active) = state.build_active.lock() { *active = true; }
     if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
-    let build_active = state.build_active.clone();
     let build_pid = state.build_pid.clone();
     let abort_flag = state.abort_flag.clone();
     let job_status = state.job_status.clone();
@@ -7272,7 +7293,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }));
         if let Ok(mut status) = job_status.lock() { *status = json!({}); }
         if let Ok(mut started) = started_at.lock() { *started = None; }
-        if let Ok(mut active) = build_active.lock() { *active = false; }
+        drop(busy);
         let Some(refresh) = refresh else { return; };
         if !ok && !refresh.info_path.is_file() {
             // Setup removes the build-info of a build that failed; the installed one still works.
@@ -9236,6 +9257,15 @@ mod tests {
         );
         assert_eq!(may_start(Some(42), true), Err("A run is already active."));
         assert_eq!(may_start(None, false), Ok(()));
+    }
+
+    #[test]
+    fn the_list_of_kits_stays_as_it_is_while_something_runs() {
+        assert!(kit_list_may_change(None, false, false).is_ok());
+        // Between two items of a queue there is no job, and the next one saves into the chosen kit as well.
+        for (job, build, queue) in [(Some(4), false, false), (None, true, false), (None, false, true)] {
+            assert!(kit_list_may_change(job, build, queue).is_err(), "{job:?} {build} {queue}");
+        }
     }
 
     #[test]

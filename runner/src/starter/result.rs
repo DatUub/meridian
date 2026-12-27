@@ -267,9 +267,14 @@ impl Report {
         };
     }
 
+    /// Written beside its place and then moved there. So whoever reads
+    /// `result.json` finds a whole one, also if the runner is ended in the
+    /// middle of the writing.
     pub fn write(&self, out: &Path) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())? + "\n";
-        std::fs::write(out.join("result.json"), text).map_err(|e| format!("result.json: {e}"))
+        let (part, whole) = (out.join("result.json.part"), out.join("result.json"));
+        let moved = std::fs::write(&part, text).and_then(|()| std::fs::rename(&part, &whole));
+        moved.map_err(|e| format!("result.json: {e}"))
     }
 }
 

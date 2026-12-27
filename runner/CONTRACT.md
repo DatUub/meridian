@@ -69,6 +69,7 @@ Progress goes to stdout, one JSON object per line, everything else to stderr:
 
 - `frames.csv`: PresentMon's rows, unchanged, of the game's process.
 - `camera.log`, `game-stdout.txt`, `game-stderr.txt`, `report.txt`.
+- `result.json` is written as `result.json.part` and then moved to its name, so a reader never finds half of it.
 
 A value that was not measured is `null`, never 0.
 

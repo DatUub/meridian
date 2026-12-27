@@ -97,6 +97,13 @@ pub struct ExplosionParam {
 pub const CRASH_SLOTS: usize = 16;
 pub const CRASH_FRAMES: usize = 96;
 
+/// The slot of access violation `number`, counted from 0. After `CRASH_SLOTS`
+/// of them the oldest one is written over: a build can catch any number of
+/// them itself, and the one that ends the game is the last.
+pub fn crash_slot(number: u32) -> usize {
+    number as usize % CRASH_SLOTS
+}
+
 /// One access violation that no earlier handler took. All fields are written
 /// by the thread that crashed; `done` last.
 #[repr(C)]

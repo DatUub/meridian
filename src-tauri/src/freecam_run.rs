@@ -284,6 +284,9 @@ impl Flight {
 
     async fn fly_console(&self, console: Console, flight: &Path, started_utc: &str) -> Result<(), String> {
         let label = console.label();
+        // The page shows a flight from here on. Before, it was idle until the game started: with the wait for a
+        // quiet PC that is up to ten minutes with Abort greyed out and Start Flight on.
+        self.set_live(label, !self.skip_warmup, if self.wait_idle { "Waiting for a quiet PC" } else { "Preparing" });
         let (cache, ini, settings) = self.console_files(&console, flight)?;
         log(&*self.sink, "stdout", format!("Freecam: {} at {} settings, frame rate cap {}. Results: {}", self.name, label, self.fps_cap, display_path(flight)));
 
@@ -1040,6 +1043,21 @@ mod tests {
         let expected = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/saves/openworld/7952987A/storage/settings/settings.xml")).unwrap();
         assert_eq!(fs::read_to_string(settings.join("storage").join("settings").join("settings.xml")).unwrap(), expected);
         assert!(settings.join("settings.ini").is_file());
+    }
+
+    #[test]
+    fn the_page_sees_a_flight_before_its_game_starts() {
+        let dir = build_repairs::ScratchFolder::new("flight-pending").unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        // It ends before anything is started.
+        *flight.abort_flag.lock().unwrap() = true;
+        let ended = tokio::runtime::Runtime::new().unwrap().block_on(flight.fly_console(Console::S, &dir.0.join("flight"), "2026-01-01T00:00:00Z"));
+        assert_eq!(ended.unwrap_err(), "Cancelled.");
+        let status = flight.job_status.lock().unwrap().clone();
+        assert_eq!((&status["running"], &status["state"], &status["scene"]), (&json!(true), &json!("FREECAM"), &json!("Preparing")));
+        assert!(flight.job_pid.lock().unwrap().is_none(), "no game runs yet");
+        flight.release();
+        assert_eq!(*flight.job_status.lock().unwrap(), json!({}));
     }
 
     #[cfg(windows)]

@@ -14,7 +14,7 @@ use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{GetCurrentThreadId, GetCurrentThreadStackLimits};
 
 use super::shared;
-use crate::shared::{CRASH_FRAMES, CrashSlot};
+use crate::shared::{CRASH_FRAMES, CrashSlot, crash_slot};
 
 /// Adds the handler behind all others. It stays until the process ends.
 pub fn watch() -> bool {
@@ -46,7 +46,10 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         let Some(s) = shared() else { return CONTINUE_SEARCH };
         let number = s.crashes.fetch_add(1, SeqCst);
-        let Some(slot) = s.crash.get(number as usize) else { return CONTINUE_SEARCH };
+        let slot = &s.crash[crash_slot(number)];
+        // It may hold an older one, which does not count while it is written.
+        slot.done.store(0, Release);
+        slot.whole.store(0, Relaxed);
         slot.thread.store(thread, Relaxed);
         slot.tick_ms.store(GetTickCount64(), Relaxed);
         slot.address.store(record.ExceptionAddress as u64, Relaxed);
@@ -55,7 +58,7 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         slot.frames[0].store((*(*info).ContextRecord).Rip, Relaxed);
         slot.count.store(1, Relaxed);
         // From here on it counts, even if the walk below fails.
-        slot.done.store(number + 1, Release);
+        slot.done.store(number.wrapping_add(1), Release);
         if READING_STACK.compare_exchange(0, thread, SeqCst, SeqCst).is_ok() {
             let mut c = AlignedContext(*(*info).ContextRecord);
             walk(&mut c.0, slot);

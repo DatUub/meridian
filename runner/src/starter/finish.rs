@@ -109,6 +109,12 @@ impl Run<'_> {
         let shared = self.section.as_ref().map(Section::shared);
         let noted =
             shared.map_or(vec![], |s| evidence::from_shared(s, self.dll.as_ref(), &self.modules));
+        if let Some(more) = shared.map(evidence::written_over).filter(|more| *more > 0) {
+            let kept = noted.len();
+            self.note(&format!(
+                "{more} older access violations are gone: our DLL keeps the last {kept}"
+            ));
+        }
         let reported = evidence::from_text(&printed, self.dll.as_ref());
         let windows = if exit == Some(0) && reported.is_empty() {
             Ok(String::new())

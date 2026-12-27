@@ -1177,17 +1177,58 @@ fn free_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_disk_bytes(_path: &Path) -> Option<u64> { None }
 
-/// Says why a run has to stop: a drive is nearly full, or the watched folders grew past the limit.
-fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
+/// When the disk guard measures the watched folders. That is a walk over every file of the kit, the builds and
+/// their caches: every 15 s it was seconds of disk work beside a run that is being measured. What the folders
+/// take, their drive loses, so the walk waits until a drive has lost `step` bytes of free space since the last one.
+/// Files that another program removes from the same drive can hide that, so it is also made every five minutes.
+struct GuardWalks {
+    free: Vec<Option<u64>>,
+    at: Instant,
+    step: u64,
+}
+
+impl GuardWalks {
+    const AT_LEAST_EVERY: Duration = Duration::from_secs(300);
+
+    /// `growth_limit_gb`: the growth that stops the run. A small limit gets a small step.
+    fn new(roots: &[PathBuf], growth_limit_gb: f64) -> Self {
+        let step = ((growth_limit_gb * (1u64 << 30) as f64) as u64 / 8).clamp(64 << 20, 1 << 30);
+        Self { free: Self::free_now(roots), at: Instant::now(), step }
+    }
+
+    fn free_now(roots: &[PathBuf]) -> Vec<Option<u64>> {
+        roots.iter().map(|root| free_disk_bytes(root)).collect()
+    }
+
+    /// True when the folders are to be measured now. `free` is then what the next walk is counted from.
+    fn due(&mut self, free: Vec<Option<u64>>, now: Instant) -> bool {
+        let lost = self.free.iter().zip(&free).any(|(then, now)| match (then, now) {
+            (Some(then), Some(now)) => then.saturating_sub(*now) >= self.step,
+            // A drive that does not say what is free is measured every time, as before.
+            _ => true,
+        });
+        let due = lost || now.duration_since(self.at) >= Self::AT_LEAST_EVERY;
+        if due { (self.free, self.at) = (free, now); }
+        due
+    }
+}
+
+/// Says that a drive with one of `roots` is nearly full.
+fn nearly_full_drive(roots: &[PathBuf], min_free_gb: f64) -> Option<String> {
     const GB: f64 = (1u64 << 30) as f64;
-    let nearly_full = roots.iter().find_map(|root| {
+    roots.iter().find_map(|root| {
         let free = free_disk_bytes(root)? as f64 / GB;
         (free < min_free_gb).then(|| format!(
             "Run stopped: only {free:.1} GB is free on the drive with {}. Meridian keeps at least {min_free_gb:.0} GB free.",
             display_path(root)
         ))
-    });
-    nearly_full.or_else(|| {
+    })
+}
+
+/// Says why a run has to stop: a drive is nearly full, or the watched folders grew past the limit.
+fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
+    const GB: f64 = (1u64 << 30) as f64;
+    nearly_full_drive(roots, min_free_gb).or_else(|| {
         let size: u64 = roots.iter().map(|root| folder_bytes(root)).sum();
         let grown = size.saturating_sub(baseline) as f64 / GB;
         (grown > growth_limit_gb).then(|| format!(
@@ -2490,7 +2531,7 @@ struct PassData {
 }
 
 /// JSON read from one imported result ZIP or results folder of the kit. Missing files stay Null.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ResultZip {
     screen: Value,
     gate: Value,
@@ -2718,6 +2759,27 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
         apply_result_json(&mut data, base, val, &mut discovered, &mut seen);
     }
     finish_result_data(&mut data, discovered);
+    Some(data)
+}
+
+/// A result ZIP as it was read last, as long as the file has the size and the time it had then. The page asks for
+/// the whole state after most commands, and every imported ZIP was opened and read again each time: with a long
+/// history that is seconds of work, also beside a run that is being measured. A ZIP that cannot be read is not kept.
+fn read_result_zip_once(path: &Path) -> Option<ResultZip> {
+    type Read = std::collections::HashMap<PathBuf, ((u64, SystemTime), ResultZip)>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let info = fs::metadata(path).ok()?;
+    let Ok(modified) = info.modified() else { return read_result_zip(path) };
+    let stamp = (info.len(), modified);
+    if let Ok(read) = READ.lock() {
+        if let Some((_, data)) = read.as_ref().and_then(|read| read.get(path)).filter(|(was, _)| *was == stamp) {
+            return Some(data.clone());
+        }
+    }
+    let data = read_result_zip(path)?;
+    if let Ok(mut read) = READ.lock() {
+        read.get_or_insert_with(Read::new).insert(path.to_path_buf(), (stamp, data.clone()));
+    }
     Some(data)
 }
 
@@ -3233,7 +3295,7 @@ fn results_data(project: &Value) -> Value {
         // A ZIP parses from the archive; a results folder parses from its JSON files. Anything
         // else becomes a visible unavailable entry below instead of a silent skip.
         let parsed = if p.is_file() && is_zip_path(&p) {
-            read_result_zip(&p)
+            read_result_zip_once(&p)
         } else if p.is_dir() {
             read_result_folder(&p)
         } else {
@@ -5845,6 +5907,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         prepared.guard_roots.iter().map(|root| folder_bytes(root)).sum()
     } else { 0 };
     let guard_started = Instant::now();
+    let mut guard_walks = GuardWalks::new(&prepared.guard_roots, prepared.disk_guard_gb);
     let mut guard_tick = tokio::time::interval(RUN_GUARD_INTERVAL);
     guard_tick.tick().await;
     let mut record_tick = tokio::time::interval(Duration::from_secs(1));
@@ -5873,7 +5936,13 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
             }
             _ = guard_tick.tick() => {
                 if guard_enabled {
-                    if let Some(reason) = check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB) {
+                    // The free space is asked every time; the folders are measured when it has fallen.
+                    let stop = if guard_walks.due(GuardWalks::free_now(&prepared.guard_roots), Instant::now()) {
+                        check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB)
+                    } else {
+                        nearly_full_drive(&prepared.guard_roots, RUN_MIN_FREE_GB)
+                    };
+                    if let Some(reason) = stop {
                         guard_reason = Some(reason.clone());
                         sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
                         sink.send("run:status", json!({"event": "DISK_GUARD", "line": reason}));
@@ -9727,6 +9796,52 @@ mod tests {
         assert_eq!(check_disk_guard(&roots, 0, 1.0, 0.0), None);
         assert!(check_disk_guard(&roots, 0, 0.000001, 0.0).unwrap().contains("grew by"));
         assert_eq!(check_disk_guard(&roots, 3500, 0.000001, 0.0), None);
+    }
+
+    #[test]
+    fn disk_guard_measures_the_folders_when_a_drive_has_lost_free_space() {
+        const GB: u64 = 1 << 30;
+        let start = Instant::now();
+        let later = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut walks = GuardWalks { free: vec![Some(100 * GB), Some(50 * GB)], at: start, step: GB };
+        assert!(!walks.due(vec![Some(100 * GB), Some(50 * GB)], later(15)));
+        assert!(!walks.due(vec![Some(100 * GB), Some(49 * GB + 1)], later(30)), "less than a step");
+        // More free space than before is not growth.
+        assert!(!walks.due(vec![Some(120 * GB), Some(50 * GB)], later(45)));
+        assert!(walks.due(vec![Some(100 * GB), Some(49 * GB)], later(60)), "the second drive lost a step");
+        assert!(!walks.due(vec![Some(100 * GB), Some(49 * GB)], later(75)), "counted from the last walk");
+        // Small losses add up: they are counted from the last walk.
+        assert!(!walks.due(vec![Some(100 * GB - GB / 2), Some(49 * GB)], later(90)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(105)));
+        // Without a loss it is made every five minutes.
+        assert!(!walks.due(vec![Some(99 * GB), Some(49 * GB)], later(404)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(405)));
+        // A drive that does not say what is free is measured every time.
+        assert!(walks.due(vec![Some(99 * GB), None], later(420)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(435)), "it did not say it at the last walk");
+        // The step follows the limit: an eighth of it, between 64 MB and 1 GB.
+        let step = |limit_gb: f64| GuardWalks::new(&[], limit_gb).step;
+        assert_eq!((step(40.0), step(2.0), step(0.1)), (GB, GB / 4, 64 << 20));
+    }
+
+    #[test]
+    fn a_result_zip_is_read_again_only_when_its_file_has_changed() {
+        let tmp = TestDir::new("zip-once");
+        let zip_path = tmp.path().join("demo-ss.zip");
+        let pass = |fps: f64| json!({"reached_world": true, "crashed": false, "avg_fps": fps, "total_frames": 600, "world_seconds": 10.0}).to_string();
+        write_test_zip(&zip_path, &[("openworld.json", pass(55.0))]);
+        let fps = |data: &ResultZip| data.summary["avg_fps"].as_f64();
+        let first = read_result_zip_once(&zip_path).expect("read the zip");
+        assert_eq!(fps(&first), Some(55.0));
+        assert_eq!(fps(&read_result_zip_once(&zip_path).unwrap()), Some(55.0));
+        // A run that writes the ZIP again: another size.
+        write_test_zip(&zip_path, &[("openworld.json", pass(61.25)), ("city.json", pass(61.25))]);
+        assert_eq!(fps(&read_result_zip_once(&zip_path).unwrap()), Some(61.25));
+        // A file that is gone, or is no ZIP, is not answered from before.
+        fs::write(&zip_path, "not a zip").unwrap();
+        assert!(read_result_zip_once(&zip_path).is_none());
+        fs::remove_file(&zip_path).unwrap();
+        assert!(read_result_zip_once(&zip_path).is_none());
     }
 
     #[cfg(windows)]

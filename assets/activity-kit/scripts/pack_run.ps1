@@ -116,8 +116,11 @@ $gameLogs = @(foreach ($d in $logDirs) { if (Test-Path $d) { Get-ChildItem $d -R
     Where-Object { $_.LastWriteTime -ge $from -and $_.LastWriteTime -le $to -and $_.FullName -notlike "$run\*" -and $_.FullName -notmatch '\\data_' } } })
 
 # Build one zip from a given file list; game logs longer than 2x the cap keep their first and last cap.
-function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap) {
-    $tmp = "$env:TEMP\pack_$Name"; Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $tmp | Out-Null
+# $again: the next size of the same list. Only the pictures differ then, and they are made anew in the folder of the step
+# before. Every step read and cleaned all logs and frame times again, and most runs need a few steps to fit.
+$tmp = "$env:TEMP\pack_$Name"
+function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap, [bool]$again) {
+    if (-not $again) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $tmp | Out-Null }
     $jpeg = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
     $ep = New-Object Drawing.Imaging.EncoderParameters 1; $ep.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality, $quality)
     foreach ($f in $fileList) {
@@ -132,17 +135,23 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap) {
                 $w = [math]::Min($img.Width, $lim); $h = [int]($img.Height * $w / $img.Width)
                 $bmp = New-Object Drawing.Bitmap $img, $w, $h
                 $bmp.Save([IO.Path]::ChangeExtension($dst, '.jpg'), $jpeg, $ep)
-            } catch { Write-Host "  pack: $rel skipped ($($_.Exception.Message))" } finally { if ($bmp) { $bmp.Dispose() }; if ($img) { $img.Dispose() } }
-        } elseif (Test-PackTextFile $f) { Write-PackScrubbed $f.FullName $dst }
+            } catch {
+                Write-Host "  pack: $rel skipped ($($_.Exception.Message))"
+                Remove-Item -LiteralPath ([IO.Path]::ChangeExtension($dst, '.jpg')) -Force -ErrorAction SilentlyContinue   # the larger one of the step before
+            } finally { if ($bmp) { $bmp.Dispose() }; if ($img) { $img.Dispose() } }
+        } elseif ($again) { continue }
+        elseif (Test-PackTextFile $f) { Write-PackScrubbed $f.FullName $dst }
         else { Copy-Item $f.FullName $dst }
     }
-    if (Test-Path "$resultsRoot\$Name.log") { Write-PackScrubbed "$resultsRoot\$Name.log" "$tmp\queue-run.log" }
-    if (Test-Path "$resultsRoot\pc-info.json") { Write-PackScrubbed "$resultsRoot\pc-info.json" "$tmp\pc-info.json" }
-    if (Test-Path "$resultsRoot\run-info.json") { Write-PackScrubbed "$resultsRoot\run-info.json" "$tmp\run-info.json" }
-    # Which build this was: its source, version and commit, and how the kit ran it (Setup writes it).
-    $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)(-[^-]+)?$', '') + ".json")
-    if (Test-Path $bi) { Write-PackScrubbed $bi "$tmp\build-info.json" }
-    if ($gameLogs.Count) {
+    if (-not $again) {
+        if (Test-Path "$resultsRoot\$Name.log") { Write-PackScrubbed "$resultsRoot\$Name.log" "$tmp\queue-run.log" }
+        if (Test-Path "$resultsRoot\pc-info.json") { Write-PackScrubbed "$resultsRoot\pc-info.json" "$tmp\pc-info.json" }
+        if (Test-Path "$resultsRoot\run-info.json") { Write-PackScrubbed "$resultsRoot\run-info.json" "$tmp\run-info.json" }
+        # Which build this was: its source, version and commit, and how the kit ran it (Setup writes it).
+        $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)(-[^-]+)?$', '') + ".json")
+        if (Test-Path $bi) { Write-PackScrubbed $bi "$tmp\build-info.json" }
+    }
+    if ($gameLogs.Count -and -not $again) {
         New-Item -ItemType Directory -Force "$tmp\game-logs" | Out-Null
         foreach ($l in $gameLogs) {
             $dst = "$tmp\game-logs\$($l.Directory.Name)_$($l.Name)"
@@ -152,7 +161,6 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap) {
     }
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
     [IO.Compression.ZipFile]::CreateFromDirectory($tmp, $zip, [IO.Compression.CompressionLevel]::Optimal, $false)
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
     (Get-Item $zip).Length
 }
 
@@ -174,13 +182,17 @@ if ($hasCrash) {
 $levels.Add(@{ Files = $tier2Keep; Cap = $tier2Cap; Label = "tier2: large non-essential dropped, game logs truncated to 256 KB ends" })
 
 $size = 0; $usedLabel = ''
-foreach ($lv in $levels) {
-    foreach ($step in $steps) {
-        $size = Build $step[0] $step[1] $lv.Files $lv.Cap
-        if ($size -le $limit) { break }
+try {
+    foreach ($lv in $levels) {
+        $again = $false
+        foreach ($step in $steps) {
+            $size = Build $step[0] $step[1] $lv.Files $lv.Cap $again
+            $again = $true
+            if ($size -le $limit) { break }
+        }
+        if ($size -le $limit) { $usedLabel = $lv.Label; break }
     }
-    if ($size -le $limit) { $usedLabel = $lv.Label; break }
-}
+} finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
 if ($size -gt $limit) {
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
     throw ("pack: $zip is still {0:N1} MB after every tier (limit $LimitMB MB); the partial zip was removed. " -f ($size / 1MB) +

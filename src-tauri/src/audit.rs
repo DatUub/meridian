@@ -343,12 +343,15 @@ pub fn last_readback(log: &str) -> BTreeMap<String, String> {
 /// The first "console  Xbox Series X" line of a log that names another console than `console` ("series-s" or
 /// "series-x"). `None` when they match, and for a build that does not print the line.
 pub fn other_console(log: &str, console: &str) -> Option<String> {
-    let log = strip_ansi(log);
-    let found = res()?.console.captures_iter(&log)
+    other_console_in(res()?, &strip_ansi(log), console)
+}
+
+/// `other_console` for a log without escape sequences.
+fn other_console_in(r: &Res, log: &str, console: &str) -> Option<String> {
+    r.console.captures_iter(log)
         .filter_map(|caps| caps.get(1)).map(|name| name.as_str())
         .find(|name| !format!("series-{name}").eq_ignore_ascii_case(console))
-        .map(|name| format!("Xbox Series {}", name.to_uppercase()));
-    found
+        .map(|name| format!("Xbox Series {}", name.to_uppercase()))
 }
 
 /// What to try after a GPU error. It names no single cause, because there are many.
@@ -1485,15 +1488,16 @@ fn eval_cuts(
 }
 
 /// The log without the counters that only share their name with a counter of the gates.
-fn mask_other_counters(r: &Res, log: &str) -> String {
-    mask(&LineIndex::new(log), &r.other_counters.iter().collect::<Vec<_>>(), |_| false)
+fn mask_other_counters(r: &Res, li: &LineIndex) -> String {
+    mask(li.text, li, &r.other_counters.iter().collect::<Vec<_>>(), |_| false)
 }
 
-/// The text with the first group (or all) of every match replaced by spaces, except on lines that `keep` picks.
-fn mask(li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String {
-    let mut out = li.text.as_bytes().to_vec();
+/// `text` with the first group (or all) of every match replaced by spaces, except on lines that `keep` picks. `li` is
+/// the log that `text` is a masked copy of, or `text` itself: masking moves nothing, so its lines are those of `text`.
+fn mask(text: &str, li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String {
+    let mut out = text.as_bytes().to_vec();
     for re in rules {
-        scan_caps(re, li.text, li, |line, caps| {
+        scan_caps(re, text, li, |line, caps| {
             if keep(li.line(line)) {
                 return;
             }
@@ -1502,23 +1506,23 @@ fn mask(li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String
             }
         });
     }
-    String::from_utf8(out).unwrap_or_else(|_| li.text.to_string())
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Sizes of 1280x720 that say nothing about a lowered resolution on this console.
-fn mask_sizes(r: &Res, text: &str, console: &str) -> String {
+fn mask_sizes(r: &Res, text: &str, li: &LineIndex, console: &str) -> String {
     let mut rules = vec![&r.video_texture];
     if console == "series-s" {
         rules.extend(&r.series_s_size);
     }
-    mask(&LineIndex::new(text), &rules, |_| false)
+    mask(text, li, &rules, |_| false)
 }
 
 /// The logs with harmless wording that shares words with a shortcut replaced by
 /// spaces. Only those words go: whatever else the line says is still checked.
 /// Lines and offsets stay the same.
 fn mask_harmless(r: &Res, li: &LineIndex) -> String {
-    mask(li, &r.harmless.iter().collect::<Vec<_>>(), |line| r.asked_true.is_match(line))
+    mask(li.text, li, &r.harmless.iter().collect::<Vec<_>>(), |line| r.asked_true.is_match(line))
 }
 
 /// Draws and dispatches that a build left out in one flight, as its own counter says at the end.
@@ -1564,9 +1568,13 @@ const SKIPPED_NOT_READY: usize = 10;
 /// What the shader math rule of the current kit says about a game log: `Some(true)` when shader math was lowered,
 /// `Some(false)` when the log only says what the card can do (`native_16=true` or `false`), `None` when it says neither.
 pub fn lowers_shader_math(log: &str) -> Option<bool> {
-    let cuts: Value = serde_json::from_str(include_str!("../../assets/activity-kit/fair/cuts.json")).ok()?;
-    let rule = parse_cuts(&cuts).into_iter().find(|cut| cut.what == "shader math lowered (16-bit / fast options)")?;
-    let rule = Regex::new(&format!("(?i){}", rule.pattern)).ok()?;
+    // Made once: a receipt asks for each pass that has the finding.
+    static RULE: OnceLock<Option<Regex>> = OnceLock::new();
+    let rule = RULE.get_or_init(|| {
+        let cuts: Value = serde_json::from_str(include_str!("../../assets/activity-kit/fair/cuts.json")).ok()?;
+        let rule = parse_cuts(&cuts).into_iter().find(|cut| cut.what == "shader math lowered (16-bit / fast options)")?;
+        Regex::new(&format!("(?i){}", rule.pattern)).ok()
+    }).as_ref()?;
     let log = strip_ansi(log);
     if rule.is_match(&mask_harmless(res()?, &LineIndex::new(&log))) {
         return Some(true);
@@ -1618,9 +1626,9 @@ pub fn audit(input: &Input) -> Audit {
     let cold_li = LineIndex::new(cold_text);
     let m_li = LineIndex::new(&measured);
 
-    let masked = mask_sizes(r, &mask_harmless(r, &li), input.console);
-    let counters = mask_other_counters(r, &combined);
-    let cold_counters = mask_other_counters(r, cold_text);
+    let masked = mask_sizes(r, &mask_harmless(r, &li), &li, input.console);
+    let counters = mask_other_counters(r, &li);
+    let cold_counters = mask_other_counters(r, &cold_li);
 
     let mut readbacks = 0usize;
     let mut last_body_start = None;
@@ -1645,7 +1653,7 @@ pub fn audit(input: &Input) -> Audit {
     // Console parity: the game ran as the chosen console, in both passes, and its last readback has the
     // expected values.
     let mut findings: Vec<Finding> = Vec::new();
-    let other = other_console(&combined, input.console);
+    let other = other_console_in(r, &combined, input.console);
     if let Some(name) = &other {
         findings.push(Finding {
             what: format!("the game ran as {name}, not as {}", input.console),

@@ -33,9 +33,9 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess,
-    GetExitCodeThread, GetProcessTimes, OpenProcess, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
-    PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION, PROCESS_VM_READ,
-    PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
+    GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
+    PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -451,19 +451,12 @@ impl Member {
         if found.is_empty() { Err("the module list is empty".into()) } else { Ok(found) }
     }
 
-    /// Runs `code` with one argument on a new thread of this process and waits
-    /// for its answer.
+    /// Starts `code` with one argument on a new thread of this process.
     ///
     /// # Safety
     /// `code` is a function of this process that takes the argument.
-    unsafe fn thread(
-        &self,
-        what: &str,
-        code: u64,
-        argument: u64,
-        wait: Duration,
-    ) -> Result<u32, String> {
-        // SAFETY: as promised by the caller; the thread's handle is closed.
+    unsafe fn start(&self, what: &str, code: u64, argument: u64) -> Result<OwnedHandle, String> {
+        // SAFETY: as promised by the caller; the thread's handle is our own.
         unsafe {
             let code: unsafe extern "system" fn(*mut c_void) -> u32 = transmute(code as usize);
             let thread = CreateRemoteThread(
@@ -478,43 +471,65 @@ impl Member {
             if thread.is_null() {
                 return Err(last_error(&format!("{what}: CreateRemoteThread")));
             }
-            let waited = WaitForSingleObject(thread, wait.as_millis() as u32);
-            let mut answer = 0;
-            let answered = GetExitCodeThread(thread, &mut answer);
-            CloseHandle(thread);
-            if waited != WAIT_OBJECT_0 || answered == 0 {
-                return Err(format!("{what}: no answer within {} s", wait.as_secs()));
-            }
-            Ok(answer)
+            Ok(OwnedHandle::from_raw_handle(thread))
         }
+    }
+
+    /// Runs `code` with one argument on a new thread of this process and waits
+    /// for its answer.
+    ///
+    /// # Safety
+    /// `code` is a function of this process that takes the argument.
+    unsafe fn thread(
+        &self,
+        what: &str,
+        code: u64,
+        argument: u64,
+        wait: Duration,
+    ) -> Result<u32, String> {
+        // SAFETY: as promised by the caller.
+        let thread = unsafe { self.start(what, code, argument) }?;
+        answer(what, &thread, wait)
+    }
+
+    /// Whether this is a 64-bit program, as the runner is. Windows gives a
+    /// 32-bit one its own user32 and kernel32, at other addresses.
+    fn is_64_bit(&self) -> bool {
+        let mut is_32_bit = 0;
+        // SAFETY: a valid handle; writes one number.
+        unsafe { IsWow64Process(self.handle(), &mut is_32_bit) != 0 && is_32_bit == 0 }
     }
 
     /// Lets this process, which has the focus, put `window` in front.
     pub fn hand_focus_to(&self, window: HWND) -> Result<(), String> {
         let what = "putting the game's window in front";
+        // A launcher or a helper of the build can be a 32-bit program. A
+        // thread that starts at our address of the function would crash it.
+        if !self.is_64_bit() {
+            return Err(format!("{what}: {} is a 32-bit program", self.text()));
+        }
         let code = system(windows_sys::core::w!("user32.dll"), c"SetForegroundWindow")?;
-        // SAFETY: a process with a window has user32, at the same address as
-        // here; the function takes one window.
+        // SAFETY: a 64-bit process with a window has user32, at the same
+        // address as here; the function takes one window.
         match unsafe { self.thread(what, code, window as u64, Duration::from_secs(1)) }? {
             0 => Err(format!("{what}: Windows refused it")),
             _ => Ok(()),
         }
     }
-}
 
-impl Game {
-    pub fn dll(&self) -> Result<Option<Module>, String> {
-        let modules = self.modules()?;
-        Ok(modules.into_iter().find(|m| m.name.eq_ignore_ascii_case(DLL_NAME)))
-    }
-
-    /// Runs `code` on a new thread of the game and waits for its answer.
-    /// `bytes` are copied into the game, and their address is the argument.
+    /// Runs `code` on a new thread of this process, the game, and waits for
+    /// its answer. `bytes` are copied into the game, and their address is the
+    /// argument.
     fn call(&self, what: &str, code: u64, bytes: &[u8], wait: Duration) -> Result<u32, String> {
         // SAFETY: the memory and the thread are the game's own; the memory is
-        // freed only after the thread has ended.
+        // freed only when no thread of the game can read it.
         unsafe {
             let mut place = std::ptr::null_mut();
+            let free = |place| {
+                if !bytes.is_empty() {
+                    VirtualFreeEx(self.handle(), place, 0, MEM_RELEASE);
+                }
+            };
             if !bytes.is_empty() {
                 let kind = MEM_COMMIT | MEM_RESERVE;
                 place = VirtualAllocEx(
@@ -536,15 +551,41 @@ impl Game {
                     std::ptr::null_mut(),
                 );
                 if done == 0 {
-                    return Err(last_error(&format!("{what}: writing into the game")));
+                    // The reason first: freeing can change Windows' last error.
+                    let why = last_error(&format!("{what}: writing into the game"));
+                    free(place);
+                    return Err(why);
                 }
             }
-            let answer = self.thread(what, code, place as u64, wait)?;
-            if !bytes.is_empty() {
-                VirtualFreeEx(self.handle(), place, 0, MEM_RELEASE);
-            }
+            // A thread that did not start reads nothing: the memory used to
+            // stay in the game, once for each call that failed like this.
+            let thread = self.start(what, code, place as u64).inspect_err(|_| free(place))?;
+            // Without an answer it stays, because the thread may still read it.
+            let answer = answer(what, &thread, wait)?;
+            free(place);
             Ok(answer)
         }
+    }
+}
+
+/// What a thread of [`Member::start`] answers, if it ends within `wait`.
+fn answer(what: &str, thread: &OwnedHandle, wait: Duration) -> Result<u32, String> {
+    let mut answer = 0;
+    // SAFETY: a valid handle; writes one number.
+    let answered = unsafe {
+        WaitForSingleObject(thread.as_raw_handle(), wait.as_millis() as u32) == WAIT_OBJECT_0
+            && GetExitCodeThread(thread.as_raw_handle(), &mut answer) != 0
+    };
+    if !answered {
+        return Err(format!("{what}: no answer within {} s", wait.as_secs()));
+    }
+    Ok(answer)
+}
+
+impl Game {
+    pub fn dll(&self) -> Result<Option<Module>, String> {
+        let modules = self.modules()?;
+        Ok(modules.into_iter().find(|m| m.name.eq_ignore_ascii_case(DLL_NAME)))
     }
 
     /// Loads the DLL and finds it in the module list.
@@ -725,6 +766,9 @@ impl Section {
 
     /// Shows the DLL that the starter is alive, until the section is dropped.
     pub fn keep_alive(&self) {
+        // After `stop_beating` the new thread saw the old "no" and ended at
+        // once: the recorder got no sign of life back after its own loop.
+        self.beat.store(true, SeqCst);
         let (shared, beat) = (self.shared, self.beat.clone());
         // SAFETY: no arguments.
         let tick = || shared.heartbeat.store(unsafe { GetTickCount64() }, SeqCst);
@@ -748,5 +792,78 @@ impl Drop for Section {
         self.stop_beating();
         // SAFETY: our own handle; the view stays mapped.
         unsafe { CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn the_heartbeat_comes_back_after_it_was_stopped() {
+        let section = Section::new().unwrap();
+        let beat = || section.shared().heartbeat.load(SeqCst);
+        section.keep_alive();
+        section.stop_beating();
+        // Longer than its thread sleeps between two beats: that one has ended.
+        std::thread::sleep(Duration::from_millis(400));
+        section.keep_alive();
+        // The first beat is of `keep_alive` itself, the next ones of its thread.
+        let first = beat();
+        let from = Instant::now();
+        while beat() == first {
+            assert!(from.elapsed() < Duration::from_secs(5), "no beat after the first one");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn no_thread_is_started_in_a_32_bit_program() {
+        // The 32-bit command line of Windows stands in for a launcher. Its
+        // input is a pipe that nobody writes to, so it waits.
+        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let mut cmd = Command::new(Path::new(&root).join(r"SysWOW64\cmd.exe"));
+        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        // A Windows without 32-bit programs has no such case.
+        let Ok(mut launcher) = cmd.creation_flags(CREATE_NO_WINDOW).spawn() else { return };
+        let member = Member::open(launcher.id()).unwrap();
+        let (is_64_bit, done) = (member.is_64_bit(), member.hand_focus_to(std::ptr::null_mut()));
+        // A thread at our 64-bit address of the function would have ended it.
+        let runs = member.exit_code().is_none();
+        launcher.kill().unwrap();
+        launcher.wait().unwrap();
+        assert!(!is_64_bit && runs);
+        assert!(done.unwrap_err().ends_with("(cmd.exe) is a 32-bit program"));
+        assert!(Member::open(std::process::id()).unwrap().is_64_bit());
+    }
+
+    #[test]
+    fn the_memory_of_a_call_that_fails_is_freed() {
+        // A program that never gets to run stands in for the game, so all
+        // that changes in its memory is ours. Without the right to write
+        // there, the call fails when it has its memory. Without the right to
+        // start a thread it would not fail: Windows starts one all the same.
+        let mut cmd = Command::new("cmd.exe");
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut game = cmd.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn().unwrap();
+        let rights = PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_READ;
+        // SAFETY: the handle is our own if there is one.
+        let member = unsafe {
+            let handle = OpenProcess(rights, 0, game.id());
+            assert!(!handle.is_null());
+            Member::new(OwnedHandle::from_raw_handle(handle), game.id())
+        };
+        let code = system(windows_sys::core::w!("kernel32.dll"), c"GetTickCount").unwrap();
+        let before = member.private_blocks();
+        let failed = member.call("a test", code, b"some bytes", Duration::from_secs(1));
+        let after = member.private_blocks();
+        game.kill().unwrap();
+        game.wait().unwrap();
+        let e = failed.unwrap_err();
+        assert!(e.starts_with("a test: writing into the game: Windows error "), "{e}");
+        assert_eq!(before, after);
     }
 }

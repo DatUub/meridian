@@ -303,6 +303,14 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, Refusal> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| refusal(INTERNAL, "start_failed", &err.to_string()))
 }
 
+/// Runs `work` to its end. Dropping the runtime would wait for every read of a child's output that is still open, and
+/// a program that a run left behind can keep one open for ever.
+fn run_to_the_end<T>(runtime: tokio::runtime::Runtime, work: impl Future<Output = T>) -> T {
+    let answer = runtime.block_on(work);
+    runtime.shutdown_background();
+    answer
+}
+
 /// What both kinds of run print when they start.
 fn started(id: &str, slug: &str, name: &str, console: &str) -> Value {
     json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console})
@@ -400,7 +408,7 @@ fn follow_elevated(runs: &'static Runs, id: String) -> i32 {
         move || stay_until_it_ends(runs, &id, Duration::from_millis(500))
     };
     match new_runtime() {
-        Ok(runtime) => runtime.block_on(async move {
+        Ok(runtime) => run_to_the_end(runtime, async move {
             tokio::spawn(cancel_on_ctrl_c(runs, id));
             tokio::task::spawn_blocking(wait).await.unwrap_or(INTERNAL)
         }),
@@ -517,7 +525,7 @@ fn run_kit(project: &Value, build: &str, console: CliKitConsole, mcp: bool, no_e
         Ok((prepared, lock, new_runtime()?, slug, name))
     });
     let (prepared, lock, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer_to(reply_file, Err(refused)) };
-    runtime.block_on(async move {
+    run_to_the_end(runtime, async move {
         match start_kit(Arc::new(Stderr), prepared, lock, &name) {
             Ok((id, run)) => {
                 answer_to(reply_file, Ok(started(&id, &slug, &name, console.id())));
@@ -557,7 +565,7 @@ fn fly(project: &Value, build: &str, console: Console, track: Option<String>, re
     let begun = flight.begin(runs, console);
     let id = begun.run_id().to_string();
     answer(Ok(started(&id, &slug, &name, console.id())));
-    let finished = runtime.block_on(async {
+    let finished = run_to_the_end(runtime, async {
         tokio::spawn(cancel_on_ctrl_c(runs, id));
         flight.run(runs, vec![console], Some(begun)).await
     });
@@ -1018,6 +1026,23 @@ mod tests {
             assert_eq!(finished.earlier_zips, ["D:\\zips\\game-ss.zip"]);
             assert_eq!(finished.zip_marker.as_deref(), Some("D:\\zips\\game-sx.zip"));
         });
+    }
+
+    /// On Windows a child's output is read by a thread that cannot be stopped.
+    #[test]
+    fn a_read_that_never_ends_does_not_keep_the_command_open() {
+        let start = Instant::now();
+        let code = run_to_the_end(new_runtime().ok().unwrap(), async {
+            let (begun, reads) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = begun.send(());
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            reads.await.unwrap();
+            7
+        });
+        assert_eq!(code, 7);
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 
     /// Ctrl+C in the second flight of a series must reach that flight.

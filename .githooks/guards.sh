@@ -8,7 +8,9 @@
 # Why: pushed history cannot be cleaned without a force push, so personal paths, tokens and
 # wrong license fields are stopped before they are committed or merged.
 #
-# Personal paths: set PII_REGEX (an extended regex; a CI secret) or `git config guards.piiRegex`.
+# Personal paths: a home folder (C:\Users\<name> or /home/<name>) is refused unless the name is one of NEUTRAL.
+# More can be set with PII_REGEX (an extended regex; a CI secret) or `git config guards.piiRegex`. CI has no secrets
+# in a pull request from a fork, so the check of home folders needs none.
 # Outside CI the current user's home folder (Users/<name> or home/<name>) is checked as well.
 # Messages name the file and line, never the matched text.
 set -u
@@ -18,6 +20,9 @@ fail=0
 
 EM=$(printf '\342\200\224')
 TOKENS='(^|[^A-Za-z0-9_])(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|(^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----'
+HOMES='([A-Za-z]:[\\/]+[Uu]sers|(^|[^A-Za-z0-9_.}-])/home)[\\/]+[A-Za-z0-9._-]+'
+# Names for examples and tests, and the accounts of Proton and of CI.
+NEUTRAL='[\\/](jane|bob|someone|steamuser|tester|test|user|username|name|you|public|default|runner|runneradmin|a|u)$'
 NOTES='(^|/)([Rr]elease[-_ ]?[Nn]otes|RELEASE[-_ ]?NOTES|[Aa]nnouncements?)(/|\.|$)|CHANGELOG|[Cc]hangelog'
 
 pii=${PII_REGEX:-}
@@ -48,6 +53,15 @@ scan_added() {
   fail=1
 }
 
+# The same for home folders with a name that is not neutral.
+scan_added_homes() {
+  cut -f3- "$tmp" | grep -noE -e "$HOMES" | grep -viE -e "$NEUTRAL" | cut -d: -f1 | sort -un > "$tmp.rows" || true
+  [ -s "$tmp.rows" ] || return 0
+  awk -F '\t' 'NR == FNR { want[$1] = 1; next } (FNR in want) { print $1 ":" $2 }' "$tmp.rows" "$tmp" |
+    while IFS= read -r where; do echo "guards: home folder of a person in added line $where" >&2; done
+  fail=1
+}
+
 license_bad() { grep -E '^[[:space:]]*license[[:space:]]*=' | grep -vqE '"GPL-3\.0-only"'; }
 
 staged() {
@@ -60,6 +74,7 @@ staged() {
 
   scan_added "token or private key" "$TOKENS"
   scan_added "personal path" "$pii"
+  scan_added_homes
 
   git diff --cached --name-only --diff-filter=ACMR > "$tmp.files"
   while IFS= read -r f; do
@@ -93,12 +108,21 @@ tree() {
     git grep -nIE -e "$pii" | cut -d: -f1,2 | while IFS= read -r where; do echo "guards: personal path at $where" >&2; done
     fail=1
   fi
+  git grep -nIoE -e "$HOMES" | grep -viE -e "$NEUTRAL" | cut -d: -f1,2 | sort -u > "$tmp.rows" || true
+  if [ -s "$tmp.rows" ]; then
+    while IFS= read -r where; do echo "guards: home folder of a person at $where" >&2; done < "$tmp.rows"
+    fail=1
+  fi
 
+  # One search over all names: on Windows a search for each file took 25 s.
   git ls-files > "$tmp.files"
+  grep -E "$NOTES" "$tmp.files" > "$tmp.rows" || true
   while IFS= read -r f; do
-    if printf '%s\n' "$f" | grep -qE "$NOTES" && [ -f "$f" ] && grep -q "$EM" "$f"; then
+    if [ -f "$f" ] && grep -q "$EM" "$f"; then
       say "$f: release notes must not contain an em dash ($(grep -c "$EM" "$f") lines)"
     fi
+  done < "$tmp.rows"
+  while IFS= read -r f; do
     case $f in
       *[Pp]resent[Mm]on.exe)
         d=$(dirname "$f")

@@ -24,11 +24,14 @@ pub(crate) fn sums(files: &[(String, String)]) -> String { files.iter().map(|(na
 /// What each check found in the ZIP at `path`: `{"schema": 1, "overall", "checks": [{"check", "status", "detail"}]}`.
 pub(crate) fn zip(path: &Path) -> Result<Value, String> {
     let files = read(path)?;
+    // Read once for the checks that use them. Two checks each made the zones from all frames of the flight, and
+    // two each parsed freecam.json. Both come from the files alone, so each check has what it had.
+    let (flight, zones) = (parsed(&files, "freecam.json"), measured_zones(&files));
     let checks = [
         ("Files", packed(&files)),
-        ("Numbers", numbers(&files)),
-        ("Extra frames", extra_frames(&files)),
-        ("Fidelity", fidelity(&files)),
+        ("Numbers", numbers(&flight, &zones)),
+        ("Extra frames", extra_frames(&zones)),
+        ("Fidelity", fidelity(&flight, &files)),
     ];
     let has = |status: &str| checks.iter().any(|(_, (found, _))| *found == status);
     let overall = if has("FAIL") { "FAIL" } else if has("HOLD") { "HOLD" } else { "PASS" };
@@ -76,16 +79,14 @@ fn measured_zones(files: &Files) -> Vec<quality::Zone> {
     quality::zones(&text(files, "measured/run/camera.log"), &text(files, "measured/run/frames.csv"))
 }
 
-/// The runner's numbers, made again from the raw frames.
-fn numbers(files: &Files) -> Found {
-    let flight = parsed(files, "freecam.json");
+/// The runner's numbers, made again from the raw frames. `flight` is the ZIP's freecam.json, `zones` its measured zones.
+fn numbers(flight: &Value, zones: &[quality::Zone]) -> Found {
     let measured = &flight["measured"];
     if flight["complete"] != true {
-        let outcome = crate::outcome::of_flight(&flight);
+        let outcome = crate::outcome::of_flight(flight);
         let why = outcome["reason"].as_str().filter(|why| !why.is_empty()).map(|why| format!(": {}", why.trim_end_matches('.'))).unwrap_or_default();
         return ("HOLD", format!("The flight has no complete result to check{why}."));
     }
-    let zones = measured_zones(files);
     if zones.is_empty() { return ("HOLD", "The ZIP has no raw frames of the measured zones.".to_string()); }
     let mut wrong = Vec::new();
     let mut compare = |what: &str, said: &Value, times: Vec<f64>| {
@@ -94,13 +95,15 @@ fn numbers(files: &Files) -> Found {
             ("p50_ms", quality::percentile(&times, 50.0)), ("p95_ms", quality::percentile(&times, 95.0)), ("p99_ms", quality::percentile(&times, 99.0))];
         for (key, made) in made {
             let (Some(made), said) = (made, said[key].as_f64()) else { continue };
-            if said.is_none_or(|said| (said - made).abs() > made.abs() * 1e-4) {
+            // A count has no rounding. In a long flight the tolerance hid a frame that was taken out or added.
+            let most = if key == "frames" { 0.0 } else { made.abs() * 1e-4 };
+            if said.is_none_or(|said| (said - made).abs() > most) {
                 wrong.push(format!("{what}: {key} is {}, the frames give {made:.4}", said.map_or("missing".to_string(), |said| format!("{said:.4}"))));
             }
         }
     };
     let passes = measured["passes"].as_array().cloned().unwrap_or_default();
-    for zone in &zones {
+    for zone in zones {
         let said = passes.iter().find(|pass| pass["index"] == zone.index).unwrap_or(&Value::Null);
         compare(&format!("zone {}", zone.index), said, zone.frames.iter().map(|(_, ms)| *ms).collect());
     }
@@ -109,9 +112,8 @@ fn numbers(files: &Files) -> Found {
     if wrong.is_empty() { ("PASS", format!("The results of {} zones follow from the raw frames.", zones.len())) } else { ("FAIL", wrong.join("; ")) }
 }
 
-fn extra_frames(files: &Files) -> Found {
-    let zones = measured_zones(files);
-    let engine = quality::engine(&zones);
+fn extra_frames(zones: &[quality::Zone]) -> Found {
+    let engine = quality::engine(zones);
     let words = format!("{} frames shown, {} made by the engine", engine["shown"], engine["made"]);
     match quality::frame_generation_off(&json!({"engine": engine})) {
         Some(true) => ("PASS", format!("{words}.")),
@@ -122,8 +124,8 @@ fn extra_frames(files: &Files) -> Found {
 }
 
 /// The points in the ZIP against those that its own findings give.
-fn fidelity(files: &Files) -> Found {
-    let (made, said) = (crate::fidelity::of(&parsed(files, "freecam.json")), &parsed(files, "fair.json")["fidelity"]);
+fn fidelity(flight: &Value, files: &Files) -> Found {
+    let (made, said) = (crate::fidelity::of(flight), &parsed(files, "fair.json")["fidelity"]);
     if made.is_null() { return ("HOLD", "The flight did not finish or was not checked.".to_string()); }
     if said.is_null() { return ("HOLD", format!("The ZIP is from an older Meridian. Its findings give {} of {}.", made["score"], made["start"])); }
     if made["score"] == said["score"] && made["points"] == said["points"] { ("PASS", format!("{} of {} points, as its findings give.", made["score"], made["start"])) }
@@ -188,6 +190,29 @@ mod tests {
         // New sums hide the change of the file, but not the wrong number.
         let sums = hashes(&files);
         assert_eq!(states(&check(&files, Some(sums))), ["PASS", "FAIL", "PASS", "PASS", "FAIL"]);
+    }
+
+    /// 20,000 frames: one in ten thousand is two frames.
+    #[test]
+    fn one_frame_too_many_in_a_long_flight_is_seen() {
+        let mut files = flight();
+        let mut camera = "H 2 1000 20 1 10\nU 1 21 2 6 1\nP 4 10000\n".to_string();
+        let mut frames = "Application,ProcessID,SwapChainAddress,MsBetweenPresents,CPUStartQPC\n".to_string();
+        for at in 0..20_000 {
+            camera.push_str(&format!("F {at} 7 {} {} 0 0\n", 10_000 + at * 10, 500 + at));
+            frames.push_str(&format!("demo.exe,42,0xA,10,{}\n", 10_000 + at * 10));
+        }
+        camera.push_str("P 5 210000\n");
+        (files[2].1, files[3].1) = (camera, frames);
+        for (count, state) in [(20_000, "PASS"), (20_001, "FAIL"), (19_999, "FAIL")] {
+            let numbers = json!({"index": 1, "name": "coast", "frames": count, "fps": 100.0, "low_1pct_fps": 100.0, "p50_ms": 10.0, "p95_ms": 10.0, "p99_ms": 10.0});
+            let mut flown: Value = serde_json::from_str(&files[0].1).unwrap();
+            flown["measured"] = numbers.clone();
+            flown["measured"]["passes"] = json!([numbers]);
+            files[0].1 = flown.to_string();
+            let found = check(&files, Some(hashes(&files)));
+            assert_eq!(states(&found)[1], state, "{count}: {found:?}");
+        }
     }
 
     #[test]

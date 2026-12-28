@@ -8,6 +8,7 @@ mod launched;
 mod recordings;
 mod tracks;
 
+use std::path::Path;
 use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
@@ -30,9 +31,14 @@ use bench::{ROUTE, SHORT, Test, dll, dummy};
 fn a_flight_from_the_start_screens_to_the_result() {
     let mut t = Test::new("whole", &["enter=2", "fly=2"]);
     t.times.timing.ready_s = 3.0;
+    let from = Instant::now();
     let f = t.fly();
     f.ends(0, Status::Ok, "");
     f.all_given_back();
+    // Before the first key was due, the starter did not go through the
+    // windows of the desktop.
+    let asked = t.desktop.asked.lock().unwrap().expect("nobody asked what is in front");
+    assert!(asked.duration_since(from).as_secs_f64() >= t.times.press_s.0);
     f.says(&[
         "first seen: image",
         "the game's window was not in front: asking Windows to bring it there",
@@ -73,10 +79,38 @@ fn a_flight_from_the_start_screens_to_the_result() {
 
 #[test]
 fn the_lag_is_measured_in_each_flight() {
-    let f = Test::new("lag", &["lag=3"]).fly();
-    f.ends(0, Status::Ok, "");
-    assert_eq!(f.report.camera.lag_frames, Some(3));
-    f.all_given_back();
+    std::thread::scope(|s| {
+        // The dummy shows a camera one frame late at the least.
+        for (name, option, lag) in [("lag", "lag=3", 3), ("lag-none", "lag=0", 1)] {
+            s.spawn(move || {
+                let f = Test::new(name, &[option]).fly();
+                f.ends(0, Status::Ok, "");
+                assert_eq!(f.report.camera.lag_frames, Some(lag));
+                f.all_given_back();
+            });
+        }
+    });
+}
+
+/// What needs nothing from the game is known before it starts.
+#[test]
+fn a_dll_without_its_functions_is_refused_before_the_game_starts() {
+    let mut t = Test::new("other-dll", &[]);
+    // A DLL of Windows stands in for an older one of ours.
+    let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+    t.dll = Path::new(&root).join(r"System32\version.dll");
+    let f = t.fly();
+    f.ends(2, Status::Failed, "the DLL has no such function");
+    assert!(!f.out.join("game-stdout.txt").exists() && f.progress.is_empty());
+}
+
+#[test]
+fn a_log_with_too_long_a_path_is_refused_before_the_game_starts() {
+    let mut t = Test::new("long-path", &[]);
+    t.out.push("x".repeat(400));
+    let f = t.fly();
+    f.ends(2, Status::Failed, "the path of the log is too long");
+    assert!(f.progress.is_empty());
 }
 
 #[test]

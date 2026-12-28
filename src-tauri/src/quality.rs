@@ -1,6 +1,7 @@
 //! How smooth a flight was, how much memory it took and whether the build showed more frames than the game's engine made.
 //! All of it comes from files that the flight leaves anyway: PresentMon's `frames.csv`, the runner's `camera.log` with the
 //! engine's own frame counter, and `load.csv`. The average, the 1% low and the percentiles stay the runner's.
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -28,9 +29,14 @@ pub(crate) struct Zone {
 /// The zones of a round from the text of its `camera.log` and `frames.csv`.
 pub(crate) fn zones(camera: &str, frames: &str) -> Vec<Zone> {
     let (ticks, windows) = windows(camera);
+    zones_in(camera, frames, ticks, &windows)
+}
+
+/// `zones`, with the ticks in a second and the route of each zone as `windows` read them from the same `camera.log`.
+fn zones_in(camera: &str, frames: &str, ticks: i64, windows: &BTreeMap<usize, (i64, i64)>) -> Vec<Zone> {
     let Some(frames) = parse_frames(frames) else { return Vec::new() };
     let counted = engine_frames(camera);
-    windows.into_iter().map(|(index, (from, to))| {
+    windows.iter().map(|(&index, &(from, to))| {
         let inside = |at: &&(i64, u64)| (from..=to).contains(&at.0);
         let (first, last) = (counted.iter().find(inside), counted.iter().rfind(inside));
         let engine = first.zip(last).and_then(|(first, last)| last.1.checked_sub(first.1)).filter(|made| *made > 0).map(|made| made + 1);
@@ -56,9 +62,14 @@ pub(crate) fn low(ordered: &[f64], one_in: usize) -> Option<f64> {
 
 /// The nearest rank, as the runner takes it.
 pub(crate) fn percentile(ordered: &[f64], percent: f64) -> Option<f64> {
+    ordered.get(rank_at(ordered.len(), percent)).copied()
+}
+
+/// Where the nearest rank of `percent` is among `count` values in order.
+fn rank_at(count: usize, percent: f64) -> usize {
     // In tenths of a percent and whole numbers: 99.9% of 1000 frames is the 999th, which a fraction would round up.
-    let rank = ((percent * 10.0).round() as usize * ordered.len()).div_ceil(1000);
-    ordered.get(rank.max(1) - 1).copied()
+    let rank = ((percent * 10.0).round() as usize * count).div_ceil(1000);
+    rank.max(1) - 1
 }
 
 pub(crate) fn in_order(times: impl Iterator<Item = f64>) -> Vec<f64> {
@@ -69,9 +80,17 @@ pub(crate) fn in_order(times: impl Iterator<Item = f64>) -> Vec<f64> {
 
 /// Time in ms that the zone spent in stutters.
 fn stutter_ms(frames: &[(f64, f64)]) -> f64 {
+    // One list for all frames, and only its median put in place. Before, every frame of a flight got a new list
+    // of the 61 frames around it, sorted from end to end.
+    let mut around: Vec<f64> = Vec::with_capacity(2 * AROUND + 1);
     frames.iter().enumerate().filter(|(at, (_, ms))| {
-        let around = in_order(frames[at.saturating_sub(AROUND)..(at + AROUND + 1).min(frames.len())].iter().map(|(_, ms)| *ms));
-        percentile(&around, 50.0).is_some_and(|median| *ms > STUTTER * median)
+        around.clear();
+        around.extend(frames[at.saturating_sub(AROUND)..(at + AROUND + 1).min(frames.len())].iter().map(|(_, ms)| *ms));
+        let middle = rank_at(around.len(), 50.0);
+        if middle >= around.len() { return false; }
+        // The value that a sort puts there: values that `total_cmp` calls equal are the same to the last bit.
+        let median = *around.select_nth_unstable_by(middle, f64::total_cmp).1;
+        *ms > STUTTER * median
     }).map(|(_, (_, ms))| ms).sum()
 }
 
@@ -79,15 +98,28 @@ fn round(value: f64, digits: i32) -> f64 { (value * 10f64.powi(digits)).round() 
 
 fn text(path: &Path) -> String { fs::read(path).map(|raw| String::from_utf8_lossy(&raw).into_owned()).unwrap_or_default() }
 
-/// The zones of the round in `folder`.
-pub(crate) fn of_round(folder: &Path) -> Vec<Zone> {
+/// A round as its `camera.log` and `frames.csv` have it, read once. The ZIP of a flight asked for the same zones four
+/// times, and each time both files were read and parsed anew.
+pub(crate) struct Round {
+    pub zones: Vec<Zone>,
+    /// The first and last tick of each zone's route, also of a zone without frames.
+    windows: BTreeMap<usize, (i64, i64)>,
+}
+
+/// The round in `folder`.
+pub(crate) fn read_round(folder: &Path) -> Round {
     let run = folder.join("run");
-    zones(&text(&run.join("camera.log")), &text(&run.join("frames.csv")))
+    let camera = text(&run.join("camera.log"));
+    let (ticks, windows) = windows(&camera);
+    Round { zones: zones_in(&camera, &text(&run.join("frames.csv")), ticks, &windows), windows }
 }
 
 /// For the flight's freecam.json. Null when the round in `folder` left no frames.
-pub(crate) fn of(folder: &Path) -> Value {
-    let zones = of_round(folder);
+pub(crate) fn of(folder: &Path) -> Value { of_round(folder, &read_round(folder)) }
+
+/// `of`, for a round that is read already. `folder` is still the round's: the load of the PC is in a file of its own.
+pub(crate) fn of_round(folder: &Path, read: &Round) -> Value {
+    let (zones, windows) = (&read.zones, &read.windows);
     if zones.is_empty() { return Value::Null; }
     let times = in_order(zones.iter().flat_map(|zone| zone.frames.iter().map(|(_, ms)| *ms)));
     let whole: f64 = times.iter().sum();
@@ -96,16 +128,15 @@ pub(crate) fn of(folder: &Path) -> Value {
     slowest.sort_by(|a, b| b.2.total_cmp(&a.2));
     slowest.truncate(3);
     let load = parse_load(&text(&folder.join(crate::flight_load::FILE)));
-    let (_, windows) = windows(&text(&folder.join("run").join("camera.log")));
-    let peak = |what: Peak| peak_of(&load, &windows, what);
+    let peak = |what: Peak| peak_of(&load, windows, what);
     json!({
         "p999_ms": percentile(&times, 99.9).map(|ms| round(ms, 2)), "low_01pct_fps": low(&times, 1000).map(|fps| round(fps, 1)),
         "over50": over(50.0), "over100": over(100.0), "over250": over(250.0),
         "stutter_pct": round(zones.iter().map(|zone| stutter_ms(&zone.frames)).sum::<f64>() / whole * 100.0, 2),
         "slowest": slowest.iter().map(|(zone, at, ms)| json!({"zone": zone, "second": round(*at, 1), "ms": round(*ms, 1)})).collect::<Vec<_>>(),
         "ram_peak_mb": peak(Peak::Ram), "vram_peak_mb": peak(Peak::Vram), "vram_total_mb": peak(Peak::VramTotal),
-        "graphics_card": graphics_card(&load, &windows),
-        "engine": engine(&zones),
+        "graphics_card": graphics_card(&load, windows),
+        "engine": engine(zones),
     })
 }
 
@@ -180,6 +211,36 @@ mod tests {
     fn a_slow_part_is_no_stutter() {
         let steady: Vec<(f64, f64)> = (0..200).map(|at| (0.0, if at < 100 { 10.0 } else { 40.0 })).collect();
         assert!(stutter_ms(&steady[..100]) == 0.0 && stutter_ms(&steady[100..]) == 0.0);
+    }
+
+    /// The rule as it was written first: the frames around each frame in a list of their own, sorted, and its median.
+    fn stutter_ms_by_sorting(frames: &[(f64, f64)]) -> f64 {
+        frames.iter().enumerate().filter(|(at, (_, ms))| {
+            let around = in_order(frames[at.saturating_sub(AROUND)..(at + AROUND + 1).min(frames.len())].iter().map(|(_, ms)| *ms));
+            percentile(&around, 50.0).is_some_and(|median| *ms > STUTTER * median)
+        }).map(|(_, (_, ms))| ms).sum()
+    }
+
+    #[test]
+    fn the_stutter_time_is_to_the_last_bit_that_of_sorted_lists() {
+        // Frame times that repeat, with spikes at no fixed distance. The same every time.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+        let all: Vec<(f64, f64)> = (0..4000).map(|at| {
+            let draw = next();
+            let ms = match draw % 23 { 0 => 40.0 + (draw % 977) as f64 / 7.0, 1 | 2 => 16.7, _ => 8.0 + (draw % 613) as f64 / 97.0 };
+            (at as f64, ms)
+        }).collect();
+        for length in [0, 1, 2, 3, AROUND, AROUND + 1, 2 * AROUND, 2 * AROUND + 1, 2 * AROUND + 2, 500, 4000] {
+            for start in [0, 7, 1000] {
+                let frames = &all[start.min(all.len() - length)..][..length];
+                assert_eq!(stutter_ms(frames).to_bits(), stutter_ms_by_sorting(frames).to_bits(), "{length} frames from {start}");
+            }
+        }
+        assert!(stutter_ms(&all) > 0.0, "the frames have stutters to find");
+        // Zeros of both signs and frames that are all the same are no reason to differ either.
+        let flat: Vec<(f64, f64)> = (0..200).map(|at| (0.0, if at % 3 == 0 { -0.0 } else { 0.0 })).chain((0..200).map(|_| (0.0, 5.0))).chain([(0.0, 11.0)]).collect();
+        assert_eq!(stutter_ms(&flat).to_bits(), stutter_ms_by_sorting(&flat).to_bits());
     }
 
     #[test]

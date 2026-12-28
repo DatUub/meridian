@@ -213,6 +213,31 @@ fn a_wrong_route_time_fails() {
     }
 }
 
+/// Windows held the program between its look at the clock and its put.
+#[test]
+fn a_short_pause_is_a_note_and_more_than_that_fails() {
+    let pause = |frames: &[u32], s: f64| {
+        with(|l| {
+            for n in frames {
+                let write = l.frames[(ROUTE_AT + n) as usize].write.as_mut().unwrap();
+                write.done += (s * TICKS as f64) as i64;
+            }
+        })
+    };
+    let noted = |v: &Verdict| v.notes.iter().any(|n| n.contains("route frames were late"));
+    // 20 s at 60 frames per second: 1200 frames, so two may be late.
+    assert!(!noted(&GOOD.judge()));
+    for frames in [&[100][..], &[100, 900], &[100, 101]] {
+        let v = pause(frames, 0.0084);
+        passes(&v);
+        assert!(noted(&v), "{:#?}", v.notes);
+    }
+    fails(&pause(&[100, 500, 900], 0.0084), "off the real clock");
+    passes(&pause(&[100], 0.019));
+    fails(&pause(&[100], 0.021), "off the real clock");
+    fails(&with(|l| l.frames[600].write.as_mut().unwrap().t = f64::NAN), "off the real clock");
+}
+
 #[test]
 fn a_put_that_is_not_the_plans_pose_fails() {
     let v = with(|l| l.frames[600].write.as_mut().unwrap().pos[2] += 0.01);

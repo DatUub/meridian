@@ -26,6 +26,7 @@ sys.path.insert(0, str(KIT / "universal"))
 import fair_mode        # noqa: E402
 import fairkit_mode     # noqa: E402
 import linux_run        # noqa: E402
+import package          # noqa: E402
 import universal_fairkit  # noqa: E402
 
 
@@ -404,7 +405,135 @@ class KitConfig(Folder):
                              {"game_exe": game, "builds_dir": "E:\\work", "bench_presentmon": ""}, encoding)
 
 
+class CameraNudge(unittest.TestCase):
+    def test_every_pass_gets_all_nudges_wherever_its_loop_comes_by(self):
+        # The loop takes a second, or more when there is a picture to take, and starts anywhere in a second.
+        for step in (1.0, 1.03, 1.31, 2.4):
+            for start in (0.0, 0.3, 0.6, 0.95):
+                world, due, made = start, 0.0, []
+                while world < 120:
+                    if world >= due:
+                        made.append(int(world // 5))
+                        due = fairkit_mode.nudge_after(world)
+                    world += step
+                self.assertEqual(made, list(range(24)), (step, start))
+
+
+class PictureDetail(Folder):
+    def by_pixel(self, path):
+        """The rule as it was written first."""
+        from PIL import Image
+        with Image.open(path) as img:
+            w, h = 1280, round(img.height * 1280.0 / img.width)
+            data = img.convert("RGB").resize((w, h), Image.BILINEAR).tobytes()
+        g = [0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2] for j in range(0, w * h * 3, 3)]
+        sums, counts = [0.0] * 17, [0] * 17
+        for y in range(1, h - 1):
+            for x in range(1, w - 1):
+                i = y * w + x
+                lap = abs(4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w])
+                for k in (0, 1 + min(3, y * 4 // h) * 4 + min(3, x * 4 // w)):
+                    sums[k] += lap
+                    counts[k] += 1
+        return [round(sums[k] / counts[k], 3) if counts[k] else 0 for k in range(17)]
+
+    def test_the_detail_is_that_of_the_first_rule(self):
+        import random
+        from PIL import Image
+        noise = random.Random(7)
+        for width, height in ((320, 45), (1280, 50), (640, 1), (640, 2)):
+            shot = self.dir / f"{width}x{height}.png"
+            Image.frombytes("RGB", (width, height), bytes(noise.randrange(256) for _ in range(width * height * 3))).save(shot)
+            self.assertEqual(fair_mode.shot_detail(shot), self.by_pixel(shot), shot.name)
+        self.assertGreater(fair_mode.shot_detail(self.dir / "320x45.png")[0], 0)
+
+
+class FailedRun(Folder):
+    def queue(self, failing):
+        kit = self.dir / "kit"
+        (kit / "universal").mkdir(parents=True)
+        (kit / "queue.txt").write_text("a|play.ps1|a||1|60|BENCH_DATA_DIR|none\nb|play.ps1|b||1|60|BENCH_DATA_DIR|none\n")
+        config, path = {"fair_test": False}, kit / "universal" / "config.json"
+        path.write_text(json.dumps(config))
+
+        def suite(_config, _root, _results, _zips, name, *_rest, **_options):
+            if name in failing:
+                raise RuntimeError("the folder is not writable")
+
+        output = io.StringIO()
+        with mock.patch.object(fairkit_mode, "platform_key", return_value="windows"), \
+                mock.patch.object(fairkit_mode, "_execute_suite", suite), \
+                mock.patch.dict(os.environ), contextlib.redirect_stdout(output):
+            code = fairkit_mode.run_queue(config, path, "", None)
+        done = kit / "results" / "done.txt"
+        return code, output.getvalue(), done.read_text().split() if done.is_file() else []
+
+    def test_a_bench_with_a_failed_run_says_so_and_the_other_runs_go_on(self):
+        code, said, done = self.queue({"a-ss", "b-sx"})
+        self.assertEqual((code, done), (1, ["a-sx", "b-ss"]), said)
+        self.assertIn("2 run(s) failed and were not packed: a-ss, b-sx.", said)
+        self.assertNotIn("bench finished", said)
+
+    def test_a_bench_without_one_is_finished(self):
+        code, said, done = self.queue(set())
+        self.assertEqual((code, len(done)), (0, 4), said)
+        self.assertIn("bench finished", said)
+
+
+class Package(Folder):
+    def test_the_packed_kit_is_the_folder(self):
+        # Meridian is built with the zip, so a change in the folder alone would reach nobody.
+        with zipfile.ZipFile(REPO / "assets" / "activity-kit.zip") as archive:
+            packed = {name: archive.read(name) for name in archive.namelist()}
+        folder = {f"activity-kit/{name}": path.read_bytes() for path, name in package.kit_files()}
+        self.assertEqual(sorted(packed), sorted(folder))
+        changed = [name for name in folder if packed[name] != folder[name]]
+        self.assertEqual(changed, [], "run: python tools/package.py kit")
+
+    def test_what_a_run_left_in_the_kit_is_not_packed(self):
+        kit = self.dir / "assets" / "activity-kit"
+        for name in ("Start-Bench.ps1", "new.ps1", ".gitignore", "results/a-ss/fair.json", "zips/a-ss.zip"):
+            (kit / name).parent.mkdir(parents=True, exist_ok=True)
+            (kit / name).write_text("results/\nzips/\n" if name == ".gitignore" else "x")
+        git = lambda *arguments: package.subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com",
+                                                         *arguments], cwd=self.dir, check=True, capture_output=True)
+        git("init")
+        git("add", "assets/activity-kit/Start-Bench.ps1", "assets/activity-kit/.gitignore")
+        git("-c", "commit.gpgsign=false", "commit", "-m", "kit")
+        with mock.patch.object(package, "ASSETS", self.dir / "assets"):
+            self.assertEqual([name for _path, name in package.kit_files()], ["Start-Bench.ps1", "new.ps1"])
+            with self.assertRaises(SystemExit) as refused:
+                package.kit_is_committed()
+            self.assertIn("new.ps1", str(refused.exception))
+            (kit / "new.ps1").unlink()
+            package.kit_is_committed()
+
+
 class Zip(Folder):
+    def test_a_result_that_must_shrink_has_small_pictures_and_the_ends_of_its_logs(self):
+        from PIL import Image
+        run = self.dir / "a-ss"
+        (run / "shots_city").mkdir(parents=True)
+        Image.frombytes("RGB", (1600, 900), os.urandom(1600 * 900 * 3)).save(run / "shots_city" / "s01.png")
+        (run / "city.json").write_text('{"tag": "city"}')
+        log = self.dir / "gamelogs" / "a" / "play.log"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"first line\n" + b"x" * (9 << 20) + b"\nlast line\n")
+        real, cleaned = fairkit_mode.scrub, []
+        with mock.patch.object(fairkit_mode, "scrub", lambda data, rules: cleaned.append(len(data)) or real(data, rules)), \
+                mock.patch.object(fairkit_mode, "MIB", 1 << 16):
+            # The limit is 2 "MB" of 64 KB: only the last, smallest step fits. Each text is cleaned once for all steps.
+            size = fairkit_mode.build_zip(run, self.dir / "a.zip", {}, [log], limit_mb=2)
+        self.assertLessEqual(size, 2 << 16)
+        self.assertEqual(len(cleaned), 2)
+        with zipfile.ZipFile(self.dir / "a.zip") as archive:
+            self.assertEqual(sorted(archive.namelist()), ["city.json", "game-logs/a_play.log", "shots_city/s01.jpg"])
+            with Image.open(io.BytesIO(archive.read("shots_city/s01.jpg"))) as shot:
+                self.assertLess(shot.width, 1600)
+            kept = archive.read("game-logs/a_play.log")
+        self.assertTrue(kept.startswith(b"first line\n") and kept.endswith(b"\nlast line\n"))
+        self.assertEqual(kept.count(b"middle of the log left out"), 1)
+
     def test_no_personal_paths_saves_or_dumps(self):
         run = self.dir / "results" / "a-ss"
         (run / "data_city").mkdir(parents=True)
@@ -534,6 +663,17 @@ class FullQueue(Folder):
                 raise KeyboardInterrupt
             return real_window(process)
 
+        # On a PC with many programs the search for the game takes a second or two. The frames of the measured time
+        # are still the right ones: the first pass here lasts 2 s, so a start noted after the search has none left.
+        real_search, searches = fairkit_mode.find_tracked_process, []
+
+        def search(*arguments):
+            found = real_search(*arguments)
+            if found is not None and not searches:
+                searches.append(found)
+                time.sleep(2.5)
+            return found
+
         command = lambda self, *arguments: [sys.executable, str(script), *arguments]
         prepare = linux_run.Launch.prepare
         prep_envs = []
@@ -550,6 +690,7 @@ class FullQueue(Folder):
                 mock.patch.object(fairkit_mode, "capture_shot", shot), \
                 mock.patch.object(fairkit_mode, "run_pass", one_pass), \
                 mock.patch.object(fairkit_mode, "window_for_process", window), \
+                mock.patch.object(fairkit_mode, "find_tracked_process", search), \
                 mock.patch.dict(os.environ, {
                     "UFK_FAKE_TITLE": "60 fps 4000 draws", "DISPLAY": ":0", "TEST_READBACK": readback().strip(),
                     "TEST_LOW": readback(low=True).strip(), "DXVK_FRAME_RATE": "30", "LARP_UPSCALER": "tester"}), \

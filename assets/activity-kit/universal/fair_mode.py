@@ -179,23 +179,32 @@ def shot_detail(path: Path):
         h = round(img.height * 1280.0 / img.width)
         rgb = img.convert("RGB").resize((w, h), image.BILINEAR)
     data = rgb.tobytes()
-    g = [0.0] * (w * h)
-    for i in range(w * h):
-        j = i * 3
-        g[i] = 0.299 * data[j] + 0.587 * data[j + 1] + 0.114 * data[j + 2]
+    # A row at a time, with the same steps for every pixel as before: going pixel by pixel took a second for each of
+    # some hundred shots.
+    red, green, blue = ([part * value for value in range(256)] for part in (0.299, 0.587, 0.114))
+
+    def grey(y):
+        row = data[y * w * 3:(y + 1) * w * 3]
+        return [red[r] + green[g] + blue[b] for r, g, b in zip(row[0::3], row[1::3], row[2::3])]
+
+    # Where each of the four columns begins and ends in a row without its first and last pixel.
+    edges = [0, *(-(-c * w // 4) - 1 for c in (1, 2, 3)), w - 2]
     sums = [0.0] * 17
     counts = [0] * 17
+    rows = [grey(y) for y in range(min(2, h))]
     for y in range(1, h - 1):
-        row = y * w
+        rows.append(grey(y + 1))
+        above, here, below = rows[-3:]
+        del rows[0]
+        laps = [abs(4 * c - left - right - up - down)
+                for c, left, right, up, down in zip(here[1:], here, here[2:], above[1:], below[1:])]
+        sums[0] = sum(laps, sums[0])
+        counts[0] += len(laps)
         band = 1 + min(3, y * 4 // h) * 4
-        for x in range(1, w - 1):
-            i = row + x
-            lap = abs(4 * g[i] - g[i - 1] - g[i + 1] - g[i - w] - g[i + w])
-            k = band + min(3, x * 4 // w)
-            sums[0] += lap
-            counts[0] += 1
-            sums[k] += lap
-            counts[k] += 1
+        for c in range(4):
+            part = laps[edges[c]:edges[c + 1]]
+            sums[band + c] = sum(part, sums[band + c])
+            counts[band + c] += len(part)
     return [round(sums[k] / counts[k], 3) if counts[k] else 0 for k in range(17)]
 
 

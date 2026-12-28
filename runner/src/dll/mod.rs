@@ -351,8 +351,11 @@ pub unsafe extern "system" fn end_zone(_: *const c_void) -> u32 {
     if !RUNS.load(SeqCst) {
         return fault::NOT_STARTED;
     }
-    let _ = ZONE_CMD.compare_exchange(ZONE_NONE, ZONE_END, SeqCst, SeqCst);
+    // In this order: the title's thread takes a start away at any moment, but
+    // it never makes one. The other way round a start that was taken between
+    // the two lines left no request for the end at all.
     let _ = ZONE_CMD.compare_exchange(ZONE_START, ZONE_END, SeqCst, SeqCst);
+    let _ = ZONE_CMD.compare_exchange(ZONE_NONE, ZONE_END, SeqCst, SeqCst);
     let asked = Instant::now();
     while ZONE_CMD.load(Acquire) != ZONE_ENDED {
         if FINISHED.load(SeqCst) {
@@ -390,4 +393,21 @@ pub unsafe extern "system" fn stop(_: *const c_void) -> u32 {
         sleep(Duration::from_millis(20));
     }
     FAULTS.load(SeqCst)
+}
+
+/// The tests of this folder share its statics: they run one at a time, and
+/// each starts with nothing left over from the one before.
+#[cfg(test)]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    while ring::RECORDS.pop().is_some() {}
+    FLUSH_NOW.store(false, SeqCst);
+    flyer::ACTIVE.store(false, SeqCst);
+    flyer::GIVE_BACK.store(flyer::NOT_ASKED, SeqCst);
+    ZONE_CMD.store(ZONE_NONE, SeqCst);
+    ZONE_FAULTS.store(0, SeqCst);
+    NEXT_ZONE.clear_poison();
+    *NEXT_ZONE.lock().unwrap() = None;
+    alone
 }

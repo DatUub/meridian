@@ -233,7 +233,9 @@ function Register-DeviceRemoved([object]$j) {
     $script:deviceRemovedHits++
     if (-not $script:failFast -and $script:deviceRemovedHits -ge 2) {
         $script:failFast = $true
-        "$(Get-Date -Format HH:mm:ss) FAIL-FAST: repeated 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) - skipping remaining probes/stages for this console"
+        # Write-Host: Bench calls this, and what it writes as output is part of what Bench gives back. The line was never
+        # shown, and with it the answer "failed" counted as true.
+        Write-Host "$(Get-Date -Format HH:mm:ss) FAIL-FAST: repeated 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) - skipping remaining probes/stages for this console"
     }
 }
 
@@ -244,11 +246,9 @@ function Assert-Frames([string]$tag, [string]$outDir) {
     $csv = Join-Path $outDir "$tag.frames.csv"
     $rows = 0
     if (Test-Path -LiteralPath $csv) {
-        try { $rows = @(Import-Csv -LiteralPath $csv -ErrorAction Stop).Count } catch { $rows = 0 }
-        if ($rows -lt 2) {
-            $lines = @(Get-Content -LiteralPath $csv -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
-            if ($lines.Count -ge 3) { $rows = $lines.Count - 1 }
-        }
+        # The header and two frames are enough to know. The file has a line for every frame of the pass.
+        $lines = @(Get-Content -LiteralPath $csv -TotalCount 50 -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
+        $rows = [math]::Max(0, $lines.Count - 1)
     }
     if ($rows -lt 2) {
         $j = Get-Content (Join-Path $outDir "$tag.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json

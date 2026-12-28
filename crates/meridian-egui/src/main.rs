@@ -5,6 +5,7 @@ mod data;
 mod frames;
 mod theme;
 mod views;
+mod vr;
 mod widgets;
 
 fn main() -> eframe::Result<()> {

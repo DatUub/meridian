@@ -97,12 +97,14 @@ pub enum Task<'a> {
     Fly {
         route: &'a Route,
         presentmon: &'a Path,
+        mangohud: Option<&'a Path>,
         /// The name of PresentMon's trace session.
         session: &'a str,
     },
     Track {
         track: &'a Track,
         presentmon: &'a Path,
+        mangohud: Option<&'a Path>,
         /// The name of PresentMon's trace session.
         session: &'a str,
     },
@@ -167,6 +169,7 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
         modules: vec![],
         section: None,
         capture: None,
+        mangohud_clock: None,
         phase: Cell::new("starting"),
         front: Cell::new((None, Front::Other)),
         zone_ctx: None,
@@ -195,6 +198,7 @@ pub(super) struct Run<'a> {
     pub(super) modules: Vec<Module>,
     pub(super) section: Option<Section>,
     pub(super) capture: Option<Capture>,
+    pub(super) mangohud_clock: Option<(i64, i64)>,
     /// The last phase that the caller was told.
     phase: Cell<&'static str>,
     /// What was in front before the route, and when that was looked at.
@@ -493,12 +497,19 @@ impl Run<'_> {
         // The camera is left alone until loading is over.
         let begun = match self.loading_is_over(shared) {
             Ok(()) => match &job.task {
-                Task::Fly { route, presentmon, session } => {
-                    self.watch_flight(shared, route, presentmon, session)
+                Task::Fly { route, presentmon, mangohud, session } => {
+                    self.watch_flight(shared, route, presentmon, *mangohud, session)
                 }
-                Task::Track { track, presentmon, session } => {
-                    self.watch_track(shared, &dll, begin_zone, end_zone, track, presentmon, session)
-                }
+                Task::Track { track, presentmon, mangohud, session } => self.watch_track(
+                    shared,
+                    &dll,
+                    begin_zone,
+                    end_zone,
+                    track,
+                    presentmon,
+                    *mangohud,
+                    session,
+                ),
                 Task::Record(rec) => self.watch_recording(shared, rec),
             },
             Err(stop) => Err(stop),
@@ -592,6 +603,7 @@ impl Run<'_> {
         shared: &'static Shared,
         route: &Route,
         presentmon: &Path,
+        mangohud: Option<&Path>,
         session: &str,
     ) -> Result<(), Stop> {
         if shared.faults.load(SeqCst) != 0 {
@@ -607,7 +619,10 @@ impl Run<'_> {
 
         let csv = self.job.out.join(FRAMES_CSV);
         // Enough for everything, also for a slow end.
-        let capture = Capture::start(presentmon, session, self.game.pid, &csv, limit + 60.0);
+        let capture = match mangohud {
+            Some(dir) => Capture::start_mangohud(dir, &csv),
+            None => Capture::start(presentmon, session, self.game.pid, &csv, limit + 60.0),
+        };
         self.capture = Some(capture.map_err(Stop::Failed)?);
         let from = Instant::now();
         let mut captures = false;
@@ -676,6 +691,7 @@ impl Run<'_> {
         end_zone: u64,
         track: &Track,
         presentmon: &Path,
+        mangohud: Option<&Path>,
         session: &str,
     ) -> Result<(), Stop> {
         if shared.faults.load(SeqCst) != 0 {
@@ -694,7 +710,10 @@ impl Run<'_> {
             .sum::<f64>()
             + 60.0;
         let csv = self.job.out.join(FRAMES_CSV);
-        let capture = Capture::start(presentmon, session, self.game.pid, &csv, total_limit);
+        let capture = match mangohud {
+            Some(dir) => Capture::start_mangohud(dir, &csv),
+            None => Capture::start(presentmon, session, self.game.pid, &csv, total_limit),
+        };
         self.capture = Some(capture.map_err(Stop::Failed)?);
         let capture_from = Instant::now();
         let mut captures = false;
@@ -835,8 +854,10 @@ impl Run<'_> {
 
     pub(super) fn end_capture(&mut self) -> Result<(), String> {
         let Some(mut capture) = self.capture.take() else { return Ok(()) };
+        self.mangohud_clock = capture.mangohud_clock();
         let said = capture.end()?;
-        self.note(&format!("PresentMon ended. It said: {said}"));
+        let tool = if self.mangohud_clock.is_some() { "MangoHud" } else { "PresentMon" };
+        self.note(&format!("{tool} ended. It said: {said}"));
         Ok(())
     }
 

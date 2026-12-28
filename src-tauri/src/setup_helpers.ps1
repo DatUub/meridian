@@ -22,8 +22,42 @@ function Get-Verified([string]$url, [string]$file, [string]$sha, [string]$what) 
     & $DoraKitDownload $url $file $sha $what
 }
 
+# Newer Darner releases carry the game's Windows program in native\. Build it first
+# and point the outer build at it; without this the exe builds but cannot start the game.
+function Invoke-DoraNative([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
+    if ($pkg -ne 'darner') { return $null }
+    $native = Join-Path $src 'native'
+    if (-not (Test-Path -LiteralPath (Join-Path $native 'Cargo.toml'))) { return $null }
+    $log = "$blog.native"
+    $target = 'x86_64-pc-windows-msvc'
+    $lk = if ($locked) { ' --locked' } else { '' }
+    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $native + '" && cargo build --release' + $lk + ' -p darner-native --target ' + $target + ' > "' + $log + '" 2>&1'
+    Write-Host '       compiling darner-native ...'
+    $p = Start-Process cmd.exe -ArgumentList '/d', '/s', '/c', "`"$cmdLine`"" -NoNewWindow -PassThru
+    $null = $p.Handle
+    $t0 = Get-Date
+    while (-not $p.HasExited) {
+        Start-Sleep -Seconds 5
+        $n = 0
+        if (Test-Path $log) { $n = @(Select-String -LiteralPath $log -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+        Write-Host ("`r       {0} min, {1} parts compiled (darner-native)   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
+    }
+    Write-Host ''
+    $p.WaitForExit()
+    if ($p.ExitCode -ne 0) {
+        if (Test-Path $log) { Copy-Item -LiteralPath $log -Destination $blog -Force }
+        return $p.ExitCode
+    }
+    $release = Join-Path $native "target\$target\release"
+    $env:DARNER_NATIVE_DIR = $release
+    Ok "compiled darner-native: $release"
+    return 0
+}
+
 # libdeflate stops with error C1189 on compilers that default to an older C. A second try asks for C11.
 function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
+    $nativeCode = Invoke-DoraNative $src $pkg $blog $locked
+    if ($null -ne $nativeCode -and $nativeCode -ne 0) { return $nativeCode }
     Write-Host "       compiling $pkg ..."
     $code = & $DoraKitCompile $src $pkg $blog $locked
     if ($code -eq 0 -or -not (Test-Path -LiteralPath $blog)) { return $code }

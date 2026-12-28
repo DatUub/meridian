@@ -100,6 +100,56 @@ pub fn read(csv: &str, pid: u32) -> Result<Rows, String> {
     Ok(found)
 }
 
+/// Reads MangoHud's frame-time CSV, mapping cumulative elapsed frame time onto
+/// the QPC clock starting at `start_qpc` (with frequency `qpc_freq` ticks/s).
+pub fn read_mangohud(csv: &str, start_qpc: i64, qpc_freq: i64) -> Result<Rows, String> {
+    let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
+    let whole = &csv[..csv.rfind('\n').map_or(0, |i| i + 1)];
+    let mut lines = whole.lines().enumerate();
+    let mut ft_col = None;
+    let mut head_len = 0;
+    for (_, line) in lines.by_ref() {
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        if let Some(pos) = cells.iter().position(|h| {
+            matches!(*h, "frametime" | "frametime_ms" | "FrameTime" | "frame_time_ms")
+        }) {
+            ft_col = Some(pos);
+            head_len = cells.len();
+            break;
+        }
+    }
+    let ft_col = ft_col.ok_or_else(|| "MangoHud capture has no frametime column".to_string())?;
+    let freq = qpc_freq.max(1) as f64;
+    let mut found = Rows::default();
+    let mut elapsed_ms = 0.0_f64;
+    for (_, line) in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let cells: Vec<&str> = line.split(',').map(str::trim).collect();
+        if cells.len() < head_len {
+            found.without_time += 1;
+            continue;
+        }
+        match cells[ft_col].parse::<f64>() {
+            Ok(ms) if ms.is_finite() && ms > 0.0 => {
+                let start = start_qpc + ((elapsed_ms / 1000.0) * freq) as i64;
+                elapsed_ms += ms;
+                found.rows.push(Row {
+                    swap_chain: "mangohud".into(),
+                    runtime: "Vulkan".into(),
+                    start,
+                    ms,
+                    gpu_ms: None,
+                });
+            }
+            _ => found.without_time += 1,
+        }
+    }
+    Ok(found)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stats {
     pub runtime: String,

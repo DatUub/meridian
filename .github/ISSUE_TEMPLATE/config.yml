@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/ERROR890/meridian/security/advisories/new
+    about: Report a vulnerability privately to maintainers.
+  - name: General discussion
+    url: https://github.com/ERROR890/meridian/discussions
+    about: Ask questions and discuss ideas with the community.

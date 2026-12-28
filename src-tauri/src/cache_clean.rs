@@ -267,7 +267,11 @@ pub(crate) fn delete_build_files(state: &Value, work: &Path, slug: &str) -> Vec<
 /// The buttons in Settings: first with `dry_run` for the size, then for real.
 #[tauri::command]
 pub(crate) async fn clean_shader_caches(old_only: bool, dry_run: bool, state: State<'_, AppState>) -> Result<Value, String> {
-    let _held = match hold(&state) { Ok(held) => held, Err(message) => return Ok(json!({"ok": false, "message": message})) };
+    clean_for_window(old_only, dry_run, &state).await
+}
+
+pub(crate) async fn clean_for_window(old_only: bool, dry_run: bool, state: &AppState) -> Result<Value, String> {
+    let _held = match hold(state) { Ok(held) => held, Err(message) => return Ok(json!({"ok": false, "message": message})) };
     let settings = read_state();
     if let Some(problem) = settings.get(LOAD_ERROR).and_then(|v| v.as_str()) { return Ok(json!({"ok": false, "message": problem})); }
     let scope = if old_only { Scope::Inactive } else { Scope::All };

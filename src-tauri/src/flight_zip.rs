@@ -207,11 +207,42 @@ fn known_build_info(project: &Value, slug: &str, build_name: &str) -> Value {
 }
 
 /// The ZIP's name with the build's name of `build-info.json`, when that is another one than Meridian's own (`slug`).
+/// Replaces a trailing 6-hex-char hash in the ZIP filename with the build's version/tag
+/// when one is known in `build_info` (`version` or `ref`), e.g. `mothercore-v0.4.2-ss-freecam-...zip`.
 fn named_like_its_release(target: PathBuf, slug: &str, build_info: &Value) -> PathBuf {
-    let (name, file) = (text(build_info, "slug"), target.file_name().unwrap_or_default().to_string_lossy().into_owned());
-    match file.strip_prefix(slug).filter(|rest| rest.starts_with('-') && !slug.is_empty() && !name.is_empty() && name != slug) {
-        Some(rest) => target.with_file_name(format!("{name}{rest}")),
-        None => target,
+    let file = target.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let Some(rest) = file.strip_prefix(slug).filter(|r| r.starts_with('-') && !slug.is_empty()) else {
+        return target;
+    };
+    let hex = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_hexdigit());
+    let info_slug = text(build_info, "slug");
+    let raw_base = if !info_slug.is_empty() { info_slug } else { slug };
+    let base = raw_base.rsplit_once('-').filter(|(_, m)| m.len() == 6 && hex(m)).map_or(raw_base, |(b, _)| b);
+    let version = first_text(&[
+        build_info.get("version").and_then(Value::as_str),
+        build_info.get("ref").and_then(Value::as_str),
+    ]);
+    let is_real_version = !version.is_empty()
+        && !matches!(version.to_ascii_lowercase().as_str(), "latest" | "main" | "master" | "local" | "head")
+        && !(version.len() >= 7 && hex(version));
+    let desired = if is_real_version {
+        let clean: String = version
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
+            .collect();
+        let clean = clean.trim_matches('-');
+        if !clean.is_empty() {
+            format!("{base}-{clean}")
+        } else {
+            text(build_info, "slug").to_string()
+        }
+    } else {
+        text(build_info, "slug").to_string()
+    };
+    if !desired.is_empty() && desired != slug {
+        target.with_file_name(format!("{desired}{rest}"))
+    } else {
+        target
     }
 }
 
@@ -489,7 +520,7 @@ mod tests {
         assert_eq!(path_for(&flight).unwrap().file_name().unwrap(), "larp-1a2b3c-ss-freecam-20261225T195847Z.zip");
         for _ in 0..2 {
             let (zip, _) = write(&flight, &project).unwrap();
-            assert_eq!(zip.file_name().unwrap(), "larp-rtx-1a2b3c-ss-freecam-20261225T195847Z.zip");
+            assert_eq!(zip.file_name().unwrap(), "larp-rtx-v0.4.2-ss-freecam-20261225T195847Z.zip");
             assert_eq!(path_for(&flight).unwrap(), zip);
             let mut text = String::new();
             zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap().by_name("freecam.json").unwrap().read_to_string(&mut text).unwrap();

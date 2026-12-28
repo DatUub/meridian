@@ -13,12 +13,83 @@ permissions:
   contents: read
 
 jobs:
+  runner-win:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Build Windows runner for Proton Freecam
+        shell: pwsh
+        run: |
+          $sep = [char]0x1f
+          $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-feature=+crt-static${sep}--remap-path-prefix=$env:GITHUB_WORKSPACE=.${sep}--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo"
+          cargo build --release --locked --manifest-path runner/Cargo.toml
+          New-Item -ItemType Directory -Path runner-bundle\routes -Force | Out-Null
+          Copy-Item runner\target\release\meridian-runner.exe runner-bundle\ -Force
+          Copy-Item runner\target\release\runner_camera.dll runner-bundle\ -Force
+          Copy-Item runner\LICENSE,runner\CREDITS.md,runner\SOURCES.md runner-bundle\ -Force
+          Get-ChildItem runner\routes\*.json | Where-Object { $_.Name -notin @('meridian-riot.json','riot-shootout.json') } | Copy-Item -Destination runner-bundle\routes\ -Force
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: runner-bundle
+          path: runner-bundle/
+
+  windows-package:
+    needs: runner-win
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: runner-bundle
+          path: runner/target/release
+      - name: Build and package Windows
+        shell: pwsh
+        run: |
+          $sep = [char]0x1f
+          $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=.${sep}--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo"
+          cargo build --release --locked -p meridian-egui -p meridian --bins
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/package.py release target/release/meridian-egui.exe artifacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-package
+          path: artifacts/
+          if-no-files-found: error
+
   appimage:
+    needs: runner-win
     # The oldest Ubuntu with WebKitGTK 4.1: an AppImage needs at least the glibc of the system that built it.
     runs-on: ubuntu-22.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+
+      - name: Build and execute a native Git fixture
+        run: |
+          set -eu
+          cargo new --vcs git "$RUNNER_TEMP/demo"
+          git -C "$RUNNER_TEMP/demo" add .
+          git -C "$RUNNER_TEMP/demo" -c user.name=CI -c user.email=ci@example.org commit -m fixture
+          git config --global url."file://$RUNNER_TEMP/demo".insteadOf https://example.org/demo
+          python3 src-tauri/src/native_build.py "$RUNNER_TEMP/work folder" demo https://example.org/demo HEAD larp Demo
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess, sys
+          sys.path.insert(0, 'assets/activity-kit/universal')
+          import linux_run
+          work = pathlib.Path(os.environ['RUNNER_TEMP']) / 'work folder'
+          info = json.loads((work / 'build-info/demo.json').read_text())
+          cwd, exe = linux_run.build_paths(info, 'demo', work)
+          assert linux_run.is_native_linux_build(info, exe)
+          assert subprocess.check_output([exe], cwd=cwd).strip() == b'Hello, world!'
+          PY
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: runner-bundle
+          path: runner-bundle
 
       - name: Install the system libraries
         run: |
@@ -27,7 +98,7 @@ jobs:
             librsvg2-dev patchelf file xdg-utils xvfb xauth imagemagick x11-utils dbus-x11
 
       - name: Test the AppImage's environment
-        run: cargo test --locked -p meridian --lib -- appimage
+        run: cargo test --locked -p meridian --lib -- appimage native_freecam
 
       - name: Build
         env:

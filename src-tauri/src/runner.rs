@@ -30,7 +30,15 @@ pub(crate) fn find_tool(project: &Value, program: Option<&Path>) -> Result<Tool,
         own => PathBuf::from(own),
     };
     let exe = folder.join(EXE);
-    for needed in [&exe, &folder.join("runner_camera.dll"), &folder.join("tools").join("PresentMon.exe")] {
+    let dll = folder.join("runner_camera.dll");
+    let pm = folder.join("tools").join("PresentMon.exe");
+    #[cfg(target_os = "linux")]
+    let required: [&Path; 2] = [&exe, &dll];
+    #[cfg(not(target_os = "linux"))]
+    let required: [&Path; 3] = [&exe, &dll, &pm];
+    #[cfg(target_os = "linux")]
+    let _ = &pm;
+    for needed in required {
         if !needed.is_file() { return Err(format!("Meridian's own flight program is not complete: {} is missing.", display_path(needed))); }
     }
     Ok(Tool { exe, version: None, verified: false })
@@ -49,6 +57,27 @@ impl Runner {
         Ok(Self { tool, job: Job::Fly(route) })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_linux_build(mut self, build: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut magic = [0; 4];
+        fs::File::open(build).and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| format!("Cannot inspect {}: {e}", build.display()))?;
+        if magic.starts_with(b"MZ") { return Ok(self); }
+        if magic != *b"\x7fELF" {
+            return Err("Select the PengVIn ELF binary directly for native Freecam.".into());
+        }
+        self.tool.exe.set_file_name("libmeridian_camera.so");
+        if !self.tool.exe.is_file() {
+            return Err(format!("Native Freecam plugin missing at {}", self.tool.exe.display()));
+        }
+        Ok(self)
+    }
+
+    fn native(&self) -> bool {
+        cfg!(target_os = "linux") && self.tool.exe.ends_with("libmeridian_camera.so")
+    }
+
     /// The track or route in words, for the Live Console.
     pub(crate) fn what_flies(&self) -> String {
         match &self.job {
@@ -65,26 +94,101 @@ impl Runner {
 }
 
 impl FlightBackend for Runner {
-    fn program(&self) -> &'static str { EXE }
+    fn program(&self) -> &'static str { if self.native() { "PengVIn native Freecam" } else { EXE } }
 
     fn tool(&self) -> &Tool { &self.tool }
 
     fn command(&self, plan: &freecam::Plan) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.tool.exe);
-        match &self.job {
-            Job::Fly(route) => command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(&route.file),
-            Job::Record { name, routes } => command.arg("--record-route").arg(name).arg("--routes").arg(routes),
-        };
-        command.arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
-            .arg("--console").arg(plan.console.id())
-            .arg("--cache").arg(&plan.cache_dir).arg("--data").arg(plan.runs_dir.join(DATA)).arg("--out").arg(plan.runs_dir.join(OUT));
-        for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
-        if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(settings.join("settings.ini")); }
-        command
+        #[cfg(target_os = "linux")]
+        {
+            if let Job::Fly(route) = &self.job {
+                if self.native() {
+                    let mut command = tokio::process::Command::new("python3");
+                    crate::appimage::as_host_async(&mut command);
+                    command.args(["-u", "-c", include_str!("native_flight.py")])
+                        .arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
+                        .arg("--route").arg(&route.file).arg("--plugin").arg(&self.tool.exe)
+                        .arg("--console").arg(plan.console.id())
+                        .arg("--out").arg(plan.runs_dir.join(OUT))
+                        .arg("--data").arg(plan.runs_dir.join(DATA))
+                        .arg("--cache").arg(&plan.cache_dir);
+                    return command;
+                }
+            }
+            let to_wine = |p: &Path| {
+                let s = p.to_string_lossy();
+                if s.starts_with('/') {
+                    format!("Z:{}", s.replace('/', "\\"))
+                } else {
+                    s.into_owned()
+                }
+            };
+            let proton = crate::linux_setup::proton_path().unwrap_or_else(|| PathBuf::from("proton"));
+            let mangohud_dir = plan.runs_dir.join("mangohud");
+            let proton_dir = plan.runs_dir.join("proton");
+            let mut command = tokio::process::Command::new(&proton);
+            crate::appimage::as_host_async(&mut command);
+            command.arg("run").arg(std::path::absolute(&self.tool.exe).unwrap_or_else(|_| self.tool.exe.clone()));
+            command.env("STEAM_COMPAT_DATA_PATH", &proton_dir);
+            command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", crate::linux_setup::steam_root());
+            command.env("MANGOHUD", "1");
+            command.env(
+                "MANGOHUD_CONFIG",
+                format!(
+                    "output_folder={},autostart_log=1,log_duration=0,log_interval=0,alpha=0,background_alpha=0",
+                    mangohud_dir.display()
+                ),
+            );
+            match &self.job {
+                Job::Fly(route) => {
+                    command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(to_wine(&route.file));
+                    command.arg("--mangohud").arg(to_wine(&mangohud_dir));
+                }
+                Job::Record { name, routes } => {
+                    command.arg("--record-route").arg(name).arg("--routes").arg(to_wine(routes));
+                }
+            }
+            command.arg("--build").arg(to_wine(&plan.build_exe)).arg("--game").arg(to_wine(&plan.game_exe))
+                .arg("--console").arg(plan.console.id())
+                .arg("--cache").arg(to_wine(&plan.cache_dir)).arg("--data").arg(to_wine(&plan.runs_dir.join(DATA)))
+                .arg("--out").arg(to_wine(&plan.runs_dir.join(OUT)));
+            for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
+            if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(to_wine(&settings.join("settings.ini"))); }
+            return command;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut command = tokio::process::Command::new(&self.tool.exe);
+            match &self.job {
+                Job::Fly(route) => command.arg("fly").arg(if route.track { "--track" } else { "--route" }).arg(&route.file),
+                Job::Record { name, routes } => command.arg("--record-route").arg(name).arg("--routes").arg(routes),
+            };
+            command.arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
+                .arg("--console").arg(plan.console.id())
+                .arg("--cache").arg(&plan.cache_dir).arg("--data").arg(plan.runs_dir.join(DATA)).arg("--out").arg(plan.runs_dir.join(OUT));
+            for prefix in &plan.prefixes { command.arg("--prefix").arg(prefix); }
+            if let Some(settings) = &plan.title_settings { command.arg("--settings").arg(settings.join("settings.ini")); }
+            command
+        }
     }
 
     /// The runner starts the game with exactly this data folder and adds only `settings.ini` to it.
     fn prepare(&self, plan: &freecam::Plan) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        if !self.native() {
+            use std::os::unix::fs::PermissionsExt;
+            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam.")?;
+            for path in [&proton, &self.tool.exe] {
+                if !path.is_file() { return Err(format!("Missing Freecam executable {}", path.display())); }
+            }
+            if proton.metadata().map_err(|e| e.to_string())?.permissions().mode() & 0o111 == 0 {
+                return Err(format!("Proton is not executable at {}", proton.display()));
+            }
+            for dir in ["proton", "mangohud", OUT] {
+                let path = plan.runs_dir.join(dir);
+                fs::create_dir_all(&path).map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+            }
+        }
         let save = plan.save.as_ref().ok_or("The Activity Kit's open-world save was not found, and the game cannot start without a save. Unpack Meridian's ZIP again.")?;
         let data = plan.runs_dir.join(DATA);
         copy_tree(save, &data)?;
@@ -114,6 +218,10 @@ impl FlightBackend for Runner {
     fn stop_line(&self) -> Option<&'static str> { Some("stop") }
 
     fn explain_exit(&self, exit: i32) -> Option<&'static str> {
+        if self.native() && exit != 0 { return Some("Native Freecam failed. Check the PengVIn launch log."); }
+        if cfg!(target_os = "linux") && matches!(exit, 1 | 2) {
+            return Some("Proton or the Freecam runner failed. Check the launch log above.");
+        }
         Some(match exit {
             1 => "The flight failed one of the runner's own checks. The reason is in result.json in the run folder.",
             2 => "The runner refused to start the game. The reason is in result.json in the run folder.",
@@ -148,6 +256,10 @@ impl FlightBackend for Runner {
         summary["zones"] = json!(route.zones);
         // Flights are compared per track or route (`track_sha256`), so every finished one counts.
         summary["comparable"] = summary["complete"].clone();
+        if self.native() {
+            summary["backend"] = json!("pengvin-linux-native");
+            summary["comparable"] = json!(false);
+        }
     }
 }
 
@@ -187,6 +299,31 @@ mod tests {
 
     fn runner() -> Runner {
         Runner { tool: Tool { exe: PathBuf::from("D:/r/meridian-runner.exe"), version: None, verified: false }, job: Job::Fly(route("pier", 1)) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_freecam_selects_elf_only_and_keeps_results_separate() {
+        let dir = build_repairs::ScratchFolder::new("native-flight").unwrap();
+        let build = dir.0.join("pengvin");
+        let make = || {
+            let mut r = runner();
+            r.tool.exe = dir.0.join(EXE);
+            r
+        };
+        fs::write(&build, b"MZ00").unwrap();
+        assert!(!make().for_linux_build(&build).unwrap().native());
+        fs::write(&build, b"#!/bin/sh").unwrap();
+        assert!(make().for_linux_build(&build).is_err());
+        fs::write(&build, b"\x7fELF").unwrap();
+        assert!(make().for_linux_build(&build).is_err());
+        fs::write(dir.0.join("libmeridian_camera.so"), b"fixture").unwrap();
+        let r = make().for_linux_build(&build).unwrap();
+        assert!(r.native());
+        let mut summary = json!({"complete":true});
+        r.describe(&mut summary);
+        assert_eq!(summary["comparable"], false);
+        assert_eq!(summary["backend"], "pengvin-linux-native");
     }
 
     fn landed(result: Value, exit: i32) -> Landed {

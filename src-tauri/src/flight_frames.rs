@@ -111,6 +111,15 @@ fn of(folder: &Path) -> Result<Value, String> {
     Ok(json!({"ok": true, "zones": zones, "gpu_limited_from_pct": (GPU_LIMITED * 100.0).round()}))
 }
 
+/// Frame series of one existence-checked flight folder, for the native egui Results graph.
+pub(crate) fn frames_for_egui(dir: &str) -> Value {
+    let root = freecam_run::flights_root(active_project(&read_state()));
+    match freecam_run::own_flight(&root, dir).and_then(|flight| of(&flight)) {
+        Ok(value) => value,
+        Err(message) => json!({"ok": false, "message": message}),
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn flight_frames(dir: String) -> Value {
     let root = freecam_run::flights_root(active_project(&read_state()));

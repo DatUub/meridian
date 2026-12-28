@@ -252,9 +252,12 @@ fn forge_repo_details_blocking(full_name: &str) -> Result<Value, String> {
 
 #[tauri::command]
 pub(crate) async fn browse_forge_builds() -> Result<Value, String> {
-    tauri::async_runtime::spawn_blocking(browse_forge_builds_blocking)
+    crate::app_diag_log("browse_forge_builds start");
+    let answer = tauri::async_runtime::spawn_blocking(browse_forge_builds_blocking)
         .await
-        .map_err(|err| format!("Build browser failed: {err}"))?
+        .map_err(|err| format!("Build browser failed: {err}"))?;
+    crate::app_diag_log(&format!("browse_forge_builds end ok={}", answer.is_ok()));
+    answer
 }
 
 #[tauri::command]

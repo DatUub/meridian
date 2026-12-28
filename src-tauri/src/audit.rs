@@ -1,11 +1,13 @@
-//! Check a benchmark run's game logs for proof of a fair run.
+//! Check a benchmark run's game logs for proof of a fair run (Gate Rubric v3).
 //!
-//! The audit builds a gate receipt: G1 pipeline compilation, G2 ray tracing
-//! geometry, G3 present sync, G4 loops and mesh work, Item 5 frame generation
-//! counters, plus a console parity gate fed by readback values and shortcut
-//! cut patterns. A gate passes only on positive evidence; missing evidence is
-//! a HOLD, never a PASS. `classify_crash` names a crash from the log tail and
-//! the process exit code.
+//! The audit builds a gate receipt: G1 pipeline compilation (G1a waits,
+//! G1b translation purity), G2 ray tracing geometry, G3 present sync, G4 loops
+//! and mesh work (true API hardware-limit clamps are HOLD, internal caps FAIL),
+//! Item 5 frame generation counters (dormant FG-only defects are tagged
+//! `FAIL (FG-path)`), plus a console parity gate fed by readback values and
+//! shortcut cut patterns. A gate passes only on positive evidence; missing
+//! evidence is a HOLD, never a PASS. `classify_crash` names a crash from the
+//! log tail and the process exit code.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -52,12 +54,23 @@ impl Verdict {
     }
 }
 
-/// One gate of the receipt: outcome, human explanation, numeric counters.
+/// One gate of the receipt: outcome, human explanation, numeric counters and an
+/// optional v3 sub-tag (`G1a`, `G1b`, `G1a/G1b`, `FG-path`).
 #[derive(Debug, Clone)]
 pub struct Gate {
     pub status: GateStatus,
     pub detail: String,
     pub counts: BTreeMap<String, f64>,
+    pub tag: Option<&'static str>,
+}
+
+impl Gate {
+    pub fn status_label(&self) -> String {
+        match self.tag {
+            Some(tag) => format!("{} ({tag})", self.status.as_str()),
+            None => self.status.as_str().to_string(),
+        }
+    }
 }
 
 impl Gate {
@@ -487,6 +500,9 @@ struct Res {
     indirect_dropped: Regex,
     dispatch_mesh: Regex,
     execute_indirect: Regex,
+    hardware_clamp: Regex,
+    internal_cap: Regex,
+    internal_cap_marker: Regex,
     fg_enabled: Regex,
     fg_env_gen: Regex,
     fg_env_gen2: Regex,
@@ -585,6 +601,9 @@ impl Res {
             indirect_dropped: re(r"(?im)\bindirect_dropped\s*=\s*(\d+)(?:[^.\d]|$)")?,
             dispatch_mesh: re(r"(?im)\bDispatchMesh[^:=\n]*[:=]\s*(\d+)")?,
             execute_indirect: re(r"(?im)\bExecuteIndirect[^:=\n]*[:=]\s*(\d+)")?,
+            hardware_clamp: re(r"(?im)\b(?:hardware_limit_clamps?|hardware_clamps?|clamped_at_hardware_limit)\s*[:=]\s*(\d+)(?:[^.\d]|$)")?,
+            internal_cap: re(r"(?im)\b(?:internal_caps?|non_hardware_caps?)\s*[:=]\s*(\d+)(?:[^.\d]|$)")?,
+            internal_cap_marker: re(r"(?im)\b(?:record_clamp_at|parts_for)\b")?,
             fg_enabled: re(r"(?i)\bfg_enabled\s*=\s*true")?,
             // The setting's own name in capitals: a plain "framegen=true" only
             // says that the GPU supports it.
@@ -879,6 +898,7 @@ fn gate_g1(
         status,
         detail,
         counts: BTreeMap::new(),
+        tag: if status == GateStatus::Fail { Some("G1a") } else { None },
     };
     g.put("not_ready_skips", nr_max);
     g.put("since_start_max", since_max);
@@ -1047,6 +1067,7 @@ fn gate_g2(r: &Res, combined: &str, li: &LineIndex, measured_from: usize) -> Gat
         status,
         detail,
         counts: BTreeMap::new(),
+        tag: None,
     };
     g.put("refused", refused_max);
     g.put("instance_misses", im_max);
@@ -1145,6 +1166,7 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
         status,
         detail,
         counts: BTreeMap::new(),
+        tag: None,
     };
     g.put("waits_passed_unmet", wpu_max);
     g.put("unmet_waits", uw_max);
@@ -1168,6 +1190,10 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     let (dll_max, dll_seen) = max_counter(&r.default_loop_limit, combined, li);
     let (mz_max, mz_seen) = max_counter(&r.mesh_yz, combined, li);
     let (id_max, id_seen) = max_counter(&r.indirect_dropped, combined, li);
+    let (hw_max, hw_seen) = max_counter(&r.hardware_clamp, combined, li);
+    let (ic_max, ic_seen) = max_counter(&r.internal_cap, combined, li);
+    let mut ic_marker = false;
+    scan_marks(&r.internal_cap_marker, combined, li, |_, _| ic_marker = true);
     let mut ipf_max = 0.0f64;
     let mut ipf_seen = false;
     scan_caps(&r.indirect_adjacent, combined, li, |_, caps| {
@@ -1195,7 +1221,7 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
         }
     });
     let receipt = ls_seen || la_seen || llh_seen || ll_seen || dll_seen || mz_seen || id_seen
-        || ipf_seen || dm_seen || ei_seen;
+        || ipf_seen || dm_seen || ei_seen || hw_seen || ic_seen || ic_marker;
     let (status, detail) = if ls_max > 0.0 || la_max > 0.0 || llh_max > 0.0 {
         (
             GateStatus::Fail,
@@ -1212,12 +1238,25 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
         (GateStatus::Fail, format!("indirect_dropped={id_max}"))
     } else if ipf_max > 0.0 {
         (GateStatus::Fail, format!("dropped per frame: {ipf_max} indirect executions"))
+    } else if ic_max > 0.0 || ic_marker {
+        (
+            GateStatus::Fail,
+            format!(
+                "non-hardware internal cap on split-dispatch/indirect execution (internal_caps={ic_max}{})",
+                if ic_marker { ", record_clamp_at/parts_for marker" } else { "" }
+            ),
+        )
     } else if !receipt {
         (GateStatus::Hold, "no G4 counter receipt".to_string())
     } else if dm_sum == 0.0 || ei_sum == 0.0 {
         (
             GateStatus::Hold,
             format!("both DispatchMesh and ExecuteIndirect must be non-zero (DispatchMesh={dm_sum}, ExecuteIndirect={ei_sum})"),
+        )
+    } else if hw_max > 0.0 {
+        (
+            GateStatus::Hold,
+            format!("true API hardware-limit clamps only, logged and counted (hardware_limit_clamps={hw_max})"),
         )
     } else {
         (
@@ -1229,7 +1268,10 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
         status,
         detail,
         counts: BTreeMap::new(),
+        tag: None,
     };
+    g.put("hardware_limit_clamps", hw_max);
+    g.put("internal_caps", ic_max + if ic_marker { 1.0 } else { 0.0 });
     g.put("loops_stopped", ls_max);
     g.put("loop_abort", la_max);
     g.put("loop_limit_hit", llh_max);
@@ -1249,7 +1291,15 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
 fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, frames: u64) -> Gate {
     let mut fg = fg_off == Some(false);
     let mut marker_line = String::new();
-    for re in [&r.fg_enabled, &r.fg_env_gen, &r.fg_env_gen2, &r.post_rearm] {
+    let mut post_rearm_seen = false;
+    scan_marks(&r.post_rearm, combined, li, |line, _| {
+        post_rearm_seen = true;
+        fg = true;
+        if marker_line.is_empty() {
+            marker_line = snip(li.line(line));
+        }
+    });
+    for re in [&r.fg_enabled, &r.fg_env_gen, &r.fg_env_gen2] {
         scan_marks(re, combined, li, |line, _| {
             fg = true;
             if marker_line.is_empty() {
@@ -1299,6 +1349,11 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
         status,
         detail,
         counts: BTreeMap::new(),
+        tag: if status == GateStatus::Fail && fg_off == Some(true) && post_rearm_seen {
+            Some("FG-path")
+        } else {
+            None
+        },
     };
     g.put("fg_enabled", if fg { 1.0 } else { 0.0 });
     if let Some(n) = sdk {
@@ -1551,6 +1606,7 @@ fn held_receipt() -> Audit {
         status: GateStatus::Hold,
         detail: "log scanner failed to start; report this bug".to_string(),
         counts: BTreeMap::new(),
+        tag: None,
     };
     Audit {
         overall: Verdict::Hold,
@@ -1712,7 +1768,15 @@ pub fn audit(input: &Input) -> Audit {
     }
     let drop_found = !reasons.is_empty();
 
-    let g1 = gate_g1(r, &cold_counters, &cold_li, scope, input.cold_cache_wiped, &cold_readings);
+    let mut g1 = gate_g1(r, &cold_counters, &cold_li, scope, input.cold_cache_wiped, &cold_readings);
+    if cuts.shader_replacement {
+        g1.tag = Some(if g1.status == GateStatus::Fail { "G1a/G1b" } else { "G1b" });
+        if g1.status != GateStatus::Fail {
+            g1.status = GateStatus::Fail;
+            g1.detail = format!("G1b: mandatory replacement shaders used in place of translation; {}", g1.detail);
+        }
+        g1.put("shader_replacement_detected", 1.0);
+    }
     let g2 = gate_g2(r, &counters, &li, measured_from);
     let g3 = gate_g3(r, &measured, &m_li, input.frames, input.completed);
     let g4 = gate_g4(r, &combined, &li);
@@ -1753,6 +1817,7 @@ pub fn audit(input: &Input) -> Audit {
         status: pstatus,
         detail: pdetail,
         counts: BTreeMap::new(),
+        tag: None,
     };
     parity.put("readback_count", readbacks as f64);
     parity.put("readback_wrong", wrong as f64);
@@ -1824,7 +1889,7 @@ fn gate_json(g: &Gate) -> Value {
         m.insert(k.clone(), num_json(*v));
     }
     json!({
-        "status": g.status.as_str(),
+        "status": g.status_label(),
         "detail": g.detail,
         "counts": Value::Object(m),
     })
@@ -2562,6 +2627,23 @@ structures_mb=800.5\n";
     }
 
     #[test]
+    fn g4_v3_hardware_clamps_hold_but_internal_caps_fail() {
+        let m = format!("{MEASURED_OK}hardware_limit_clamps=2\n");
+        let a = audit(&base(COLD_OK, &m));
+        assert_eq!(a.g4.status, GateStatus::Hold, "detail was {}", a.g4.detail);
+        assert!(a.g4.detail.contains("hardware-limit clamps"), "{}", a.g4.detail);
+        assert_eq!(a.g4.counts["hardware_limit_clamps"], 2.0);
+        assert_eq!(a.to_json("d", "t", "COMPLETED")["gates"]["G4"]["status"], "HOLD");
+
+        for extra in ["internal_caps=1\n", "record_clamp_at=5000\n", "parts_for split\n"] {
+            let m = format!("{MEASURED_OK}{extra}");
+            let a = audit(&base(COLD_OK, &m));
+            assert_eq!(a.g4.status, GateStatus::Fail, "{extra}: {}", a.g4.detail);
+            assert!(a.g4.detail.contains("non-hardware internal cap"), "{extra}: {}", a.g4.detail);
+        }
+    }
+
+    #[test]
     fn g4_holds_when_a_mesh_sum_is_missing() {
         let m = MEASURED_OK.replace("DispatchMesh (X): 54000\n", "");
         let a = audit(&base(COLD_OK, &m));
@@ -2593,6 +2675,10 @@ structures_mb=800.5\n";
             let m = format!("{MEASURED_OK}{extra}");
             let a = audit(&base(COLD_OK, &m));
             assert_eq!(a.item5.status, GateStatus::Fail, "extra was {extra:?}");
+            if extra.starts_with("POST_REARM_GRACE") {
+                assert_eq!(a.item5.status_label(), "FAIL (FG-path)");
+                assert_eq!(a.to_json("d", "t", "COMPLETED")["gates"]["Item5"]["status"], "FAIL (FG-path)");
+            }
         }
         let mut inp = base(COLD_OK, MEASURED_OK);
         inp.frame_generation_off = Some(false);
@@ -3004,6 +3090,9 @@ host device: native 16-bit asked=false\n"
         assert_eq!(a.findings.len(), 1);
         assert_eq!(a.findings[0].what, "shortcut_or_override: shader replacement");
         assert!(a.parity.detail.contains("shader replacement detected"));
+        assert_eq!((a.g1.status, a.g1.status_label().as_str()), (GateStatus::Fail, "FAIL (G1b)"));
+        let j = a.to_json("d", "t", "COMPLETED");
+        assert_eq!(j["gates"]["G1"]["status"], "FAIL (G1b)");
 
         // As LarpRTX and ReVIve write it, once for each shader. A folder that is only read, or switched off, is none.
         let one = "INFO larp_gpu::shader_replace: shader replaced hash=\"381ef16494cc782d\" stage=\"compute\"\n";

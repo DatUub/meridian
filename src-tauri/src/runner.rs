@@ -57,6 +57,27 @@ impl Runner {
         Ok(Self { tool, job: Job::Fly(route) })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_linux_build(mut self, build: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let mut magic = [0; 4];
+        fs::File::open(build).and_then(|mut f| f.read_exact(&mut magic))
+            .map_err(|e| format!("Cannot inspect {}: {e}", build.display()))?;
+        if magic.starts_with(b"MZ") { return Ok(self); }
+        if magic != *b"\x7fELF" {
+            return Err("Select the PengVIn ELF binary directly for native Freecam.".into());
+        }
+        self.tool.exe.set_file_name("libmeridian_camera.so");
+        if !self.tool.exe.is_file() {
+            return Err(format!("Native Freecam plugin missing at {}", self.tool.exe.display()));
+        }
+        Ok(self)
+    }
+
+    fn native(&self) -> bool {
+        cfg!(target_os = "linux") && self.tool.exe.ends_with("libmeridian_camera.so")
+    }
+
     /// The track or route in words, for the Live Console.
     pub(crate) fn what_flies(&self) -> String {
         match &self.job {
@@ -73,13 +94,27 @@ impl Runner {
 }
 
 impl FlightBackend for Runner {
-    fn program(&self) -> &'static str { EXE }
+    fn program(&self) -> &'static str { if self.native() { "PengVIn native Freecam" } else { EXE } }
 
     fn tool(&self) -> &Tool { &self.tool }
 
     fn command(&self, plan: &freecam::Plan) -> tokio::process::Command {
         #[cfg(target_os = "linux")]
         {
+            if let Job::Fly(route) = &self.job {
+                if self.native() {
+                    let mut command = tokio::process::Command::new("python3");
+                    crate::appimage::as_host_async(&mut command);
+                    command.args(["-u", "-c", include_str!("native_flight.py")])
+                        .arg("--build").arg(&plan.build_exe).arg("--game").arg(&plan.game_exe)
+                        .arg("--route").arg(&route.file).arg("--plugin").arg(&self.tool.exe)
+                        .arg("--console").arg(plan.console.id())
+                        .arg("--out").arg(plan.runs_dir.join(OUT))
+                        .arg("--data").arg(plan.runs_dir.join(DATA))
+                        .arg("--cache").arg(&plan.cache_dir);
+                    return command;
+                }
+            }
             let to_wine = |p: &Path| {
                 let s = p.to_string_lossy();
                 if s.starts_with('/') {
@@ -140,7 +175,7 @@ impl FlightBackend for Runner {
     /// The runner starts the game with exactly this data folder and adds only `settings.ini` to it.
     fn prepare(&self, plan: &freecam::Plan) -> Result<(), String> {
         #[cfg(target_os = "linux")]
-        {
+        if !self.native() {
             use std::os::unix::fs::PermissionsExt;
             let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam.")?;
             for path in [&proton, &self.tool.exe] {
@@ -181,6 +216,7 @@ impl FlightBackend for Runner {
     }
 
     fn explain_exit(&self, exit: i32) -> Option<&'static str> {
+        if self.native() && exit != 0 { return Some("Native Freecam failed. Check the PengVIn launch log."); }
         if cfg!(target_os = "linux") && matches!(exit, 1 | 2) {
             return Some("Proton or the Freecam runner failed. Check the launch log above.");
         }
@@ -216,6 +252,10 @@ impl FlightBackend for Runner {
         summary["zones"] = json!(route.zones);
         // Flights are compared per track or route (`track_sha256`), so every finished one counts.
         summary["comparable"] = summary["complete"].clone();
+        if self.native() {
+            summary["backend"] = json!("pengvin-linux-native");
+            summary["comparable"] = json!(false);
+        }
     }
 }
 
@@ -255,6 +295,31 @@ mod tests {
 
     fn runner() -> Runner {
         Runner { tool: Tool { exe: PathBuf::from("D:/r/meridian-runner.exe"), version: None, verified: false }, job: Job::Fly(route("pier", 1)) }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_freecam_selects_elf_only_and_keeps_results_separate() {
+        let dir = build_repairs::ScratchFolder::new("native-flight").unwrap();
+        let build = dir.0.join("pengvin");
+        let make = || {
+            let mut r = runner();
+            r.tool.exe = dir.0.join(EXE);
+            r
+        };
+        fs::write(&build, b"MZ00").unwrap();
+        assert!(!make().for_linux_build(&build).unwrap().native());
+        fs::write(&build, b"#!/bin/sh").unwrap();
+        assert!(make().for_linux_build(&build).is_err());
+        fs::write(&build, b"\x7fELF").unwrap();
+        assert!(make().for_linux_build(&build).is_err());
+        fs::write(dir.0.join("libmeridian_camera.so"), b"fixture").unwrap();
+        let r = make().for_linux_build(&build).unwrap();
+        assert!(r.native());
+        let mut summary = json!({"complete":true});
+        r.describe(&mut summary);
+        assert_eq!(summary["comparable"], false);
+        assert_eq!(summary["backend"], "pengvin-linux-native");
     }
 
     fn landed(result: Value, exit: i32) -> Landed {

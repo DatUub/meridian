@@ -115,6 +115,8 @@ mod tests {
         assert!(!script.contains("$doraHook"));
         assert!(script.find("$DoraKitCompile = ") > script.find("function Get-Verified("));
         assert!(script.find("$DoraKitCompile = ") < script.find("# 1. This PC"));
+        assert!(script.contains("darner-native"));
+        assert!(script.contains("DARNER_NATIVE_DIR"));
     }
 
     #[test]

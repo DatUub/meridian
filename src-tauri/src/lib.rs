@@ -18,6 +18,7 @@ mod cli;
 mod console;
 mod family;
 mod fidelity;
+pub mod egui_bridge;
 mod flight_backend;
 mod flight_frames;
 #[cfg(any(not(windows), test))]
@@ -91,7 +92,6 @@ struct PreparedRun {
     item_id: Option<String>,
     name: String,
     kit_label: String,
-    pass_sequence: Option<String>,
     disk_guard_gb: f64,
     guard_roots: Vec<PathBuf>,
     guard_stop_root: PathBuf,
@@ -194,18 +194,18 @@ fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
 fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
     match id {
         "nova-blue" => Some(vec![
-            ("--accent-bright", "#22D3EE"),
-            ("--accent-2", "#2563EB"),
-            ("--accent-3", "#38BDF8"),
-            ("--cta-gradient", "linear-gradient(135deg, var(--accent), var(--accent-2))"),
-            ("--cta-text", "#04141B"),
+            ("--accent-bright", "#a7c1d4"),
+            ("--accent-2", "#8192b0"),
+            ("--accent-3", "#95b4c3"),
+            ("--cta-gradient", "linear-gradient(135deg, #6f93ae, #7f8fab)"),
+            ("--cta-text", "#dde3eb"),
         ]),
         "blue-pink" => Some(vec![
-            ("--accent-bright", "#F472B6"),
-            ("--accent-2", "#38BDF8"),
-            ("--accent-3", "#8B5CF6"),
-            ("--cta-gradient", "linear-gradient(135deg, var(--accent-2), var(--accent))"),
-            ("--cta-text", "#FFFFFF"),
+            ("--accent-bright", "#c9afc5"),
+            ("--accent-2", "#8fa4bd"),
+            ("--accent-3", "#a39bc4"),
+            ("--cta-gradient", "linear-gradient(135deg, #8fa4bd, #b28fac)"),
+            ("--cta-text", "#e6e1ea"),
         ]),
         _ => None,
     }
@@ -220,19 +220,19 @@ fn light_theme_seeds() -> [(&'static str, Value); 2] {
             "author": "Meridian",
             "mode": "light",
             "vars": {
-                "--bg-base": "#DDD1E0",
-                "--bg-panel": "#EFE7F1",
-                "--bg-sidebar": "#E8DDEB",
-                "--border-subtle": "#CBB8D0",
-                "--text": "#2C1F33",
-                "--muted": "#5E4B66",
-                "--dim": "#6C5975",
-                "--accent": "#A1328A",
-                "--accent-soft": "rgba(161, 50, 138, 0.15)",
-                "--accent-bright": "#84266F",
-                "--accent-2": "#7C4DBC",
-                "--accent-3": "#C2559F",
-                "--cta-text": "#FFFFFF"
+                "--bg-base": "#ddd6e0",
+                "--bg-panel": "#ede8f0",
+                "--bg-sidebar": "#e5dfe9",
+                "--border-subtle": "#c9bece",
+                "--text": "#2f2a34",
+                "--muted": "#5f5568",
+                "--dim": "#72677b",
+                "--accent": "#8a5f84",
+                "--accent-soft": "rgba(138, 95, 132, 0.16)",
+                "--accent-bright": "#714c6c",
+                "--accent-2": "#7d6fa0",
+                "--accent-3": "#a07f99",
+                "--cta-text": "#f6f3f8"
             }
         })),
         ("seafoam.json", json!({
@@ -241,19 +241,19 @@ fn light_theme_seeds() -> [(&'static str, Value); 2] {
             "author": "Meridian",
             "mode": "light",
             "vars": {
-                "--bg-base": "#C9DDDD",
-                "--bg-panel": "#E3EFEE",
-                "--bg-sidebar": "#D8E8E7",
-                "--border-subtle": "#AECACA",
-                "--text": "#14292C",
-                "--muted": "#3F5A5F",
-                "--dim": "#4C686D",
-                "--accent": "#0A6F78",
-                "--accent-soft": "rgba(10, 111, 120, 0.15)",
-                "--accent-bright": "#07575F",
-                "--accent-2": "#2B7FA8",
-                "--accent-3": "#2E9A80",
-                "--cta-text": "#FFFFFF"
+                "--bg-base": "#d3dedd",
+                "--bg-panel": "#e7efee",
+                "--bg-sidebar": "#dde8e7",
+                "--border-subtle": "#b7c8c7",
+                "--text": "#223033",
+                "--muted": "#42585c",
+                "--dim": "#566b6f",
+                "--accent": "#4f8085",
+                "--accent-soft": "rgba(79, 128, 133, 0.16)",
+                "--accent-bright": "#416a6e",
+                "--accent-2": "#5d829b",
+                "--accent-3": "#659688",
+                "--cta-text": "#f4f8f7"
             }
         })),
     ]
@@ -283,19 +283,19 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
             "name": "Dora",
             "author": "Meridian",
             "vars": {
-                "--bg-base": "#040B18",
-                "--bg-panel": "rgba(10, 14, 24, 0.58)",
-                "--bg-sidebar": "rgba(8, 11, 20, 0.65)",
-                "--border-subtle": "rgba(56, 189, 248, 0.14)",
-                "--accent": "#0EA5E9",
-                "--accent-soft": "rgba(14, 165, 233, 0.16)",
-                "--glow-1": "rgba(6, 182, 212, 0.22)",
-                "--glow-2": "rgba(37, 99, 235, 0.20)",
-                "--accent-bright": "#22D3EE",
-                "--accent-2": "#2563EB",
-                "--accent-3": "#38BDF8",
-                "--cta-gradient": "linear-gradient(135deg, var(--accent), var(--accent-2))",
-                "--cta-text": "#04141B"
+                "--bg-base": "#12171f",
+                "--bg-panel": "rgba(26, 32, 41, 0.84)",
+                "--bg-sidebar": "rgba(22, 27, 35, 0.90)",
+                "--border-subtle": "rgba(148, 163, 184, 0.20)",
+                "--accent": "#7fa4bf",
+                "--accent-soft": "rgba(127, 164, 191, 0.15)",
+                "--glow-1": "rgba(127, 164, 191, 0.10)",
+                "--glow-2": "rgba(129, 146, 176, 0.10)",
+                "--accent-bright": "#a7c1d4",
+                "--accent-2": "#8192b0",
+                "--accent-3": "#95b4c3",
+                "--cta-gradient": "linear-gradient(135deg, #6f93ae, #7f8fab)",
+                "--cta-text": "#dde3eb"
             }
         })),
         ("blue-pink.json", json!({
@@ -303,19 +303,19 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
             "name": "Luna",
             "author": "Meridian",
             "vars": {
-                "--bg-base": "#0D061B",
-                "--bg-panel": "rgba(10, 14, 24, 0.58)",
-                "--bg-sidebar": "rgba(8, 11, 20, 0.65)",
-                "--border-subtle": "rgba(236, 72, 153, 0.14)",
-                "--accent": "#EC4899",
-                "--accent-soft": "rgba(236, 72, 153, 0.16)",
-                "--glow-1": "rgba(56, 189, 248, 0.22)",
-                "--glow-2": "rgba(236, 72, 153, 0.20)",
-                "--accent-bright": "#F472B6",
-                "--accent-2": "#38BDF8",
-                "--accent-3": "#8B5CF6",
-                "--cta-gradient": "linear-gradient(135deg, var(--accent-2), var(--accent))",
-                "--cta-text": "#FFFFFF"
+                "--bg-base": "#17151f",
+                "--bg-panel": "rgba(33, 31, 42, 0.84)",
+                "--bg-sidebar": "rgba(26, 25, 35, 0.90)",
+                "--border-subtle": "rgba(180, 166, 195, 0.20)",
+                "--accent": "#b28fac",
+                "--accent-soft": "rgba(178, 143, 172, 0.15)",
+                "--glow-1": "rgba(143, 178, 172, 0.10)",
+                "--glow-2": "rgba(178, 143, 172, 0.10)",
+                "--accent-bright": "#c9afc5",
+                "--accent-2": "#8fa4bd",
+                "--accent-3": "#a39bc4",
+                "--cta-gradient": "linear-gradient(135deg, #8fa4bd, #b28fac)",
+                "--cta-text": "#e6e1ea"
             }
         })),
     ];
@@ -640,21 +640,104 @@ fn ensure_nvidia_heap(configured: Option<u32>, exe: &Path) -> Option<Value> {
     effective_nvidia_heap_mb(configured, true).map(|mb| nv_heap::ensure(exe, mb))
 }
 
+fn nvidia_heap_target(slug: &str) -> Option<(PathBuf, u32)> {
+    let st = read_state();
+    let project = active_project(&st);
+    let slug = slug.trim();
+    if slug.is_empty() { return None; }
+    let item = choose_run_item(project, Some(slug.to_string()), false).unwrap_or_else(|_| json!({"slug": slug}));
+    let exe = resolve_executable_path(project, &item, slug);
+    let wanted = effective_nvidia_heap_mb(resolve_build_config(project, &item, slug).nvidia_heap_mb, nvidia_gpu_detected())?;
+    if !nvidia_gpu_detected() || !Path::new(&exe).is_file() { return None; }
+    Some((PathBuf::from(exe), wanted))
+}
+
 /// What the page shows beside the heap setting of one build. Changes nothing.
 #[tauri::command]
 async fn nvidia_heap_state(slug: String) -> Value {
     tokio::task::spawn_blocking(move || {
-        let st = read_state();
-        let project = active_project(&st);
-        let slug = slug.trim();
-        let item = choose_run_item(project, Some(slug.to_string()), false).unwrap_or_else(|_| json!({"slug": slug}));
-        let exe = resolve_executable_path(project, &item, slug);
-        let wanted = effective_nvidia_heap_mb(resolve_build_config(project, &item, slug).nvidia_heap_mb, nvidia_gpu_detected());
-        match wanted {
-            Some(mb) if nvidia_gpu_detected() && Path::new(&exe).is_file() => nv_heap::status(Path::new(&exe), mb),
-            _ => Value::Null,
+        match nvidia_heap_target(&slug) {
+            Some((exe, mb)) => nv_heap::status(&exe, mb),
+            None => Value::Null,
         }
     }).await.unwrap_or(Value::Null)
+}
+
+#[cfg(windows)]
+fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<(), String> {
+    let arg_line = format!("heap set --exe {} --mb {}", crate::cli::quote_windows_arg(exe), mb);
+    let script = "try { $p = Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS -PassThru -Wait -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }";
+    let mut launcher = Command::new("powershell.exe");
+    no_window(&mut launcher)
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .env("MERIDIAN_ELEVATE_EXE", cli)
+        .env("MERIDIAN_ELEVATE_ARGS", &arg_line)
+        .env_remove("PSModulePath")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let output = launcher.output().map_err(|err| format!("Could not start the UAC prompt: {}", err))?;
+    if output.status.success() { return Ok(()); }
+    if output.status.code() == Some(1223) {
+        return Err("The Windows prompt was not accepted, so nothing was changed.".into());
+    }
+    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Err(if detail.is_empty() { "The elevated helper could not change the NVIDIA heap profile.".to_string() } else { detail })
+}
+
+fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
+    let Some((exe, mb)) = nvidia_heap_target(slug) else {
+        return Ok(json!({"ok": false, "message": "Select a built NVIDIA build before setting its heap profile."}));
+    };
+    let before = nv_heap::status(&exe, mb);
+    if before.get("state").and_then(Value::as_str) == Some("active") {
+        return Ok(json!({"ok": true, "heap": before, "message": format!("NVIDIA shader heap is already {} MB.", mb)}));
+    }
+    if session_user::is_admin() {
+        return match nv_heap::write_now(&exe, mb) {
+            Ok(()) => {
+                let after = nv_heap::status(&exe, mb);
+                let ok = after.get("state").and_then(Value::as_str) == Some("active");
+                Ok(json!({"ok": ok, "heap": after, "message": if ok { format!("NVIDIA shader heap set to {} MB.", mb) } else { format!("The driver kept the old value. {}", after.get("text").and_then(Value::as_str).unwrap_or("")) }}))
+            }
+            Err(message) => Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": format!("Could not set the NVIDIA shader heap: {}", message)})),
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        return Ok(json!({"ok": false, "heap": before, "message": "Setting the NVIDIA shader heap is only supported on Windows."}));
+    }
+    #[cfg(windows)]
+    {
+        let exe_text = display_path(&exe);
+        let cli = std::env::current_exe().ok()
+            .and_then(|path| path.parent().map(|dir| dir.join("meridian-cli.exe")))
+            .filter(|path| path.is_file())
+            .ok_or_else(|| "meridian-cli.exe was not found beside Meridian.exe, so the UAC prompt cannot be opened.".to_string())?;
+        if let Err(message) = run_elevated_heap_helper(&cli, &exe_text, mb) {
+            return Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": message}));
+        }
+        let after = nv_heap::status(&exe, mb);
+        let ok = after.get("state").and_then(Value::as_str) == Some("active");
+        Ok(json!({"ok": ok, "heap": after, "message": if ok { format!("NVIDIA shader heap set to {} MB.", mb) } else { "The elevation finished, but the driver did not keep the new heap value.".to_string() }}))
+    }
+}
+
+/// Applies the build's NVIDIA heap profile through UAC (or directly when already elevated), then reads it back.
+#[tauri::command]
+async fn apply_nvidia_heap(state: State<'_, AppState>, slug: String) -> Result<Value, String> {
+    let running = state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false)
+        || state.build_active.lock().map(|active| *active).unwrap_or(false)
+        || state.queue_running.lock().map(|queue| *queue).unwrap_or(false);
+    if running {
+        return Ok(json!({"ok": false, "message": "Wait for the current run, queue or build to finish before changing the NVIDIA heap profile."}));
+    }
+    app_diag_log(&format!("apply_nvidia_heap start slug={}", slug));
+    let answer = tokio::task::spawn_blocking(move || apply_nvidia_heap_blocking(&slug))
+        .await
+        .map_err(|err| format!("Could not set the NVIDIA heap profile: {}", err))??;
+    app_diag_log(&format!("apply_nvidia_heap end ok={}", answer.get("ok").and_then(Value::as_bool).unwrap_or(false)));
+    Ok(answer)
 }
 
 /// True when the machine has an NVIDIA GPU. Checked once per process: the standard
@@ -1919,6 +2002,10 @@ fn project_builds(project: &Value) -> Vec<Value> {
                 status = "NOT_BUILT";
                 status_class = "not-built";
             }
+        }
+        if status == "QUEUED" && Path::new(&exe_path).is_file() {
+            status = "LOCAL";
+            status_class = "local";
         }
         let heap = resolve_build_config(project, item, slug).nvidia_heap_mb;
         add_card(&mut seen, slug, name, &revision, &exe_path, status, status_class, true, qid, "", heap);
@@ -3425,54 +3512,6 @@ fn latest_live_gate(project: &Value) -> Value {
     best.map(|(_, value)| value).unwrap_or(Value::Null)
 }
 
-fn pass_sequence_from_run_summary(run_summary: &Value) -> Option<String> {
-    let mut ids: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut push_id = |text: &str| {
-        let id = text.trim();
-        if !id.is_empty() && seen.insert(id.to_string()) { ids.push(id.to_string()); }
-    };
-    if let Some(rows) = run_summary.get("passes").and_then(|v| v.as_array()) {
-        for row in rows {
-            push_id(row.as_str()
-                .or_else(|| row.get("pass").and_then(|v| v.as_str()))
-                .unwrap_or(""));
-        }
-    } else if let Some(map) = run_summary.get("passes").and_then(|v| v.as_object()) {
-        let mut rows: Vec<(&String, &Value)> = map.iter().collect();
-        rows.sort_by_key(|(_, row)| row.get("pass").and_then(|v| v.as_i64()).unwrap_or(i64::MAX));
-        for (key, row) in rows {
-            push_id(row.get("name").and_then(|v| v.as_str()).unwrap_or(key));
-        }
-    }
-    if ids.is_empty() { None } else { Some(ids.join(" -> ")) }
-}
-
-fn latest_run_summary_passes(project: &Value) -> Option<String> {
-    let roots = kit_roots(project);
-    let mut candidates: Vec<PathBuf> = roots.iter().map(|root| root.join("run_summary.json")).filter(|path| path.is_file()).collect();
-    for (base, _) in kit_run_folders(&roots) {
-        let Ok(entries) = fs::read_dir(&base) else { continue; };
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !dir.is_dir() { continue; }
-            let path = dir.join("run_summary.json");
-            if path.is_file() { candidates.push(path); }
-        }
-    }
-    let mut best: Option<(SystemTime, Option<String>)> = None;
-    for path in candidates {
-        let mtime = fs::metadata(&path).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-        let sequence = fs::read_to_string(&path).ok()
-            .and_then(|text| serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).ok())
-            .and_then(|summary| pass_sequence_from_run_summary(&summary));
-        if best.as_ref().map(|(time, _)| mtime > *time).unwrap_or(true) {
-            best = Some((mtime, sequence));
-        }
-    }
-    best.and_then(|(_, sequence)| sequence)
-}
-
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
     let kit_key = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
     let test_kit = kit_label(&kit_key);
@@ -3570,8 +3609,9 @@ fn live_elsewhere(run: &Value) -> Value {
         "state": match run["phase"].as_str() { Some("warmup") => "WARM-UP", _ if run["kind"] == "freecam" => "FREECAM", _ => "RUNNING" },
         "running": true,
         "elapsed": run["started_unix"].as_u64().map_or(0, |start| run_record::unix_now().saturating_sub(start)) as f64,
-        "scene": run["scene"].as_str().unwrap_or("-"), "retry": "", "frametime": "-", "draws": "-",
-        "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": "-",
+        "scene": run["scene"].as_str().unwrap_or("-"), "retry": run["retry"].as_str().unwrap_or(""),
+        "frametime": run["frametime"].as_str().unwrap_or("-"), "draws": run["draws"].as_str().unwrap_or("-"),
+        "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": run["vram"].as_str().unwrap_or("-"),
         "label": console.map_or("Another Meridian window".to_string(), |console| format!("{} {}", what, console.label())),
     })
 }
@@ -3642,7 +3682,7 @@ fn is_process_alive(pid: u32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
+fn live_status(state: &AppState) -> Value {
     if let Ok(mut guard) = state.job_pid.lock() {
         if let Some(pid) = *guard {
             // If process is gone, mark idle.
@@ -3668,19 +3708,19 @@ fn live_status(state: &State<'_, AppState>, project: &Value) -> Value {
             return live;
         }
     }
-    if let Some(run) = run_record::runs().elsewhere() { return live_elsewhere(&run); }
-    let mut live = json!({"state":"IDLE","running":false,"elapsed":0.0,"scene":"-","retry":"","frametime":"-","draws":"-","fps":"-","vram":"-","label":""});
-    if let Some(sequence) = latest_run_summary_passes(project) {
-        live["pass"] = json!(sequence);
-    }
-    live
+    shared_live_status()
+}
+
+/// A held run lock is the source of truth. Saved results never represent a live run.
+fn shared_live_status() -> Value {
+    run_record::runs().elsewhere().as_ref().map_or_else(idle_live, live_elsewhere)
 }
 
 #[tauri::command]
 fn load_project_state(state: State<'_, AppState>) -> Value {
     let st = read_state();
     let project = active_project(&st);
-    let mut loaded = full_state(project, &st, live_status(&state, project), "Ready");
+    let mut loaded = full_state(project, &st, live_status(&state), "Ready");
     if let Some(message) = st.get(LOAD_ERROR) { loaded[LOAD_ERROR] = message.clone(); }
     loaded
 }
@@ -3688,8 +3728,16 @@ fn load_project_state(state: State<'_, AppState>) -> Value {
 #[tauri::command]
 fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<Value, String> {
     let mut st = read_state();
+    let ok_msg = apply_project_settings(&mut st, &payload);
+    write_state(&st)?;
+    let project = active_project(&st);
+    let state_data = full_state(project, &st, live_status(&state), &ok_msg);
+    Ok(json!({"ok": true, "state": state_data, "message": ok_msg}))
+}
+
+fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
     let mut ok_msg = "Settings saved".to_string();
-    let idx = active_index(&st);
+    let idx = active_index(st);
     let mut theme_update: Option<String> = None;
     if let Some(obj) = payload.as_object() {
         for (key, value) in obj {
@@ -3734,10 +3782,7 @@ fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<V
     if let Some(theme) = theme_update {
         st["theme"] = json!(theme);
     }
-    write_state(&st)?;
-    let project = active_project(&st);
-    let state_data = full_state(project, &st, live_status(&state, project), &ok_msg);
-    Ok(json!({"ok": true, "state": state_data, "message": ok_msg}))
+    ok_msg
 }
 
 #[tauri::command]
@@ -3756,7 +3801,7 @@ fn save_build_settings(slug: String, payload: Value, state: State<'_, AppState>)
     let label = config.nvidia_heap_mb.map(|mb| format!("{} MB", mb)).unwrap_or_else(|| "Default".to_string());
     let msg = format!("Build settings saved for {}: NVIDIA heap {}", slug, label);
     let project = active_project(&st);
-    let state_data = full_state(project, &st, live_status(&state, project), &msg);
+    let state_data = full_state(project, &st, live_status(&state), &msg);
     Ok(json!({"ok": true, "state": state_data, "message": msg}))
 }
 
@@ -3773,7 +3818,7 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Telemetry enabled" } else { "Telemetry disabled" };
-    let state_data = full_state(project, &st, live_status(&state, project), message);
+    let state_data = full_state(project, &st, live_status(&state), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
 
@@ -3788,7 +3833,7 @@ fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, 
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Beta updates enabled" } else { "Beta updates disabled" };
-    let state_data = full_state(project, &st, live_status(&state, project), message);
+    let state_data = full_state(project, &st, live_status(&state), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
 
@@ -3799,7 +3844,7 @@ fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, S
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "AI assistants may start flights" } else { "AI assistants may not start flights" };
-    let state_data = full_state(project, &st, live_status(&state, project), message);
+    let state_data = full_state(project, &st, live_status(&state), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
 
@@ -3811,7 +3856,7 @@ fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
     let Some(Value::Object(paths)) = offer else {
         let message = "Your other projects have no paths that fit here. Choose the game and the build folder in Settings.".to_string();
         let active = active_project(&st);
-        let state_data = full_state(active, &st, live_status(&state, active), &message);
+        let state_data = full_state(active, &st, live_status(&state), &message);
         return Ok(json!({"ok": false, "state": state_data, "message": message}));
     };
     for (key, value) in paths {
@@ -3820,7 +3865,7 @@ fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
     write_state(&st)?;
     let message = "Took the game and build folder from your other project".to_string();
     let active = active_project(&st);
-    let state_data = full_state(active, &st, live_status(&state, active), &message);
+    let state_data = full_state(active, &st, live_status(&state), &message);
     Ok(json!({"ok": true, "state": state_data, "message": message}))
 }
 
@@ -3889,13 +3934,42 @@ fn normalize_build_entry(entry: &str) -> (String, String) {
     (url, reference)
 }
 
+/// Browser tags are sent separately from the URL; never reinterpret a tag as a
+/// second pasted build or as a moving HEAD/latest reference. Keep refs safe for
+/// the Windows kit's catalog and command-line argument handling.
+fn browser_build_entry(url: &str, tag: &str) -> Result<(String, String), String> {
+    let url = url.trim().trim_end_matches('/');
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url.chars().any(|c| c.is_whitespace() || matches!(c, ',' | '|' | '"' | '\\'))
+    {
+        return Err("Invalid repository URL.".to_string());
+    }
+    let valid = !tag.is_empty()
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '@'))
+        && !tag.contains("..")
+        && !tag.ends_with('.')
+        && tag.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+    if !valid {
+        return Err("This release tag cannot be safely passed to the build tools. Use an explicit commit instead.".to_string());
+    }
+    Ok((url.to_string(), format!("refs/tags/{}", tag)))
+}
+
 #[tauri::command]
-fn add_builds_batch(text: String) -> Result<Value, String> {
+fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> {
     let mut st = read_state();
-    let entries: Vec<String> = text.split(|c| c == '\n' || c == '\r' || c == ',')
-        .map(|s| s.trim().trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://") || s.starts_with("git@")))
-        .collect();
+    let entries: Vec<(String, String)> = if let Some(tag) = tag {
+        match browser_build_entry(&text, &tag) {
+            Ok(entry) => vec![entry],
+            Err(message) => return Ok(json!({"ok": false, "message": message})),
+        }
+    } else {
+        text.split(|c| c == '\n' || c == '\r' || c == ',')
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://") || s.starts_with("git@")))
+            .map(|entry| normalize_build_entry(&entry))
+            .collect()
+    };
     if entries.is_empty() {
         return Ok(json!({"ok": false, "message": "Paste at least one HTTPS Git or release URL."}));
     }
@@ -3904,19 +3978,17 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
         let idx = active_index(&st);
         let project = &mut st["projects"][idx];
         let kit = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
-        for entry in &entries {
-            let (url, reference) = normalize_build_entry(entry);
-            let slug = slug_from_url(&url, &reference);
+        for (url, reference) in &entries {
+            let slug = slug_from_url(url, reference);
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
-            if let Some(reason) = blocked_build_reason(&slug, &name, &url) {
+            if let Some(reason) = blocked_build_reason(&slug, &name, url) {
                 return Ok(json!({"ok": false, "message": reason}));
             }
         }
         if !project.get("run_queue").map(|v| v.is_array()).unwrap_or(false) {
             project["run_queue"] = json!([]);
         }
-        for entry in entries {
-            let (url, reference) = normalize_build_entry(&entry);
+        for (url, reference) in entries {
             let slug = slug_from_url(&url, &reference);
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
             let revision = if reference.is_empty() { "latest" } else { &reference };
@@ -3943,7 +4015,7 @@ fn add_builds_batch(text: String) -> Result<Value, String> {
     write_state(&st)?;
     let msg = format!("Added {} build source(s) to the queue", added);
     let active = active_project(&st);
-    let state_data = full_state(active, &st, idle_live(active), &msg);
+    let state_data = full_state(active, &st, shared_live_status(), &msg);
     Ok(json!({"ok": true, "added": added, "state": state_data, "message": msg}))
 }
 
@@ -4331,12 +4403,9 @@ fn remove_kit() -> Result<Value, String> {
     Ok(json!({"ok": true, "message": "Kit removed"}))
 }
 
-fn idle_live(project: &Value) -> Value {
-    let mut live = json!({"state":"IDLE","running":false,"elapsed":0.0,"fps":"-","vram":"-","label":""});
-    if let Some(sequence) = latest_run_summary_passes(project) {
-        live["pass"] = json!(sequence);
-    }
-    live
+fn idle_live() -> Value {
+    json!({"state":"IDLE","running":false,"elapsed":null,"scene":"-","retry":"",
+        "frametime":"-","draws":"-","fps":"-","vram":"-","label":""})
 }
 
 fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String {
@@ -5402,7 +5471,6 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let reset_paths = kit_permission_reset_paths(&root);
     Ok(PreparedRun {
         command, item_id, name, kit_label: kit_label(kit_raw),
-        pass_sequence: latest_run_summary_passes(&project),
         disk_guard_gb: project_disk_guard_gb(&project),
         guard_roots, guard_stop_root: root, reset_paths,
         configured_heap_mb, target_slug,
@@ -5626,7 +5694,8 @@ fn record_failed_kit_run(project: &mut Value, slug: &str, reason: &str, folder: 
 fn note_progress(record: &RunRecord, status: &Mutex<Value>) {
     let live = status.lock().map(|live| live.clone()).unwrap_or(Value::Null);
     let scene = live["scene"].as_str().filter(|scene| !scene.is_empty() && *scene != "-");
-    record.set(json!({"scene": scene, "live_fps": live["fps"].as_str().and_then(|fps| fps.trim().parse::<f64>().ok())}));
+    record.set(json!({"scene": scene, "retry": live["retry"], "frametime": live["frametime"],
+        "draws": live["draws"], "vram": live["vram"], "live_fps": live["fps"].as_str().and_then(|fps| fps.trim().parse::<f64>().ok())}));
     if scene.is_some() { record.set(json!({"phase": "measured"})); }
     record.save();
 }
@@ -6114,14 +6183,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             let retry_prepared = prepare_run_for_opts(Some(slug), false, Some(2048), retry_console);
             match retry_prepared {
                 Ok(mut retry_prepared) => {
-                    let mut status_value = json!({
+                    let status_value = json!({
                         "state": "RUNNING", "running": true, "elapsed": 0.0,
                         "scene": "-", "retry": "", "frametime": "-", "draws": "-",
                         "fps": "-", "vram": "-", "label": retry_prepared.kit_label
                     });
-                    if let Some(sequence) = retry_prepared.pass_sequence.as_ref() {
-                        status_value["pass"] = json!(sequence);
-                    }
                     if let Ok(mut status) = ctx.job_status.lock() { *status = status_value; }
                     if let Ok(mut started) = ctx.started_at.lock() { *started = Some(Instant::now()); }
                     for note in retry_prepared.pre_run_notes.iter() {
@@ -6309,15 +6375,12 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         }
         let Some((next_child, next_prepared)) = next else { break; };
         if let Ok(mut started) = ctx.started_at.lock() { *started = Some(Instant::now()); }
-        let mut status_value = json!({
+        let status_value = json!({
             "state": "RUNNING", "running": true,
             "elapsed": 0.0,
             "scene": "-", "retry": "", "frametime": "-", "draws": "-",
             "fps": "-", "vram": "-", "label": next_prepared.kit_label
         });
-        if let Some(sequence) = next_prepared.pass_sequence.as_ref() {
-            status_value["pass"] = json!(sequence);
-        }
         if let Ok(mut status) = ctx.job_status.lock() { *status = status_value; }
         child = next_child;
         prepared = next_prepared;
@@ -6532,15 +6595,12 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         }
     };
     if let Ok(mut started) = state.started_at.lock() { *started = Some(Instant::now()); }
-    let mut status_value = json!({
+    let status_value = json!({
         "state": "RUNNING", "running": true,
         "elapsed": 0.0,
         "scene": "-", "retry": "", "frametime": "-", "draws": "-",
         "fps": "-", "vram": "-", "label": prepared.kit_label
     });
-    if let Some(sequence) = prepared.pass_sequence.as_ref() {
-        status_value["pass"] = json!(sequence);
-    }
     if let Ok(mut status) = state.job_status.lock() { *status = status_value.clone(); }
     let ctx = RunContext {
         sink: Arc::new(app.clone()),
@@ -6747,31 +6807,12 @@ async fn kill_tree(pid: u32) {
 
 #[tauri::command]
 async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
-    if let Some(run) = run_record::runs().elsewhere() {
-        // A build does not look for the cancel file.
-        return Ok(match run["run_id"].as_str().filter(|_| run["kind"] == "freecam" || run["kind"] == "kit") {
-            Some(id) => match run_record::runs().request_cancel(id) {
-                Ok(()) => json!({"ok": true, "message": "Abort requested"}),
-                Err(err) => json!({"ok": false, "message": format!("Could not ask the other run to stop: {}", err)}),
-            },
-            None => json!({"ok": false, "message": "This was not started in this window, and Abort cannot reach it now. Stop it where it was started."}),
-        });
-    }
-    if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
-    if let Ok(mut q) = state.queue_running.lock() { *q = false; }
-    let pids = [state.job_pid.lock().ok().and_then(|g| *g), state.build_pid.lock().ok().and_then(|g| *g)];
-    for pid in pids.into_iter().flatten() { kill_tree(pid).await; }
-    if let Ok(mut guard) = state.job_pid.lock() { *guard = None; }
-    if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
-    if let Ok(mut started) = state.started_at.lock() { *started = None; }
-    Ok(json!({"ok": true, "message": "Abort requested"}))
+    freecam_run::abort_flight(&state).await
 }
 
 #[tauri::command]
 fn get_live_status(state: State<'_, AppState>) -> Value {
-    let st = read_state();
-    let project = active_project(&st);
-    live_status(&state, project)
+    live_status(&state)
 }
 
 #[tauri::command]
@@ -6788,7 +6829,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     if queue_has_build(&queue, &project, &slug, &kit) {
         let msg = "Build already in queue".to_string();
         let active = active_project(&st);
-        let state_data = full_state(active, &st, idle_live(active), &msg);
+        let state_data = full_state(active, &st, shared_live_status(), &msg);
         return Ok(json!({"ok": true, "state": state_data, "message": msg}));
     }
     let cards = project_builds(&project);
@@ -6825,7 +6866,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     write_state(&st)?;
     let msg = format!("Queued {}", name);
     let active = active_project(&st);
-    let state_data = full_state(active, &st, idle_live(active), &msg);
+    let state_data = full_state(active, &st, shared_live_status(), &msg);
     Ok(json!({"ok": true, "state": state_data, "message": msg}))
 }
 
@@ -6905,7 +6946,7 @@ fn setup_build_command(script_path: &Path, cwd: &Path, work_dir: &Path, slug: &s
     cmd
 }
 
-async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -> (i32, String) {
+async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child: tokio::process::Child) -> (i32, String) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let log = Arc::new(Mutex::new(String::new()));
@@ -6918,7 +6959,7 @@ async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -
             let mut reader = BufReader::new(out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(mut g) = log_out.lock() { g.push_str(&line); g.push('\n'); }
-                let _ = app_out.emit("run:log", json!({"stream":"stdout","line":line}));
+                app_out.send("run:log", json!({"stream":"stdout","line":line}));
             }
         }));
     }
@@ -6930,7 +6971,7 @@ async fn monitor_setup_child(app: AppHandle, mut child: tokio::process::Child) -
             let mut reader = BufReader::new(err_out).lines();
             while let Ok(Some(line)) = reader.next_line().await {
                 if let Ok(mut g) = log_err.lock() { g.push_str(&line); g.push('\n'); }
-                let _ = app_err.emit("run:log", json!({"stream":"stderr","line":line}));
+                app_err.send("run:log", json!({"stream":"stderr","line":line}));
             }
         }));
     }
@@ -6948,6 +6989,10 @@ async fn build_selected_build(app: AppHandle, state: State<'_, AppState>, slug: 
 
 /// `refresh`: the run waiting for this Build, see `start_setup_refresh`.
 async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, refresh: Option<SetupRefresh>) -> Result<Value, String> {
+    start_build_with_sink(Arc::new(app.clone()), state, slug, refresh.map(|r| (app, r)), None).await
+}
+
+async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &AppState, slug: String, refresh: Option<(AppHandle, SetupRefresh)>, completion: Option<tokio::sync::oneshot::Sender<Result<(), String>>>) -> Result<Value, String> {
     let slug = slug.trim().to_string();
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
@@ -6989,7 +7034,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }
         let build = build_files::BuildFiles::open(&work_dir, &slug);
         let family = if kit_runner::is_larp(&build, &source) { "larp" } else { "victory" };
-        let git_ref = refresh.as_ref().map(|r| &r.version).unwrap_or(&revision);
+        let git_ref = refresh.as_ref().map(|(_, r)| &r.version).unwrap_or(&revision);
         let mut cmd = tokio::process::Command::new("python3");
         #[cfg(target_os = "linux")]
         crate::appimage::as_host_async(&mut cmd);
@@ -7064,7 +7109,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
                     Err(err) => { let _ = fs::remove_dir_all(&stage); return Ok(json!({"ok": false, "message": format!("Could not read staged setup.ps1: {}", err)})); }
                 }
             } else {
-                let _ = app.emit("run:log", json!({"stream":"stderr","line":"WARNING: victory-only kit needs larp setup, but bundled assets were not found; trying kit setup.ps1 directly."}));
+                app.send("run:log", json!({"stream":"stderr","line":"WARNING: victory-only kit needs larp setup, but bundled assets were not found; trying kit setup.ps1 directly."}));
             }
         }
         let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
@@ -7078,7 +7123,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             }
         };
         if let Err(err) = build_repairs::add_release_source(&build, &source) {
-            let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Could not use the source from the latest release: {err}")}));
+            app.send("run:log", json!({"stream":"stderr","line": format!("Could not use the source from the latest release: {err}")}));
         }
         build_repairs::add_texture_tables(&build);
         let safe_slug: String = slug.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
@@ -7089,7 +7134,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }
         let queue_path = std::env::temp_dir().join(format!("dora-build-{}-{}.queue", safe_slug, next_id()));
         let _ = fs::remove_file(&queue_path);
-        let ref_text = if let Some(refresh) = &refresh { refresh.version.clone() } else if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
+        let ref_text = if let Some((_, refresh)) = &refresh { refresh.version.clone() } else if revision.is_empty() || revision.eq_ignore_ascii_case("latest") || revision.eq_ignore_ascii_case("HEAD") { String::new() } else { revision.clone() };
         let setup_cwd = effective_root.join("scripts");
         let cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
         (cmd, script_path, stage_cleanup, queue_path, setup_cwd, ref_text)
@@ -7103,7 +7148,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
         }
     };
     if let Ok(mut active) = state.build_active.lock() { *active = true; }
-    if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
+    if completion.is_none() { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let build_active = state.build_active.clone();
     let build_pid = state.build_pid.clone();
     let abort_flag = state.abort_flag.clone();
@@ -7122,8 +7167,8 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
     let app_task = app.clone();
     let name_task = name.clone();
     let slug_task = slug.clone();
-    let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Building {} (PID {})...", name, pid.unwrap_or(0))}));
-    let _ = app.emit("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
+    app.send("run:log", json!({"stream":"stdout","line": format!("Building {} (PID {})...", name, pid.unwrap_or(0))}));
+    app.send("run:status", json!({"state":"BUILDING","event":"BUILD_STARTED","slug":slug,"name":name}));
     let work_task = work_dir.clone();
     let root_task = root.clone();
     let cwd_task = setup_cwd.clone();
@@ -7146,7 +7191,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
                 Some((None, "Added the texture tables this source leaves out from another build. Building again..."))
             } else { None };
             if let Some((variable, note)) = retry {
-                let _ = app_task.emit("run:log", json!({"stream":"stderr","line":note}));
+                app_task.send("run:log", json!({"stream":"stderr","line":note}));
                 let _ = fs::remove_file(&queue_path_task);
                 let mut again = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, variable);
                 match again.spawn() {
@@ -7155,7 +7200,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
                         code = monitor_setup_child(app_task.clone(), child).await.0;
                     }
                     Err(err) => {
-                        let _ = app_task.emit("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
+                        app_task.send("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
                     }
                 }
             }
@@ -7170,7 +7215,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
                 ("the kit's builds folder", root_task.join("builds")),
             ]) {
                 let line = format!("Could not write runner.json: {}", message);
-                let _ = app_task.emit("run:log", json!({"stream":"stderr","line":line}));
+                app_task.send("run:log", json!({"stream":"stderr","line":line}));
                 Some(line)
             } else { None };
             // Setup has just written the build's record.
@@ -7196,7 +7241,7 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             ];
             for (what, result) in extras {
                 if let Err(err) = result {
-                    let _ = app_task.emit("run:log", json!({"stream":"stderr","line": format!("Could not add {what}: {err}")}));
+                    app_task.send("run:log", json!({"stream":"stderr","line": format!("Could not add {what}: {err}")}));
                 }
             }
         }
@@ -7214,28 +7259,31 @@ async fn start_build(app: AppHandle, state: &State<'_, AppState>, slug: String, 
             format!("Build failed (exit {}): {}", code, name_task)
         };
         record.finish(if ok { "completed" } else if cancelled { "cancelled" } else { "failed" }, if ok { "" } else { &message });
-        let _ = app_task.emit("run:log", json!({"stream": if ok { "stdout" } else { "stderr" }, "line": message}));
-        let _ = app_task.emit("run:status", json!({
+        app_task.send("run:log", json!({"stream": if ok { "stdout" } else { "stderr" }, "line": message}));
+        app_task.send("run:status", json!({
             "state":"BUILD_FINISHED","event":"BUILD_FINISHED","slug":slug_task,"name":name_task,
             "ok":ok,"code":code,"detail":message
         }));
         if let Ok(mut status) = job_status.lock() { *status = json!({}); }
         if let Ok(mut started) = started_at.lock() { *started = None; }
         if let Ok(mut active) = build_active.lock() { *active = false; }
-        let Some(refresh) = refresh else { return; };
+        if let Some(done) = completion {
+            let _ = done.send(if ok { Ok(()) } else { Err(message.clone()) });
+        }
+        let Some((handle, refresh)) = refresh else { return; };
         if !ok && !refresh.info_path.is_file() {
             // Setup removes the build-info of a build that failed; the installed one still works.
             let _ = fs::write(&refresh.info_path, &refresh.info_text);
         }
         if cancelled {
-            let _ = app_task.emit("run:log", json!({"stream":"stderr","line": "Run cancelled with its Build."}));
+            app_task.send("run:log", json!({"stream":"stderr","line": "Run cancelled with its Build."}));
             return;
         }
         if !ok {
-            let _ = app_task.emit("run:log", json!({"stream":"stderr","line":
+            app_task.send("run:log", json!({"stream":"stderr","line":
                 "The setup could not be updated (see the Build output above). Running with the setup it has."}));
         }
-        spawn_run_after_build(app_task.clone(), refresh.run_slug, refresh.queue_mode).await;
+        spawn_run_after_build(handle, refresh.run_slug, refresh.queue_mode).await;
     });
     Ok(json!({"ok": true, "message": format!("Building {}: watch Live Console for progress.", name)}))
 }
@@ -7336,7 +7384,7 @@ fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Valu
     write_state(&st)?;
     let msg = format!("Background image set: {}", dest.display());
     let project = active_project(&st);
-    let state_data = full_state(project, &st, live_status(&state, project), &msg);
+    let state_data = full_state(project, &st, live_status(&state), &msg);
     Ok(json!({"ok": true, "state": state_data, "message": msg}))
 }
 
@@ -7348,7 +7396,7 @@ fn clear_background_image(state: State<'_, AppState>) -> Result<Value, String> {
     write_state(&st)?;
     let msg = "Background image cleared".to_string();
     let project = active_project(&st);
-    let state_data = full_state(project, &st, live_status(&state, project), &msg);
+    let state_data = full_state(project, &st, live_status(&state), &msg);
     Ok(json!({"ok": true, "state": state_data, "message": msg}))
 }
 
@@ -7428,7 +7476,23 @@ async fn capture_readiness() -> Value {
     }
 }
 
+/// Appends one line to the small diagnostic log the app writes for crash reports.
+fn app_diag_log(message: &str) {
+    let dir = app_data_dir();
+    let _ = fs::create_dir_all(&dir);
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(dir.join("meridian-app.log")) {
+        use std::io::Write;
+        let _ = writeln!(file, "{} pid={} {}", stamp, std::process::id(), message);
+    }
+}
+
 pub fn run() {
+    std::panic::set_hook(Box::new(|info| {
+        let trace = std::backtrace::Backtrace::force_capture();
+        app_diag_log(&format!("PANIC: {}\n{}", info, trace));
+    }));
+    app_diag_log(&format!("start version={}", env!("CARGO_PKG_VERSION")));
     // With NVIDIA's driver, WebKitGTK can show an empty window when it draws through DMA-BUF.
     #[cfg(target_os = "linux")]
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() && Path::new("/proc/driver/nvidia/version").exists() {
@@ -7464,6 +7528,11 @@ pub fn run() {
             }
             Ok(())
         })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => app_diag_log(&format!("window {} close requested", window.label())),
+            tauri::WindowEvent::Destroyed => app_diag_log(&format!("window {} destroyed", window.label())),
+            _ => {}
+        })
         .invoke_handler(tauri::generate_handler![
             pc_spec,
             capture_readiness,
@@ -7480,6 +7549,7 @@ pub fn run() {
             save_project_settings,
             save_build_settings,
             nvidia_heap_state,
+            apply_nvidia_heap,
             reuse_saved_paths,
             get_telemetry_enabled,
             set_telemetry_enabled,
@@ -7522,8 +7592,13 @@ pub fn run() {
             updater::check_for_app_update,
             updater::install_app_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Meridian");
+        .build(tauri::generate_context!())
+        .expect("error while building Meridian")
+        .run(|_app, event| match event {
+            tauri::RunEvent::ExitRequested { .. } => app_diag_log("run exit requested"),
+            tauri::RunEvent::Exit => app_diag_log("run exit"),
+            _ => {}
+        });
 }
 
 #[cfg(test)]
@@ -7553,8 +7628,8 @@ mod tests {
         let themes: Vec<Value> = light_theme_seeds().into_iter().map(|(_, v)| v).collect();
         let orchid = json!({"theme": "orchid", "projects": [{"theme": "orchid"}]});
         let seafoam = json!({"theme": "seafoam", "projects": [{"theme": "seafoam"}]});
-        assert_eq!(startup_window_color(&orchid, &themes), Some(tauri::window::Color(0xDD, 0xD1, 0xE0, 255)));
-        assert_eq!(startup_window_color(&seafoam, &themes), Some(tauri::window::Color(0xC9, 0xDD, 0xDD, 255)));
+        assert_eq!(startup_window_color(&orchid, &themes), Some(tauri::window::Color(0xDD, 0xD6, 0xE0, 255)));
+        assert_eq!(startup_window_color(&seafoam, &themes), Some(tauri::window::Color(0xD3, 0xDE, 0xDD, 255)));
         assert_eq!(parse_hex_color("invalid"), None);
     }
 
@@ -10050,5 +10125,20 @@ exit 0
         ).unwrap();
         assert_eq!(linux_config_str(kit, "game_exe").as_deref(), Some(game.to_string_lossy().as_ref()));
         assert_eq!(linux_game_path_problem("", kit), None);
+    }
+
+    #[test]
+    fn browser_build_ref_pins_the_exact_tag_not_a_branch_or_latest() {
+        let url = "https://git.gtahub.st/example/build.git";
+        for tag in ["v1.2.3", "release/v2.0", "latest", "HEAD", "v1.0+build.1", "v1@2"] {
+            assert_eq!(browser_build_entry(url, tag).unwrap(),
+                (url.to_string(), format!("refs/tags/{}", tag)));
+        }
+        for tag in ["", "v1,https://example.test/extra", "a|b", "a b", "../v1", "a//b", "a.lock", "a\"b"] {
+            assert!(browser_build_entry(url, tag).is_err(), "unsafe tag: {tag}");
+        }
+        assert!(browser_build_entry("https://example.test/one,https://example.test/two", "v1").is_err());
+        assert_eq!(normalize_build_entry(url), (url.to_string(), String::new()));
+        assert_eq!(normalize_build_entry(&format!("{url}@v1")), (url.to_string(), "v1".to_string()));
     }
 }

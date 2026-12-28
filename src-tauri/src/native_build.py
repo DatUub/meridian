@@ -10,6 +10,12 @@ import tempfile
 base, slug, url, ref, family, name = sys.argv[1:]
 if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
     sys.exit("Invalid build id")
+# The Radicle explorer page is HTML. Clone from the seed's Git endpoint.
+pengvin_id = "z2K8fticzSEZb5PF9YDFk2GHY3V3b"
+if url.rstrip("/").replace("%3A", ":").replace("%3a", ":") == (
+    "https://radicle.network/nodes/oak.radicle.garden/rad:" + pengvin_id
+):
+    url = f"https://oak.radicle.garden/{pengvin_id}.git"
 if not url.startswith(("https://", "git@", "ssh://")):
     sys.exit("Select a Git repository URL to build on Linux.")
 base = Path(base).resolve()
@@ -26,7 +32,9 @@ if ref and ref.lower() not in ("latest", "head"):
 commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 subprocess.run(["git", "submodule", "update", "--init", "--recursive"], check=True)
 bins = {}
-with subprocess.Popen(["cargo", "build", "--release", "--target-dir", str(checkout / "target"),
+# PengVIn is a workspace with multiple tools and plugins. Build just the runtime.
+package = ["--locked", "-p", "pengvin"] if url == f"https://oak.radicle.garden/{pengvin_id}.git" else []
+with subprocess.Popen(["cargo", "build", "--release", *package, "--target-dir", str(checkout / "target"),
                        "--message-format=json-render-diagnostics"], stdout=subprocess.PIPE, text=True) as proc:
     for line in proc.stdout:
         msg = json.loads(line)

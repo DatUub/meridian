@@ -48,7 +48,16 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
     tiles.push(tile("Fidelity", if fidelity.is_null() { "not counted".into() } else { format!("{} of {}", fidelity["score"], fidelity["start"]) }));
 
     let mut checks = Vec::new();
-    let row = |name: &str, status: &str, detail: &str| format!("<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>", escape(name), escape(&status.to_lowercase()), escape(status), escape(detail));
+    let row = |name: &str, status: &str, detail: &str| {
+        let base = crate::receipt::gate_status_base(status);
+        let class = match base {
+            crate::receipt::GateBase::Pass => "pass",
+            crate::receipt::GateBase::Fail => "fail",
+            crate::receipt::GateBase::Hold => "hold",
+            _ => "",
+        };
+        format!("<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>", escape(name), class, escape(&crate::receipt::gate_status_label(status)), escape(detail))
+    };
     let part = |value: &Value, key: &str| value[key].as_str().unwrap_or("").to_string();
     let check = &flight["check"];
     if check["parity"].is_object() { checks.push(row("Console settings", &part(&check["parity"], "status"), &part(&check["parity"], "detail"))); }

@@ -98,7 +98,7 @@ jobs:
             librsvg2-dev patchelf file xdg-utils xvfb xauth imagemagick x11-utils dbus-x11
 
       - name: Test the AppImage's environment
-        run: cargo test --locked -p meridian --lib -- appimage
+        run: cargo test --locked -p meridian --lib -- appimage native_freecam
 
       - name: Build
         env:

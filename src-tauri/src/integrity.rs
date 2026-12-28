@@ -1,4 +1,5 @@
-//! Offline receipt verification for the locked v2 gate rubric (G0-G6).
+//! Offline receipt verification for the v3 gate rubric (G0-G6), including the
+//! G1a/G1b, G4 hardware-limit and G5 FG-path labels and G6 entry-point record.
 //!
 //! `meridian-audit` checks the receipt files a flight left behind. It does not start a flight
 //! and does not assume a gate passed when the receipt holds no evidence for it.
@@ -30,7 +31,7 @@ const KIT_GATES: [&str; 5] = ["G1", "G2", "G3", "G4", "Item5"];
 
 const GATES: [(&str, &str); 7] = [
     ("G0", "Provenance & Compliance"),
-    ("G1", "Pipelines"),
+    ("G1", "Pipelines (G1a Waits / G1b Translation Purity)"),
     ("G2", "RT Geometry"),
     ("G3", "Present Sync"),
     ("G4", "Loops & Mesh"),
@@ -62,27 +63,34 @@ pub struct GateResult {
     pub status: GateStatus,
     pub detail: String,
     pub counts: BTreeMap<String, Value>,
+    /// Which entry point was scored (v3 G6: fresh launcher, CLI binary or README preset).
+    pub entry_point: Option<String>,
 }
 
 impl GateResult {
     fn pass(detail: impl Into<String>) -> Self {
-        Self { status: GateStatus::Pass, detail: detail.into(), counts: BTreeMap::new() }
+        Self { status: GateStatus::Pass, detail: detail.into(), counts: BTreeMap::new(), entry_point: None }
     }
 
     fn fail(detail: impl Into<String>) -> Self {
-        Self { status: GateStatus::Fail, detail: detail.into(), counts: BTreeMap::new() }
+        Self { status: GateStatus::Fail, detail: detail.into(), counts: BTreeMap::new(), entry_point: None }
     }
 
     fn hold(detail: impl Into<String>) -> Self {
-        Self { status: GateStatus::Hold, detail: detail.into(), counts: BTreeMap::new() }
+        Self { status: GateStatus::Hold, detail: detail.into(), counts: BTreeMap::new(), entry_point: None }
     }
 
     fn na_card(detail: impl Into<String>) -> Self {
-        Self { status: GateStatus::NaCard, detail: detail.into(), counts: BTreeMap::new() }
+        Self { status: GateStatus::NaCard, detail: detail.into(), counts: BTreeMap::new(), entry_point: None }
     }
 
     fn with_counts(mut self, counts: BTreeMap<String, Value>) -> Self {
         self.counts = counts;
+        self
+    }
+
+    fn with_entry_point(mut self, entry_point: Option<String>) -> Self {
+        self.entry_point = entry_point;
         self
     }
 }
@@ -142,6 +150,11 @@ impl AuditReport {
                 entry.insert("detail".into(), json!(gate.detail));
                 if !gate.counts.is_empty() {
                     entry.insert("counts".into(), json!(gate.counts));
+                }
+                if let Some(entry_point) = &gate.entry_point {
+                    entry.insert("entry_point".into(), json!(entry_point));
+                } else if id == "G6" {
+                    entry.insert("entry_point".into(), json!("not recorded"));
                 }
                 gates.insert(id.to_string(), Value::Object(entry));
             }
@@ -292,6 +305,8 @@ pub struct KitReport {
     pub warnings: Vec<String>,
     /// For each pass with a native 16-bit finding: `native_16` from its game log, `None` when no log says it.
     pub native_16: BTreeMap<String, Option<bool>>,
+    /// The entry point scored for v3 G6, when the receipt set records it.
+    pub entry_point: Option<String>,
 }
 
 impl KitReport {
@@ -318,12 +333,14 @@ impl KitReport {
             "holds": self.holds,
             "warnings": self.warnings,
             "native_16": self.native_16,
+            "entry_point": self.entry_point.clone().unwrap_or_else(|| "not recorded".to_string()),
         })
     }
 
     pub fn human_summary(&self) -> String {
         let mut out = format!("meridian-audit: {} (kit)\nsummary: {}\n", self.verdict, self.summary_line());
         out.push_str(&format!("recorded overall: {}\n", self.recorded_overall.as_deref().unwrap_or("not recorded")));
+        out.push_str(&format!("entry point: {}\n", self.entry_point.as_deref().unwrap_or("not recorded")));
         for (id, gate) in &self.gates {
             let text = |key: &str| gate[key].as_str().unwrap_or("not recorded").to_string();
             out.push_str(&format!("  {id:<7} {:<8} {}\n", text("status"), text("detail")));
@@ -363,6 +380,7 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
     report.recorded_overall = text_at(&gate_receipt, &["overall"]).map(str::to_string);
     report.console = text_at(&fair, &["console"]).map(str::to_string);
     report.console_values_held = receipt::console_values_held(&gate_receipt, &fair);
+    report.entry_point = entry_point_of(&[&gate_receipt, &fair]);
     report.native_16 = settle_native_16(&mut gate_receipt, &mut fair, fair_path);
 
     // The kit writes the same findings into both files. One that is only in one of them counts too.
@@ -377,13 +395,15 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
 
     receipt::apply_parity(&mut gate_receipt, &fair);
     report.gates = gate_receipt["gates"].as_object().cloned().unwrap_or_default();
-    let recorded = report.gates.get("Parity").and_then(|gate| text_at(gate, &["status"])).unwrap_or("").to_ascii_uppercase();
+    let recorded_raw = report.gates.get("Parity").and_then(|gate| text_at(gate, &["status"])).unwrap_or("");
+    let recorded = receipt::gate_status_base(recorded_raw);
     let parity = if !findings.is_empty() {
-        (recorded != "FAIL").then(|| ("FAIL", findings.join("; ")))
+        (recorded != receipt::GateBase::Fail).then(|| ("FAIL", findings.join("; ")))
     } else if !parity_holds.is_empty() {
-        matches!(recorded.as_str(), "" | "PASS").then(|| ("HOLD", parity_holds.join("; ")))
+        matches!(recorded, receipt::GateBase::Unknown | receipt::GateBase::Pass)
+            .then(|| ("HOLD", parity_holds.join("; ")))
     } else {
-        recorded.is_empty().then(|| ("PASS", "console values held, no shortcut found".to_string()))
+        (recorded == receipt::GateBase::Unknown).then(|| ("PASS", "console values held, no shortcut found".to_string()))
     };
     if let Some((status, detail)) = parity {
         report.gates.insert("Parity".to_string(), json!({"status": status, "detail": detail}));
@@ -394,12 +414,13 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
     }
     for (id, gate) in &report.gates {
         let detail = text_at(gate, &["detail"]).unwrap_or("no detail recorded");
-        match text_at(gate, &["status"]).unwrap_or("").to_ascii_uppercase().as_str() {
-            "PASS" => {}
-            "FAIL" | "REJECT" if id == "Parity" && !findings.is_empty() => {
+        let raw_status = text_at(gate, &["status"]).unwrap_or("");
+        match receipt::gate_status_base(raw_status) {
+            receipt::GateBase::Pass => {}
+            receipt::GateBase::Fail if id == "Parity" && !findings.is_empty() => {
                 report.reasons.extend(findings.iter().map(|finding| format!("Parity: {finding}")));
             }
-            "FAIL" | "REJECT" => report.reasons.push(format!("{id}: {detail}")),
+            receipt::GateBase::Fail => report.reasons.push(format!("{id}: {detail}")),
             _ => report.holds.push(format!("{id}: {detail}")),
         }
     }
@@ -517,7 +538,8 @@ pub fn verify_receipts(paths: &ReceiptPaths) -> AuditReport {
         };
         let (g6, gpu_check) = if load_errors.is_empty() {
             let docs = [freecam_doc.unwrap(), run_doc.unwrap()];
-            check_g6_virage(freecam_doc.unwrap(), run_doc.unwrap(), &docs, &dirs)
+            let (gate, gpu) = check_g6_virage(freecam_doc.unwrap(), run_doc.unwrap(), &docs, &dirs);
+            (gate.with_entry_point(entry_point_of(&docs)), gpu)
         } else {
             (GateResult::fail(format!("parity check unavailable: {}", load_errors.join("; "))), GpuCheck::Missing)
         };
@@ -546,7 +568,8 @@ pub fn verify_receipts(paths: &ReceiptPaths) -> AuditReport {
         let (g6, gpu_check) = match result_doc {
             Some(doc) => {
                 let docs = [doc];
-                check_g6_runner(doc, &docs, &dirs)
+                let (gate, gpu) = check_g6_runner(doc, &docs, &dirs);
+                (gate.with_entry_point(entry_point_of(&docs)), gpu)
             }
             None => (GateResult::fail("parity check unavailable: result.json could not be read"), GpuCheck::Missing),
         };
@@ -1542,6 +1565,35 @@ fn console_from_launch(run: &Value) -> Option<String> {
     values.iter().find_map(|arg| arg.strip_prefix("--console=").map(|value| value.trim().to_string()))
 }
 
+fn entry_point_value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.trim().to_string()).filter(|text| !text.is_empty()),
+        Value::Object(map) => ["kind", "entry", "name", "value"]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(entry_point_value)),
+        _ => None,
+    }
+}
+
+/// The v3 G6 record of which entry point was scored (fresh launcher, CLI binary or README preset).
+fn entry_point_of(docs: &[&Value]) -> Option<String> {
+    const KEYS: [&str; 5] = [
+        "entryPoint",
+        "entry_point",
+        "scoredEntryPoint",
+        "scored_entry_point",
+        "auditEntryPoint",
+    ];
+    for doc in docs {
+        for key in KEYS {
+            if let Some(entry) = doc.get(key).and_then(entry_point_value) {
+                return Some(entry);
+            }
+        }
+    }
+    None
+}
+
 fn g6_result(gpu: &GpuCheck, reasons: Vec<String>, mut holds: Vec<String>, notes: &[String]) -> GateResult {
     if !reasons.is_empty() {
         return GateResult::fail(reasons.join("; "));
@@ -2270,6 +2322,36 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
                 assert_eq!((report.verdict, report.exit_code(), report.reasons.len()), ("FAIL", 1, 1));
             }
         }
+    }
+
+    #[test]
+    fn v3_sub_tagged_gate_statuses_are_scored_by_their_base_verdict() {
+        let dir = TestDir::new("kit-v3-tags");
+        let mut receipt = kit_receipt();
+        receipt["gates"]["G1"] = json!({"status": "FAIL (G1a/G1b)", "detail": "waits capped; stand-in shaders"});
+        receipt["gates"]["Item5"] = json!({"status": "FAIL (FG-path)", "detail": "POST_REARM_GRACE"});
+        receipt["gates"]["G4"] = json!({"status": "HOLD", "detail": "true hardware-limit clamp counted"});
+        let report = kit_audit(&dir, &receipt, &kit_fair());
+        assert_eq!((report.verdict, report.exit_code()), ("REJECT", 1), "{}", report.human_summary());
+        assert!(report.reasons.iter().any(|r| r.contains("G1: waits capped")), "{:?}", report.reasons);
+        assert!(report.reasons.iter().any(|r| r.contains("Item5: POST_REARM_GRACE")), "{:?}", report.reasons);
+        assert!(report.holds.iter().any(|h| h.contains("G4:")), "{:?}", report.holds);
+        assert_eq!(report.gates["G1"]["status"], "FAIL (G1a/G1b)");
+        assert_eq!(report.gates["Item5"]["status"], "FAIL (FG-path)");
+    }
+
+    #[test]
+    fn v3_g6_records_its_entry_point() {
+        let dir = TestDir::new("kit-entry-point");
+        let mut receipt = kit_receipt();
+        receipt["entryPoint"] = json!("fresh launcher");
+        let report = kit_audit(&dir, &receipt, &kit_fair());
+        assert_eq!(report.verdict, "PASS");
+        assert_eq!(report.entry_point.as_deref(), Some("fresh launcher"));
+        assert_eq!(report.to_json()["entry_point"], "fresh launcher");
+        assert!(report.human_summary().contains("entry point: fresh launcher"));
+        let missing = kit_audit(&dir, &kit_receipt(), &kit_fair());
+        assert_eq!(missing.to_json()["entry_point"], "not recorded");
     }
 
     #[test]

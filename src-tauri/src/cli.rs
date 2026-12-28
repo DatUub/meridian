@@ -66,6 +66,7 @@ enum Request {
     Parity { run_id: String },
     Verify { zip: PathBuf },
     CleanCache { scope: Scope, dry_run: bool },
+    HeapSet { exe: String, mb: u32 },
     Show { what: Show, json: bool },
 }
 
@@ -81,10 +82,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
         ["parity", rest @ ..] => ("parity", rest),
         ["verify", rest @ ..] => ("verify", rest),
         ["cache", "clean", rest @ ..] => ("cache", rest),
+        ["heap", "set", rest @ ..] => ("heap", rest),
         [what @ ("info" | "builds" | "queue" | "tracks" | "runs"), rest @ ..] => (*what, rest),
         _ => return Err("Unknown command.".into()),
     };
     let (mut build, mut console, mut track, mut backend, mut run_id, mut reply_file, mut zip, mut repeat, mut limit) = (None, None, None, None, None, None, None, None, None);
+    let (mut exe, mut mb) = (None, None);
     let (mut mcp, mut no_elevate, mut all, mut dry_run, mut wait_idle, mut as_json) = (false, false, false, false, false, false);
     let mut options = options.iter();
     while let Some(option) = options.next() {
@@ -105,6 +108,8 @@ fn parse(args: &[String]) -> Result<Request, String> {
             ("kit", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
             ("verify", "--zip") => &mut zip,
+            ("heap", "--exe") => &mut exe,
+            ("heap", "--mb") => &mut mb,
             _ => return Err(format!("Unknown option: {option}")),
         };
         let value = options.next().map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or(format!("{option} needs a value."))?;
@@ -151,6 +156,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
             },
             dry_run,
         }),
+        "heap" => {
+            let exe = exe.ok_or("--exe is missing.")?;
+            let mb = mb.ok_or("--mb is missing.")?.parse::<u32>().map_err(|_| "--mb must be a number.")?;
+            if !(256..=65536).contains(&mb) { return Err("--mb is out of range.".into()); }
+            Ok(Request::HeapSet { exe, mb })
+        }
         _ => Ok(Request::Parity { run_id: run_id.ok_or("--run-id is missing.")? }),
     }
 }
@@ -197,7 +208,18 @@ pub fn cli_main(args: Vec<String>) -> i32 {
             result => answer(result),
         },
         Request::CleanCache { scope, dry_run } => answer(clean_cache(run_record::runs(), &state, scope, dry_run)),
+        Request::HeapSet { exe, mb } => answer(heap_set(&exe, mb)),
     }
+}
+
+/// Writes one NVIDIA shader heap value for an executable. Used by the elevated helper the app starts after UAC.
+fn heap_set(exe: &str, mb: u32) -> Result<Value, Refusal> {
+    let path = PathBuf::from(exe.trim());
+    if !path.is_file() {
+        return Err(refusal(REFUSED, "preflight_failed", "The build's executable was not found."));
+    }
+    crate::nv_heap::write_now(&path, mb).map_err(|message| refusal(REFUSED, "start_failed", &message))?;
+    Ok(json!({"ok": true, "heap": crate::nv_heap::status(&path, mb)}))
 }
 
 /// Prints the one line. A reader that is gone must not end a flight.
@@ -315,7 +337,7 @@ async fn cancel_on_ctrl_c(runs: &Runs, id: String) {
 
 /// Quotes one argument for Windows `CommandLineToArgvW` (used by `Start-Process -ArgumentList`).
 #[cfg(any(windows, test))]
-fn quote_windows_arg(arg: &str) -> String {
+pub(crate) fn quote_windows_arg(arg: &str) -> String {
     if !arg.is_empty() && !arg.chars().any(|c| c.is_whitespace() || c == '"') {
         return arg.to_string();
     }
@@ -888,7 +910,7 @@ mod tests {
         let mut command = tokio::process::Command::new("powershell");
         command.args(["-NoProfile", "-Command", script]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         PreparedRun {
-            command, item_id: None, name: "Game".into(), kit_label: String::new(), pass_sequence: None, disk_guard_gb: 0.0, guard_roots: Vec::new(),
+            command, item_id: None, name: "Game".into(), kit_label: String::new(), disk_guard_gb: 0.0, guard_roots: Vec::new(),
             guard_stop_root: root.to_path_buf(), reset_paths: Vec::new(), configured_heap_mb: None, target_slug: "game".into(), console: Some(Console::S),
             pre_run_notes: Vec::new(), game_names: Vec::new(),
         }

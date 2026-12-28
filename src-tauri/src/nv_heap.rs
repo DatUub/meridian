@@ -23,6 +23,11 @@ pub fn status(exe: &Path, wanted_mb: u32) -> Value {
     report(&read(exe), wanted_mb, crate::session_user::is_admin(), None)
 }
 
+/// Writes the wanted heap into the driver profile of `exe`. Needs administrator rights on Windows.
+pub fn write_now(exe: &Path, wanted_mb: u32) -> Result<(), String> {
+    win::write(&super::display_path(exe), wanted_mb)
+}
+
 /// Sets the wanted heap when it is not active yet and Meridian may do so, then reads it back.
 pub fn ensure(exe: &Path, wanted_mb: u32) -> Value {
     let admin = crate::session_user::is_admin();
@@ -55,7 +60,7 @@ fn report(heap: &Result<Heap, String>, wanted_mb: u32, admin: bool, tried: Optio
 /// The line for the Live Console before a run.
 pub fn log_line(status: &Value) -> String {
     let from = status["profile"].as_str().map(|name| format!(" (driver profile \"{}\")", name)).unwrap_or_default();
-    let help = if status["state"] == "needs_admin" { ". Start Meridian once with \"Run as administrator\" and run this build; the setting then stays" } else { "" };
+    let help = if status["state"] == "needs_admin" { ". Press Set (UAC) beside NVIDIA Heap Profile, or start Meridian once with \"Run as administrator\"; the setting then stays" } else { "" };
     format!("NVIDIA shader heap: {}{}{}", status["text"].as_str().unwrap_or("Unknown"), from, help)
 }
 

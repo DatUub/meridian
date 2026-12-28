@@ -51,14 +51,16 @@ pub(crate) fn of(flight: &Value) -> Value {
             &format!("{}: want {}, ran with {}", part("key"), part("want"), part("used")), "This build does not offer the console's value, so the flight used the closest one.");
     }
     for (gate, amount) in GATES {
-        let (status, detail) = (check["gates"][gate]["status"].as_str().unwrap_or(""), check["gates"][gate]["detail"].as_str().unwrap_or(""));
-        match status {
-            "PASS" => {}
-            "FAIL" => take(amount, "a failed integrity gate", gate, detail),
+        let (raw_status, detail) = (check["gates"][gate]["status"].as_str().unwrap_or(""), check["gates"][gate]["detail"].as_str().unwrap_or(""));
+        match crate::receipt::gate_status_base(raw_status) {
+            crate::receipt::GateBase::Pass => {}
+            crate::receipt::GateBase::Fail => take(amount, "a failed integrity gate", gate, detail),
             _ => not_checked.push(json!({"what": gate, "why": detail})),
         }
     }
-    if check["parity"]["status"] == "HOLD" && flight["closest_values"].as_array().is_none_or(Vec::is_empty) {
+    if crate::receipt::gate_status_base(check["parity"]["status"].as_str().unwrap_or("")) == crate::receipt::GateBase::Hold
+        && flight["closest_values"].as_array().is_none_or(Vec::is_empty)
+    {
         not_checked.push(json!({"what": "Console settings", "why": check["parity"]["detail"]}));
     }
     let taken: i64 = points.iter().filter_map(|point| point["points"].as_i64()).sum();

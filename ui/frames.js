@@ -449,7 +449,7 @@ window.MeridianFrames = (() => {
         if (index % 2 === 0) { ctx.fillStyle = this.colors.band; ctx.fillRect(from, TOP, to - from, this.height); }
         ctx.strokeStyle = this.colors.muted;
         ctx.lineWidth = hair;
-        ctx.globalAlpha = 0.55;
+        ctx.globalAlpha = 0.45;
         ctx.beginPath();
         // The end of a zone is the start of the next one.
         for (const edge of index === this.zones.length - 1 ? [zone.from, zone.to] : [zone.from]) {
@@ -521,8 +521,8 @@ window.MeridianFrames = (() => {
       const color = this.colors.runs[run];
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
-      ctx.lineWidth = 1.25;
-      ctx.globalAlpha = this.shown.every(Boolean) && this.paired ? 0.88 : 1;
+      ctx.lineWidth = 1.1;
+      ctx.globalAlpha = this.shown.every(Boolean) && this.paired ? 0.82 : 0.94;
       let marked = -Infinity;
       for (const zone of this.zones) {
         const { x, y, picked, kept } = zone.series[run];

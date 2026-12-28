@@ -184,7 +184,7 @@ impl RunRecord {
 
     /// `state`: completed, failed, cancelled or interrupted.
     pub(crate) fn finish(&self, state: &str, message: &str) {
-        self.set(json!({"state": state, "phase": null, "live_fps": null, "message": if message.is_empty() { Value::Null } else { json!(message) }}));
+        self.set(json!({"state": state, "phase": null, "live_fps": null, "frametime": null, "draws": null, "vram": null, "message": if message.is_empty() { Value::Null } else { json!(message) }}));
         self.save();
         let _ = fs::remove_file(self.cancel_file());
     }
@@ -232,6 +232,33 @@ mod tests {
         let dir = build_repairs::ScratchFolder::new("runs").unwrap();
         let (one, other) = (Runs::new(dir.0.join("runs")), Runs::new(dir.0.join("runs")));
         (dir, one, other)
+    }
+
+    #[test]
+    fn live_strip_follows_a_flight_and_clears_after_unlock() {
+        let (_dir, writer, reader) = two();
+        let status = || reader.elsewhere().as_ref().map_or_else(crate::idle_live, crate::live_elsewhere);
+        let idle = status();
+        assert_eq!(idle["running"], false);
+        assert!(idle.get("pass").is_none());
+        let lock = writer.acquire().unwrap();
+        let record = writer.begin("flight", "freecam", "Test", Some("series-s"), START);
+        record.set(json!({"phase":"warmup", "scene":"Starting"}));
+        record.save();
+        assert_eq!(status()["state"], "WARM-UP");
+        record.set(json!({"phase":"measured", "scene":"Measured zone 2/6", "live_fps":60.5,
+            "frametime":"16.5 ms", "draws":"120", "vram":"5200 MB"}));
+        record.save();
+        let live = status();
+        assert_eq!(live["state"], "FREECAM");
+        assert_eq!(live["scene"], "Measured zone 2/6");
+        assert_eq!(live["fps"], "60.5");
+        assert_eq!(live["frametime"], "16.5 ms");
+        assert_eq!(live["draws"], "120");
+        assert_eq!(live["vram"], "5200 MB");
+        // Even a crashed writer can leave a record marked running.
+        drop(lock);
+        assert_eq!(status(), idle);
     }
 
     #[test]

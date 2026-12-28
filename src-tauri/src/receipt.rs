@@ -39,6 +39,59 @@ pub struct ReceiptSummary {
     pub run_status: Option<String>,
 }
 
+/// The base verdict of a gate status, ignoring v3 sub-tags such as `FAIL (G1a/G1b)`
+/// or `FAIL (FG-path)` and code-only labels such as `PASS-C`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateBase {
+    Pass,
+    Fail,
+    Hold,
+    NaCard,
+    Open,
+    Unknown,
+}
+
+pub fn gate_status_base(status: &str) -> GateBase {
+    let text = status.trim().to_ascii_uppercase();
+    let base = text
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    match base {
+        "PASS" | "PASS-C" => GateBase::Pass,
+        "FAIL" | "REJECT" => GateBase::Fail,
+        "HOLD" => GateBase::Hold,
+        "N/A-CARD" | "N/A" => GateBase::NaCard,
+        "OPEN" => GateBase::Open,
+        _ => GateBase::Unknown,
+    }
+}
+
+/// Formats a gate status with a canonical upper-case base and v3 sub-tag.
+/// `fail (g1a/g1b)` becomes `FAIL (G1a/G1b)` and `fail (fg-path)` becomes `FAIL (FG-path)`.
+pub fn gate_status_label(status: &str) -> String {
+    let raw = status.trim();
+    if raw.is_empty() {
+        return "UNKNOWN".to_string();
+    }
+    let split = raw
+        .find(|c: char| c.is_whitespace() || c == '(')
+        .unwrap_or(raw.len());
+    let base = raw[..split].to_ascii_uppercase();
+    let rest = raw[split..].trim();
+    if rest.is_empty() {
+        return base;
+    }
+    let tag = match rest.to_ascii_lowercase().as_str() {
+        "(g1a/g1b)" => "(G1a/G1b)",
+        "(g1a)" => "(G1a)",
+        "(g1b)" => "(G1b)",
+        "(fg-path)" => "(FG-path)",
+        _ => rest,
+    };
+    format!("{base} {tag}")
+}
+
 fn short_detail(raw: &str) -> Option<String> {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
@@ -88,12 +141,13 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
                 .and_then(|v| v.as_str())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            if let Some(status) = status.as_deref() {
-                if status.eq_ignore_ascii_case("PASS") {
-                    continue;
-                }
+            if status
+                .as_deref()
+                .is_some_and(|status| gate_status_base(status) == GateBase::Pass)
+            {
+                continue;
             }
-            let status_label = status.as_deref().unwrap_or("UNKNOWN");
+            let status_label = gate_status_label(status.as_deref().unwrap_or("UNKNOWN"));
             let detail = info.get("detail").and_then(|v| v.as_str()).and_then(short_detail);
             let reason = match detail {
                 Some(detail) => format!("{}: {} {}", gate, status_label, detail),
@@ -138,7 +192,9 @@ pub fn apply_parity(receipt: &mut serde_json::Value, fair: &serde_json::Value) {
     } else {
         return;
     };
-    let known = receipt["gates"]["Parity"]["status"].as_str().is_some_and(|status| !status.trim().eq_ignore_ascii_case("PASS"));
+    let known = receipt["gates"]["Parity"]["status"]
+        .as_str()
+        .is_some_and(|status| gate_status_base(status) != GateBase::Pass);
     if !known {
         if !receipt["gates"].is_object() {
             receipt["gates"] = serde_json::json!({});
@@ -569,6 +625,32 @@ mod tests {
         let mut none = serde_json::Value::Null;
         apply_parity(&mut none, &fair);
         assert!(none.is_null());
+    }
+
+    #[test]
+    fn v3_sub_tags_are_classified_by_their_base_status() {
+        assert_eq!(gate_status_base("FAIL (G1a/G1b)"), GateBase::Fail);
+        assert_eq!(gate_status_base("FAIL (G1a)"), GateBase::Fail);
+        assert_eq!(gate_status_base("fail (fg-path)"), GateBase::Fail);
+        assert_eq!(gate_status_base("HOLD"), GateBase::Hold);
+        assert_eq!(gate_status_base("PASS-C"), GateBase::Pass);
+        assert_eq!(gate_status_base("N/A-CARD"), GateBase::NaCard);
+        assert_eq!(gate_status_label("fail (g1a/g1b)"), "FAIL (G1a/G1b)");
+        assert_eq!(gate_status_label("fail (FG-path)"), "FAIL (FG-path)");
+        assert_eq!(gate_status_label("pass-c"), "PASS-C");
+        let summary = parse_gate_receipt(&serde_json::json!({
+            "overall": "REJECT",
+            "gates": {
+                "G1": {"status": "FAIL (G1a/G1b)", "detail": "waits + stand-in shaders"},
+                "G5": {"status": "FAIL (FG-path)", "detail": "POST_REARM_GRACE"},
+                "G2": {"status": "PASS-C"}
+            }
+        }))
+        .unwrap();
+        assert_eq!(summary.reasons, [
+            "G1: FAIL (G1a/G1b) waits + stand-in shaders".to_string(),
+            "G5: FAIL (FG-path) POST_REARM_GRACE".to_string(),
+        ]);
     }
 
     #[test]

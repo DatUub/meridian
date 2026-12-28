@@ -8,8 +8,10 @@ use super::game::{Game, Image, Member, Module};
 use crate::title;
 
 /// The first digits of the title's BLAKE3 stand in the image's name.
+/// Newer Darner releases make the title image the main `darner.exe` module.
 fn is_image_name(name: &str) -> bool {
-    name.to_lowercase().contains(&title::EXE_BLAKE3[..16])
+    let lower = name.to_lowercase();
+    lower.contains(&title::EXE_BLAKE3[..16]) || lower == "darner.exe"
 }
 
 /// The PE timestamp and image size at `base`.
@@ -35,8 +37,13 @@ pub fn find_image(game: &Member, how: Image, printed: &str) -> Result<Option<Mod
     }
     let mut fit = Vec::new();
     for m in game.modules()?.into_iter().filter(|m| is_image_name(&m.name)) {
-        if header(game, m.base).is_ok_and(|h| h.0 == title::PE_TIMESTAMP) {
-            fit.push(m);
+        let darner = m.name.eq_ignore_ascii_case("darner.exe");
+        if let Ok((timestamp, size)) = header(game, m.base) {
+            // Darner's main module must also have the title image's exact size;
+            // the hash-named image was already identified by its name.
+            if timestamp == title::PE_TIMESTAMP && (!darner || size == title::IMAGE_SIZE) {
+                fit.push(m);
+            }
         }
     }
     match fit.len() {
@@ -372,6 +379,8 @@ mod tests {
     fn the_image_is_found_by_the_hash_in_its_name() {
         assert!(is_image_name("victory-image-b99f876b74d4a77f.dll"));
         assert!(is_image_name("larp-image-b99f876b74d4a77f.dll"));
+        assert!(is_image_name("darner.exe"));
+        assert!(is_image_name("DARner.exe"));
         assert!(!is_image_name("victory-image-0123456789abcdef.dll"));
         assert!(!is_image_name("xcl_tls_4242_2_game_scarlett_master_exe.dll"));
     }

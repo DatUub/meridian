@@ -65,7 +65,7 @@ Flights up to v0.3 were flown by another program, a port of VIrage. Meridian v0.
 
 ## Integrity & Parity Verification
 
-The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
+The v3 gate rubric (G0-G6, updated 2026-12-28) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
 
 `meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
 
@@ -393,6 +393,6 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 The flight program `meridian-runner` is our own. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The camera paths of `meridian-city` are by ERROR890 and BZRK.
 
-Meridian v0.2 and v0.3 flew with a port of VIrage (GPL-3.0-or-later). Meridian v0.4.0 and later have none of its code or tracks. The older versions and their credits stay in the history of this repository.
+Meridian v0.2 and v0.3 originally used a port of VIrage by The VIrage Team (VIrage) for flight runs (GPL-3.0-or-later). Meridian v0.4.0 replaced it with Meridian's own native flight runner; legacy compatibility code remains only for opening and checking saved results from old versions. The older versions and their full credits stay in the history of this repository.
 
 Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

@@ -9,8 +9,12 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-0f766e?style=flat-square"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-334155?style=flat-square">
-  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-334155?style=flat-square">
+  <img alt="Native UI: egui" src="https://img.shields.io/badge/native_UI-egui-334155?style=flat-square">
   <img alt="Platform: Windows | Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-334155?style=flat-square">
+</p>
+
+<p align="center">
+  <a href="https://github.com/ERROR890/meridian/releases/latest">Download</a> │ <a href="#quick-start">Getting Started</a> │ <a href="docs/">Documentation</a> │ <a href="docs/INTEGRITY.md">Benchmark Integrity</a> │ <a href="CONTRIBUTING.md">Contributing</a> │ <a href="SUPPORT.md">Support</a> │ <a href="runner/CREDITS.md">Credits</a>
 </p>
 
 **Uniform benchmarking & parity verification.**

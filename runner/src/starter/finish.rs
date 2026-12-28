@@ -409,9 +409,12 @@ impl Run<'_> {
 
     fn read_capture(&self) -> Result<frames::Rows, String> {
         let csv = std::fs::read_to_string(self.job.out.join(FRAMES_CSV)).map_err(|e| {
-            format!("PresentMon's file can't be read, perhaps the game showed no frame: {e}")
+            format!("Capture file can't be read, perhaps the game showed no frame: {e}")
         })?;
-        frames::read(&csv, self.game.pid)
+        match self.mangohud_clock {
+            Some((start_qpc, qpc_freq)) => frames::read_mangohud(&csv, start_qpc, qpc_freq),
+            None => frames::read(&csv, self.game.pid),
+        }
     }
 
     /// Camera and frames are on one clock: both moments and the start of each

@@ -7,7 +7,7 @@
   python tools/package.py manifest [--beta] <update zip> <sig> <outdir> [notes]
                                                   write meridian-latest.json (or meridian-beta.json with --beta) for the in-app updater
 
-<exe> is target/release/meridian.exe. meridian-cli.exe and meridian-audit.exe must be beside it, and
+<exe> is target/release/meridian-egui.exe. meridian-cli.exe and meridian-audit.exe must be beside it, and
 meridian-runner.exe and runner_camera.dll in runner/target/release.
 
 A release has two zips with the same program:
@@ -115,6 +115,8 @@ def program_files(exe, top, old_name=False):
 
 def build_release(exe, outdir, commit=None):
     kit_is_committed()
+    if exe.name.lower() != "meridian-egui.exe":
+        sys.exit("Windows packages require meridian-egui.exe. Build with cargo build --release --locked -p meridian-egui -p meridian --bins.")
     for program in (exe, *(exe.with_name(tool) for tool in TOOLS), *(RUNNER_BUILD / name for name in RUNNER_PROGRAMS)):
         if not program.is_file():
             sys.exit(f"{program} is missing. Build Meridian and runner/ with cargo build --release --locked.")

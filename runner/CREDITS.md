@@ -16,3 +16,7 @@
 | The Rust crates `blake3`, `serde`, `serde_json`, `sha2`, `windows-sys` | hashes, JSON, Windows functions | Apache-2.0, all of them also under other licenses (MIT, or CC0-1.0 for `blake3`) |
 
 `SOURCES.md` says exactly what comes from where.
+
+## Legacy result compatibility
+
+Meridian v0.2 and v0.3 originally used a port of VIrage by The VIrage Team (VIrage) for flight runs. Meridian v0.4 replaced that runtime with Meridian's own native flight runner. Legacy compatibility code remains only for opening and checking saved results from those versions, and their results are not compared with new flights.

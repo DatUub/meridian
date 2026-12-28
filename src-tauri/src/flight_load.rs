@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -25,6 +26,7 @@ struct Gpu {
 }
 
 pub(crate) struct Sampler {
+    latest_vram: Arc<Mutex<Option<u64>>>,
     stop: Sender<()>,
     thread: JoinHandle<()>,
 }
@@ -35,6 +37,8 @@ impl Sampler {
         let mut file = fs::File::create(folder.join(FILE)).ok()?;
         writeln!(file, "{HEADER}").ok()?;
         let mut names = fs::File::create(folder.join(background::NAMES_FILE)).ok();
+        let latest_vram = Arc::new(Mutex::new(None));
+        let sample = latest_vram.clone();
         let (stop, stopped) = mpsc::channel::<()>();
         let thread = thread::Builder::new().name("flight-load".into()).spawn(move || {
             let card = sys::Card::open();
@@ -45,6 +49,7 @@ impl Sampler {
                 let game = below(&processes, root).into_iter()
                     .filter_map(|pid| sys::process_mb(pid).map(|(ws, private)| (pid, ws, private))).max_by_key(|(_, ws, _)| *ws);
                 let gpu = card.as_ref().map(sys::Card::read).unwrap_or_default();
+                if let Ok(mut used) = sample.lock() { *used = gpu.vram_mb.map(|(mb, _)| mb); }
                 let other = others.read();
                 if writeln!(file, "{}", row(game, sys::system_mb(), &gpu, &other)).is_err() { break; }
                 if let (Some(names), Some(ticks), true) = (names.as_mut(), sys::ticks(), other.over()) {
@@ -58,7 +63,12 @@ impl Sampler {
                 }
             }
         }).ok()?;
-        Some(Self { stop, thread })
+        Some(Self { stop, thread, latest_vram })
+    }
+
+    /// Reuse the existing GPU sample; the live strip needs no extra driver query.
+    pub(crate) fn vram_mb(&self) -> Option<u64> {
+        *self.latest_vram.lock().ok()?
     }
 
     pub(crate) fn stop(self) {

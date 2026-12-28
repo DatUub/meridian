@@ -378,7 +378,7 @@ fn a_killed_runner_leaves_nothing_behind() {
     assert_eq!(dummy.call_dll("stop", &loaded, stop, &[], wait), Ok(fault::NOT_STARTED));
     let times = Times { heartbeat_ms: 1000, ..SHORT };
     let (route, theirs) = (Route::parse(ROUTE).unwrap(), dummy.give(&section).unwrap());
-    let task = Task::Fly { route: &route, presentmon: &out, session: "" };
+    let task = Task::Fly { route: &route, presentmon: &out, mangohud: None, session: "" };
     let p = params(&task, theirs, image.base, &times, &out.join("camera.log")).unwrap();
     assert_eq!(dummy.call_dll("start", &loaded, start, &p, wait), Ok(0));
     assert!(look::entries(&dummy, &image).is_err());

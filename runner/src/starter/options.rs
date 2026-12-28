@@ -25,11 +25,15 @@ pub enum Asked {
         route: PathBuf,
         /// None: the one that comes with the runner.
         presentmon: Option<PathBuf>,
+        /// If set, read frame times from MangoHud CSVs in this directory instead of PresentMon.
+        mangohud: Option<PathBuf>,
     },
     Track {
         track: PathBuf,
         /// None: the one that comes with the runner.
         presentmon: Option<PathBuf>,
+        /// If set, read frame times from MangoHud CSVs in this directory instead of PresentMon.
+        mangohud: Option<PathBuf>,
     },
     Record {
         name: String,
@@ -81,7 +85,7 @@ impl Options {
         let mut given: Vec<(&str, &str)> = vec![];
         for pair in rest.chunks(2) {
             // PresentMon is not needed for a recording, and not an error.
-            const COMMON: [&str; 9] = [
+            const COMMON: [&str; 10] = [
                 "--build",
                 "--game",
                 "--console",
@@ -91,6 +95,7 @@ impl Options {
                 "--settings",
                 "--out",
                 "--presentmon",
+                "--mangohud",
             ];
             let name = pair[0].as_str();
             if !COMMON.contains(&name) && !own.contains(&name) {
@@ -132,9 +137,10 @@ impl Options {
             }
         } else {
             let presentmon = get("--presentmon").map(absolute).transpose()?;
+            let mangohud = get("--mangohud").map(absolute).transpose()?;
             match (get("--route"), get("--track")) {
-                (Some(r), None) => Asked::Fly { route: absolute(r)?, presentmon },
-                (None, Some(t)) => Asked::Track { track: absolute(t)?, presentmon },
+                (Some(r), None) => Asked::Fly { route: absolute(r)?, presentmon, mangohud },
+                (None, Some(t)) => Asked::Track { track: absolute(t)?, presentmon, mangohud },
                 (Some(_), Some(_)) => {
                     return Err("--route and --track cannot be given together".into());
                 }
@@ -204,7 +210,7 @@ mod tests {
     #[test]
     fn a_whole_command_line_is_read() {
         let o = parse(&format!("{GOOD} --prefix LARP_ --settings C:\\s.ini")).unwrap();
-        let Asked::Fly { route, presentmon: None } = &o.asked else { panic!("{o:?}") };
+        let Asked::Fly { route, presentmon: None, mangohud: None } = &o.asked else { panic!("{o:?}") };
         assert!(route.is_absolute() && route.ends_with("r.json") && o.settings.is_some());
         assert_eq!(o.settings_target(), Path::new("C:\\d\\7952987A\\settings.ini"));
         let wanted = "run C:\\g\\g.exe --execute --console series-s -- -skipToIIS";
@@ -255,7 +261,7 @@ mod tests {
     fn a_track_command_line_is_read() {
         let line = GOOD.replace("--route r.json", "--track t.json");
         let o = parse(&line).unwrap();
-        let Asked::Track { track, presentmon: None } = &o.asked else { panic!("{o:?}") };
+        let Asked::Track { track, presentmon: None, mangohud: None } = &o.asked else { panic!("{o:?}") };
         assert!(track.is_absolute() && track.ends_with("t.json"));
         let both = format!("{GOOD} --track t.json");
         assert!(parse(&both).unwrap_err().contains("cannot be given together"));

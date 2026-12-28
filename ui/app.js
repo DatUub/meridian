@@ -5,6 +5,7 @@
   const VIEWS = {
     benchmarks: { title: "Benchmarks", subtitle: "" },
     builds: { title: "Builds", subtitle: "Builds, sources and local executables" },
+    kit: { title: "Kit", subtitle: "The active benchmark module and its folders" },
     freecam: { title: "Freecam", subtitle: "One camera flight, the same for every build" },
     results: { title: "Results", subtitle: "Every run, two runs side by side, the ranking and the gates" },
     tools: { title: "CLI & MCP", subtitle: "Use Meridian from a terminal or through an AI assistant" },
@@ -40,6 +41,13 @@
   let recorder = { phase: "", text: "", error: "", seconds: 0 }; // what the route recorder said last; no phase: it is closed
   let routeName = ""; // the name for the next recorded route, as typed
   let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
+
+  let buildsTab = "mine"; // "mine" or "browser"
+  const FORGE_PAGE_SIZE = 12;
+  const forge = {
+    loaded: false, loading: false, error: "", builds: [], scanned: 0, fetchedAt: 0,
+    search: "", os: "", gpu: "", page: 1, details: {}, pending: {}, adding: new Set(),
+  };
 
   let lastFailure = null; // the last failed run: reason, build, scene, kit, its log and the banner text
   let runScene = ""; // the pass that runs now
@@ -105,17 +113,9 @@
       ev.listen("run:telemetry", (event) => {
         const payload = event.payload || {};
         if (payload.scene) runScene = payload.scene;
-        const fpsEl = $("#liveFps");
-        if (fpsEl && payload.fps) fpsEl.textContent = `Live FPS: ${payload.fps}`;
-        const vramEl = $("#liveVram");
-        if (vramEl && payload.vram) vramEl.textContent = `VRAM: ${payload.vram}`;
-        const frameEl = $("#liveFrametime");
-        if (frameEl && payload.frametime) frameEl.textContent = `Frame: ${payload.frametime}`;
-        const drawsEl = $("#liveDraws");
-        if (drawsEl && payload.draws) drawsEl.textContent = `Draws: ${payload.draws}`;
-        const passEl = $("#livePass");
-        if (passEl && payload.scene) {
-          passEl.textContent = `Scene: ${payload.scene}${payload.retry ? ` (${payload.retry})` : ""}`;
+        if (state?.live?.running) {
+          Object.assign(state.live, payload);
+          updateLiveStrip(state.live);
         }
       });
       ev.listen("recorder:state", async (event) => {
@@ -187,7 +187,7 @@
     if (!isTauri()) { toast("Meridian bridge is not ready"); return; }
     btn.disabled = true;
     try {
-      const { notice, ...report } = lastFailure || { kit: state?.project?.testKit || "", log: reportLog };
+      const { notice, ...report } = lastFailure || { kit: activeKitLabel(), log: reportLog };
       const issue = await tauriInvoke("prepare_issue_report", { report });
       // Copy first: the page loses the focus, and with it the clipboard, when the browser opens.
       const copied = Boolean(issue.log) && await copyText(issue.log);
@@ -232,9 +232,22 @@
     return options.length ? options : KIT_DEFAULT_OPTIONS.slice();
   }
 
-  function activeKitKey() {
+  // The single active-kit store every view reads (Benchmarks, Freecam, Results, Kit).
+  function activeKitLabel() {
     const project = (state && state.project) || {};
-    return kitKeyFor(project.testKit, project.testKitKey);
+    const options = kitOptionsFor(project);
+    return project.testKit || options[0] || "";
+  }
+
+  function activeKit() {
+    const project = (state && state.project) || {};
+    const label = activeKitLabel();
+    const key = kitKeyFor(label, project.testKitKey);
+    return { label, key, name: displayKitName(label), description: kitDescription(label) };
+  }
+
+  function activeKitKey() {
+    return activeKit().key;
   }
 
   function displayKitName(value) {
@@ -384,10 +397,13 @@
         }
         return res;
       },
-      add_builds: async (text) => await tauriInvoke("add_builds_batch", { text }),
+      add_builds: async (text, tag = null) => await tauriInvoke("add_builds_batch", { text, tag }),
+      browse_forge_builds: async () => await tauriInvoke("browse_forge_builds"),
+      forge_repo_details: async (fullName) => await tauriInvoke("forge_repo_details", { fullName }),
       allow_without_admin: async () => await tauriInvoke("allow_without_admin"),
       // Wrapped: call() takes an answer with a "state" of its own for the state of the whole app.
       nvidia_heap_state: async (slug) => ({ heap: await tauriInvoke("nvidia_heap_state", { slug }) }),
+      apply_nvidia_heap: async (slug) => await tauriInvoke("apply_nvidia_heap", { slug }),
       save_build_settings: async (slug, payload) => await tauriInvoke("save_build_settings", { slug, payload }),
       enqueue_build: async (slug) => await tauriInvoke("enqueue_build", { slug }),
       build_build: async (slug) => {
@@ -406,7 +422,11 @@
         return res;
       },
       import_local_build: async (folder = false) => {
-        const path = window.prompt(folder ? "Local build folder path" : "Local .exe path", "");
+        const isLinux = /linux/i.test((navigator.platform || "") + " " + (navigator.userAgent || ""));
+        const label = folder
+          ? "Local build folder path"
+          : (isLinux ? "Local executable or run.sh path" : "Local .exe path");
+        const path = window.prompt(label, "");
         if (!path) return { ok: false, message: "No path entered." };
         const res = await tauriInvoke("import_local_build", { path: path.trim() });
         if (res && res.ok) {
@@ -430,7 +450,11 @@
         }
         return res;
       },
-      save_settings: async (payload) => await tauriInvoke("save_project_settings", { payload }),
+      save_settings: async (payload) => {
+        const res = await tauriInvoke("save_project_settings", { payload });
+        tauriInvoke("capture_readiness").then(info => { capture = info || {}; refreshChecklist(); }).catch(() => {});
+        return res;
+      },
       reuse_saved_paths: async () => await tauriInvoke("reuse_saved_paths"),
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
       set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
@@ -485,18 +509,38 @@
     toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
   }
 
+  function gateBase(value) {
+    const v = String(value ?? "").trim().toUpperCase();
+    return v.split(/[\s(]/)[0] || "";
+  }
+  /** Formats a v3 gate status: canonical upper-case base, preserving tags such as G1a/G1b and FG-path. */
+  function formatGateStatus(value) {
+    const raw = String(value ?? "").trim();
+    if (!raw) return "-";
+    const at = raw.search(/[\s(]/);
+    const base = (at >= 0 ? raw.slice(0, at) : raw).toUpperCase();
+    const rawRest = (at >= 0 ? raw.slice(at) : "").trim();
+    if (!rawRest) return base;
+    let rest = rawRest;
+    if (/^\(g1a\/g1b\)$/i.test(rest)) rest = "(G1a/G1b)";
+    else if (/^\(g1a\)$/i.test(rest)) rest = "(G1a)";
+    else if (/^\(g1b\)$/i.test(rest)) rest = "(G1b)";
+    else if (/^\(fg-path\)$/i.test(rest)) rest = "(FG-path)";
+    return `${base} ${rest}`;
+  }
   function badgeClass(value) {
-    const v = String(value ?? "").toUpperCase();
-    if (v === "PASS" || v === "TRUE" || v === "COMPLETED" || v === "YES") return "pass";
-    if (v === "HOLD" || v === "PAUSED" || v === "QUEUED") return "hold";
+    const v = String(value ?? "").trim().toUpperCase();
+    const base = gateBase(v);
+    if (base === "PASS" || base === "PASS-C" || v === "TRUE" || v === "COMPLETED" || v === "YES") return "pass";
+    if (base === "HOLD" || v === "PAUSED" || v === "QUEUED") return "hold";
     if (v === "MANUAL") return "manual";
-    if (v === "FAIL" || v === "FALSE" || v === "REJECT" || v === "CANCELLED" || v === "CRASHED" || v === "ERROR") return "fail";
+    if (base === "FAIL" || base === "REJECT" || v === "FALSE" || v === "CANCELLED" || v === "CRASHED" || v === "ERROR") return "fail";
     return "";
   }
 
-  // The gates of docs/INTEGRITY.md, with the name that a receipt has for each. No receipt checks G0.
+  // The gates of docs/INTEGRITY.md (v3), with the name that a receipt has for each. No receipt checks G0.
   const GATES = [
-    ["G0", "G0", "Provenance & Compliance"], ["G1", "G1", "Pipelines"], ["G2", "G2", "RT Geometry"], ["G3", "G3", "Present Sync"],
+    ["G0", "G0", "Provenance & Compliance"], ["G1", "G1", "Pipelines (G1a Waits / G1b Translation Purity)"], ["G2", "G2", "RT Geometry"], ["G3", "G3", "Present Sync"],
     ["G4", "G4", "Loops & Mesh"], ["G5", "Item5", "FG & Counters"], ["G6", "Parity", "Default Config & Parity"],
   ];
   /** The rubric's name of a gate from a receipt: "Item5" and "Item 5" are G5, "Parity" is G6. */
@@ -507,18 +551,21 @@
   const MANUAL_GATE_NOTE = "Static code-audit gates are verified manually; missing runtime counters do not fail a build.";
   function gateIsManual(key, status) {
     const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
-    const s = String(status ?? "").toUpperCase();
-    return s === "HOLD" && (k === "G2" || k === "G4" || k === "ITEM5");
+    return gateBase(status) === "HOLD" && (k === "G2" || k === "G4" || k === "ITEM5");
   }
   function displayGateStatus(key, status) {
-    return gateIsManual(key, status) ? "MANUAL" : String(status ?? "-").toUpperCase();
+    return gateIsManual(key, status) ? "MANUAL" : formatGateStatus(status);
   }
   function gateTooltip(key, rawStatus) {
     if (gateIsManual(key, rawStatus)) return MANUAL_GATE_NOTE;
-    const k = String(key ?? "").replace(/\s+/g, "").toUpperCase();
-    if (k === "G3" && String(rawStatus ?? "").toUpperCase() === "HOLD") {
+    const k = gateId(key);
+    if (k === "G1") return "Rubric v3: G1a = unbounded waits for every pipeline type; G1b = no mandatory replacement or stand-in shaders.";
+    if (k === "G3" && gateBase(rawStatus) === "HOLD") {
       return "PresentMon/ETW frames were skipped or unavailable; Present Sync is flagged HOLD.";
     }
+    if (k === "G4") return "Rubric v3: HOLD only for logged and counted true API hardware-limit clamps; internal caps on split-dispatch or indirect execution and loop caps are FAIL.";
+    if (k === "G5") return "Rubric v3: dormant FG-only defects (FG off by default) are tagged FAIL (FG-path); overall G5 remains FAIL.";
+    if (k === "G6") return "Rubric v3: every G6 check records the entry point scored: fresh launcher, CLI binary or README preset.";
     return "";
   }
 
@@ -706,6 +753,8 @@
     if (allow) allowWithoutAdmin(allow);
     const report = ev.target.closest("[data-report-issue]");
     if (report) reportIssue(report);
+    const heapSet = ev.target.closest("[data-heap-set]");
+    if (heapSet) applyHeapSetting(heapSet);
   });
 
   function setStatus(text) {
@@ -722,7 +771,7 @@
     $("#pageTitle").textContent = meta.title;
     $("#pageSubtitle").textContent = meta.subtitle;
     const pill = $("#projectPill");
-    if (pill) pill.textContent = displayKitName(state?.project?.testKit || state?.project?.name);
+    if (pill) pill.textContent = displayKitName(activeKitLabel() || state?.project?.name);
   }
 
   function renderAll() {
@@ -730,17 +779,6 @@
     updateTopbar();
     if (!state) return;
     applyTheme(state.settings?.theme || (state.themes && state.themes[0] && state.themes[0].id) || "Dora");
-    const project = state.project || {};
-    const kitOptions = kitOptionsFor(project);
-    const selectedKit = project.testKit || kitOptions[0];
-    $("#sidebarKit").innerHTML = kitOptions.map((label) =>
-      `<option value="${esc(label)}"${kitKeyFor(label) !== "freecam" ? ` title="${esc(SCRIPTED_INPUT_NOTE)}"` : ""} ${label === selectedKit ? "selected" : ""}>${esc(label)}</option>`).join("");
-    const sidebarNote = $("#sidebarKitNote");
-    if (sidebarNote) {
-      sidebarNote.textContent = SCRIPTED_INPUT_NOTE;
-      sidebarNote.classList.toggle("hidden", kitKeyFor(selectedKit) === "freecam");
-    }
-    $("#sidebarRemoveKit").disabled = false;
     $("#sidebarStatus").textContent = state.status || "Ready";
     $("#appVersion").textContent = state.version ? `v${state.version}` : "";
     renderView();
@@ -795,7 +833,7 @@
   }
 
   const FREECAM_KIT_DESC = "Fly the same route for every build. Freecam results are separate from Activity Kit results.";
-  const ACTIVITY_KIT_DESC = "Plays from save games with scripted input: warm-ups 180 s, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each.";
+  const ACTIVITY_KIT_DESC = "Plays from saves using scripted input. The selected kit defines the scenes, warm-ups and pass durations.";
 
   function kitDescription(label) {
     const text = String(label || "");
@@ -816,15 +854,8 @@
 
   function renderRunSetupBar() {
     const project = (state && state.project) || {};
-    const options = kitOptionsFor(project);
-    const selected = project.testKit || options[0];
-    const selectedKey = kitKeyFor(selected, project.testKitKey);
-    const kitSelectOptions = options.map((label) => ({
-      value: label,
-      label,
-      title: kitKeyFor(label) !== "freecam" ? SCRIPTED_INPUT_NOTE : "",
-    }));
-    const scriptedNote = selectedKey !== "freecam" ? `<div class="run-setup-note">${esc(SCRIPTED_INPUT_NOTE)}</div>` : "";
+    const active = activeKit();
+    const selectedKey = active.key;
     const builds = Array.isArray(state && state.builds) ? state.builds : [];
     const selectedCard = selectedBenchBuild();
     const buildOptions = builds.map((card) => ({
@@ -839,18 +870,12 @@
       ? (selectedCard.unsafeReason || "This build is blocked as unsafe.")
       : (selectedCard ? `Build ${selectedCard.name || selectedCard.slug} with the active kit` : "Add a build first");
     return `<div class="glass-card run-setup-bar">
-      <label class="field-label run-setup-label" for="runSetupKit">Kit</label>
-      <div class="run-setup-kit-select">
-        <div class="run-setup-select">${selectHtml("runSetupKit", kitSelectOptions, selected)}</div>
-        ${scriptedNote}
-      </div>
       <label class="field-label run-setup-label" for="benchConsole">Queue console</label>
       <div class="run-setup-select">${selectHtml("benchConsole", [
         { value: "", label: selectedKey === "freecam" ? "Default (Series S)" : "Kit defaults" },
         ...FREECAM_CONSOLES.slice(0, 2)
       ], project.benchmarkConsole || "")}</div>
-      <div class="run-setup-desc" id="benchConsoleHint">${esc(consoleHint(project.benchmarkConsole, selected))}</div>
-      <button class="btn btn-sm" id="openKitSettings">Open kit settings</button>
+      <div class="run-setup-desc" id="benchConsoleHint">${esc(consoleHint(project.benchmarkConsole, active.label))}</div>
       <div class="bench-build-group">
       <label class="field-label run-setup-label" for="runSetupBuild">Build</label>
       ${buildPicker}
@@ -867,52 +892,29 @@
 
   function setupChecklist() {
     const rows = [];
-    const row = (ok, name, detail) => rows.push(`<li><span class="setup-mark">${ok ? "✓" : "○"}</span><div><strong>${esc(name)}</strong><div>${esc(detail)}</div></div></li>`);
+    const row = (ok, name, detail) => rows.push(`<li title="${esc(detail)}"><span class="setup-mark ${ok ? "ok" : ""}">${ok ? "✓" : "○"}</span><div class="setup-text"><strong>${esc(name)}</strong><span>${esc(detail)}</span></div></li>`);
     const project = state.project || {};
-    row(capture?.gameReady, "Game executable", !capture ? "Checking game path…" : capture.gameReady ? (project.game || "Found in the kit configuration.") : "Check the game path in Settings.");
+    row(capture?.gameReady, "Game", !capture ? "Checking…" : capture.gameReady ? "Ready" : "Set in Settings");
     const card = selectedBenchBuild();
-    row(card && !card.blocked && buildHasExe(card), "Build", card ? `${card.name || card.slug} · ${buildStatusFor(card)}` : "Add a build to get started.");
+    row(card && !card.blocked && buildHasExe(card), "Build", card ? `${card.name || card.slug} · ${buildStatusFor(card)}` : "None selected");
     if (project.platform === "linux") {
-      row(capture?.proton, "Proton", capture?.proton ? "Proton found." : capture?.multiple ? "Select one Proton version in config.linux.json." : capture ? "Check the Proton path with run-linux.sh --check." : "Checking Steam folders…");
-      row(capture?.mangohud, "MangoHud", capture?.mangohud ? "Vulkan layer found. Logging is checked during the first pass." : capture?.disabled ? "Logging disabled in config.linux.json." : capture ? "Check the MangoHud Vulkan layer with run-linux.sh --check." : "Checking Vulkan layers…");
-      if (activeKitKey() === "freecam") row(false, "Linux runs", "Select Activity Kit. Freecam requires Windows.");
+      row(capture?.proton, "Proton", capture?.proton ? "Found" : capture?.multiple ? "Pick in config" : capture ? "Check config" : "Checking…");
+      row(capture?.mangohud, "MangoHud", capture?.mangohud ? "Layer found" : capture?.disabled ? "Disabled" : capture ? "Check layer" : "Checking…");
     } else if (project.platform === "windows") {
-      const problem = state.presentmonProblem || (capture?.mayRecord === false ? "Frame capture requires permission. Check Settings." : "");
-      row(!problem && capture?.mayRecord, "PresentMon", problem || (capture?.mayRecord ? "Capture permissions available." : "Checking capture permissions…"));
+      const problem = state.presentmonProblem || (capture?.mayRecord === false ? "Needs permission" : "");
+      row(!problem && capture?.mayRecord, "PresentMon", problem || (capture?.mayRecord ? "Ready" : "Checking…"));
     }
     const count = (state.queue || []).filter(q => !q.paused).length;
-    row(count, "Run queue", count ? `${count} unpaused. Choose Run Selected or Run Queue.` : "Queue a build from Builds.");
-    return `<section id="benchChecklist"><h3>Before you run</h3><ul>${rows.join("")}</ul></section>`;
+    row(count, "Queue", count ? `${count} ready` : "Empty");
+    return `<div class="field-label">Checks</div><ul class="sidebar-checks-list">${rows.join("")}</ul>`;
   }
 
   function refreshChecklist() {
-    const list = $("#benchChecklist");
-    if (list) list.outerHTML = setupChecklist();
+    const box = $("#sidebarChecks");
+    if (box) box.innerHTML = setupChecklist();
   }
 
   function renderBenchmarks() {
-    const results = state.results || {};
-    const history = results.history || [];
-    const last = history.length ? history[history.length - 1] : null;
-    const screen = results.screen || {};
-    const avgFps = screen?.results?.["Average FPS"] ?? last?.capture ?? null;
-    const p99 = last?.p99 ?? null;
-    const freecamMode = activeKitKey() === "freecam";
-    const freecamHistory = Array.isArray(freecam?.history) ? freecam.history : [];
-    const newestFlight = freecamHistory[0] || null;
-    const flightReport = newestFlight ? (newestFlight.measured || newestFlight.warmup || null) : null;
-    const recentAvg = freecamMode ? (flightReport ? fpsText(flightReport.fps) : "-") : (avgFps ?? "-");
-    const recentSecondLabel = freecamMode ? "1% Low" : "P99";
-    const recentSecond = freecamMode ? (flightReport ? fpsText(flightReport.low_1pct_fps) : "-") : (p99 !== null && p99 !== undefined ? `${p99} ms` : "-");
-    const gates = results.gates || {};
-    const gateKeys = ["G1", "G2", "G3", "G4", "Item5"];
-    const gateDots = gateKeys.map((g) => {
-      const raw = gates[g] || "-";
-      const status = displayGateStatus(g, raw);
-      const cls = status === "PASS" ? "pass" : status === "MANUAL" ? "manual" : status === "HOLD" ? "hold" : status === "FAIL" ? "fail" : "idle";
-      const tip = gateTooltip(g, raw);
-      return `<span class="gate-dot-wrap"${tip ? ` title="${esc(tip)}"` : ""}><i class="gate-dot ${cls}"></i>${esc(gateId(g))}</span>`;
-    }).join("");
     const consoleText = liveLogLines.length ? liveLogLines.join("\n") : "Runner output will stream here.";
     return `<div class="view benchmarks-view">
       ${renderHardwareStrip()}
@@ -921,33 +923,26 @@
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
-        <span class="pass" id="livePass">Scene: -</span>
-        <span class="metric" id="liveElapsed">Elapsed: 0.0s</span>
+        <span class="pass" id="livePass">No active run</span>
+        <span class="metric" id="liveElapsed">Elapsed: -</span>
         <span class="metric" id="liveFps">Live FPS: -</span>
         <span class="metric" id="liveVram">VRAM: -</span>
         <span class="metric" id="liveFrametime">Frame: -</span>
         <span class="metric" id="liveDraws">Draws: -</span>
       </div>
-      <div class="bench-split">
-        <section class="bench-main">
-          <div class="glass-card console-card">
-            <div class="console-head"><h2>Live Console</h2><div class="console-head-actions"><span class="console-sub">run:log</span><button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open the folder with the logs">Open Logs Folder</button></div></div>
-            ${!liveLogLines.length && !state.live?.running ? setupChecklist() : ""}
-            <pre class="live-console ${!liveLogLines.length && !state.live?.running ? "hidden" : ""}" id="liveConsole">${esc(consoleText)}</pre>
+      ${renderQueueCard()}
+      <section class="glass-card console-card benchmarks-console" aria-labelledby="liveConsoleTitle">
+        <div class="console-head">
+          <h2 id="liveConsoleTitle">Live Console</h2>
+          <div class="console-head-actions">
+            <span class="console-sub">run:log</span>
+            <button class="link-btn" id="viewResultsLink">View Results</button>
+            <button class="btn btn-sm console-logs-btn" id="openLiveLogsFolder" title="Open the folder with the logs">Open Logs Folder</button>
           </div>
-        </section>
-        <aside class="bench-side">
-          <div class="glass-card recent-card">
-            <div class="recent-head"><h2>Recent Run</h2><button class="link-btn" id="viewResultsLink">View Results</button></div>
-            <div class="recent-metrics">
-              <div class="recent-stat"><div class="k">Avg FPS</div><div class="v">${esc(recentAvg)}</div></div>
-              <div class="recent-stat"><div class="k">${esc(recentSecondLabel)}</div><div class="v">${esc(recentSecond)}</div></div>
-            </div>
-            ${freecamMode ? (newestFlight ? `<div class="hint">Track: ${esc(flightTrack(newestFlight))}</div>` : "") : `<div class="gate-dots">${gateDots}</div>`}
-          </div>
-          ${renderQueueCard()}
-        </aside>
-      </div>
+        </div>
+        ${!liveLogLines.length && !state.live?.running ? `<div class="console-idle muted">Idle - select a build and click Run Selected or Run Queue.</div>` : ""}
+        <pre class="live-console ${!liveLogLines.length && !state.live?.running ? "hidden" : ""}" id="liveConsole">${esc(consoleText)}</pre>
+      </section>
     </div>`;
   }
 
@@ -959,7 +954,7 @@
       try {
         await tauriInvoke("set_benchmark_console", { console: value });
         state.project.benchmarkConsole = value;
-        if ($("#benchConsoleHint")) $("#benchConsoleHint").textContent = consoleHint(value, $("#runSetupKit")?.value);
+        if ($("#benchConsoleHint")) $("#benchConsoleHint").textContent = consoleHint(value, activeKitLabel());
       } catch (err) {
         consoleSelect.value = state.project.benchmarkConsole || "";
         toast(String(err));
@@ -981,8 +976,6 @@
     };
     const liveLogs = $("#openLiveLogsFolder");
     if (liveLogs) liveLogs.onclick = () => call("open_elevated_logs_folder");
-    const runKit = $("#runSetupKit");
-    if (runKit) runKit.onchange = () => call("set_test_kit", runKit.value);
     const runBuild = $("#runSetupBuild");
     if (runBuild) runBuild.onchange = () => {
       selectedBuildSlug = runBuild.value || null;
@@ -1019,10 +1012,125 @@
       pushLiveLog(`Building build: ${slug}`);
       startCall("build_build", slug);
     };
-    const kitSettings = $("#openKitSettings");
-    if (kitSettings) kitSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
+  }
+
+  function wireCleanCacheButtons() {
+    const cleanButtons = $$("[data-clean-caches]", $("#viewRoot"));
+    cleanButtons.forEach((btn) => { btn.onclick = async () => {
+      const oldOnly = btn.dataset.cleanCaches === "old";
+      cleanButtons.forEach((other) => { other.disabled = true; });
+      try {
+        const preview = await call("clean_shader_caches", oldOnly, true);
+        if (!preview || !preview.ok) return;
+        const { caches, skipped, files } = preview.report;
+        const line = (c) => `${c.build} (${c.kind === "freecam" ? `Freecam, ${c.console === "series-x" ? "Series X" : "Series S"}` : "Activity Kit"}): ${c.gb.toFixed(2)} GB`;
+        const list = (rows) => rows.slice(0, 12).map(line).concat(rows.length > 12 ? [`and ${rows.length - 12} more`] : []);
+        const left = skipped.length ? ["", "These stay, because other files are in them or they cannot be checked:", ...list(skipped)] : [];
+        if (!files) {
+          if (left.length) window.alert(["There is no shader cache to delete.", ...left].join("\n"));
+          else toast(oldOnly ? "Old builds have no shader caches." : "There are no shader caches.");
+          return;
+        }
+        const question = [
+          `Delete ${preview.report.gb.toFixed(2)} GB of shader caches (${files.toLocaleString("en-US")} files)?`, "", ...list(caches), ...left, "",
+          "Games, saves, builds and results stay. The next run of these builds makes their shaders again, so it takes longer to start.",
+        ];
+        if (window.confirm(question.join("\n"))) await call("clean_shader_caches", oldOnly, false);
+      } finally {
+        cleanButtons.forEach((other) => { other.disabled = Boolean(state.live && state.live.running); });
+      }
+    }; });
+  }
+
+  // The Kit view is the single home for the active kit selector and kit management.
+  function renderKit() {
+    const s = state.settings || {};
+    const project = (state && state.project) || {};
+    const options = kitOptionsFor(project);
+    const active = activeKit();
+    const selectOptions = options.map((label) => ({
+      value: label,
+      label,
+      title: kitKeyFor(label) !== "freecam" ? SCRIPTED_INPUT_NOTE : "",
+    }));
+    return `<div class="view kit-view">
+      <div class="glass-card kit-module-card">
+        <div class="card-head">
+          <h2 class="card-title">Benchmark Kit</h2>
+          <p class="card-sub">The module used by Benchmarks, Freecam and Results. Change it here once and every page follows.</p>
+        </div>
+        <div class="kit-module-grid">
+          <div class="kit-module-field">
+            <label class="field-label" for="kitSelect">Active Kit</label>
+            ${selectHtml("kitSelect", selectOptions, active.label)}
+          </div>
+          <div class="kit-module-info">
+            <div class="kit-module-name"><span class="pill cyan">${esc(active.name)}</span><span class="hint" id="kitSelectDesc">${esc(kitDescription(active.label))}</span></div>
+            <div class="run-setup-note ${active.key === "freecam" ? "hidden" : ""}" id="kitSelectNote">${esc(SCRIPTED_INPUT_NOTE)}</div>
+          </div>
+        </div>
+        <div class="kit-module-actions">
+          <button class="btn btn-sm" id="kitAdd">Add kit</button>
+          <button class="btn btn-sm btn-ghost" id="kitRemove">Remove kit</button>
+          <button class="btn btn-sm" id="kitOpenSettings">Open kit settings</button>
+        </div>
+      </div>
+      <div class="glass-card kit-workspace-card">
+        <div class="card-head">
+          <h2 class="card-title">Kit &amp; Workspace</h2>
+          <p class="card-sub">Folders, permissions and caches used by the active kit.</p>
+        </div>
+        <div class="kv-list settings-kv">
+          <div class="kv"><span class="k">Project kit</span><span class="v">${esc(s.projectRoot || "-")}</span></div>
+          <div class="kv"><span class="k">Kit root</span><span class="v">${esc(s.kitRoot || "-")}</span></div>
+          <div class="kv"><span class="k">State file</span><span class="v">${esc(s.statePath || "-")}</span></div>
+        </div>
+        <div class="setting-row">
+          <div class="label-col">
+            <div class="label">Benchmarks without administrator rights</div>
+            <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
+              : allowNotice || "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
+          </div>
+          ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
+        </div>
+        <div class="setting-row">
+          <div class="label-col">
+            <div class="label">Shader caches</div>
+            <div class="desc">Free disk space. Old builds are those that are no longer in Meridian or cannot run, and those whose cache did not change for 30 days. You see the size first. Games, saves, builds and results stay.</div>
+          </div>
+          <div class="toolbar-group">
+            <button class="btn btn-sm" data-clean-caches="old" ${state.live && state.live.running ? "disabled" : ""}>Clean old builds</button>
+            <button class="btn btn-sm btn-ghost" data-clean-caches="all" ${state.live && state.live.running ? "disabled" : ""}>Clean all</button>
+          </div>
+        </div>
+        <div class="settings-actions">
+          <button class="btn btn-sm" id="kitRefresh">Refresh</button>
+          <button class="btn btn-sm" id="kitOpenFolder">Open Kit Folder</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function wireKit() {
+    const kitSelect = $("#kitSelect");
+    if (kitSelect) kitSelect.onchange = async () => {
+      const value = kitSelect.value;
+      kitSelect.disabled = true;
+      const result = await call("set_test_kit", value);
+      if (!(result && result.ok)) { kitSelect.value = activeKitLabel(); kitSelect.disabled = false; }
+    };
+    // After these another kit is active. What stands in Settings was read from the kit before, and Save would
+    // write that kit's paths into this one.
+    const otherKit = async (method) => { const result = await call(method); if (result && result.ok) { settingsDraft = {}; renderAll(); } };
+    const add = $("#kitAdd"); if (add) add.onclick = () => otherKit("add_kit");
+    const rem = $("#kitRemove"); if (rem) rem.onclick = () => otherKit("remove_kit");
+    const openSettings = $("#kitOpenSettings");
+    if (openSettings) openSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
+    const openFolder = $("#kitOpenFolder"); if (openFolder) openFolder.onclick = () => call("open_kit_folder");
+    const refresh = $("#kitRefresh"); if (refresh) refresh.onclick = () => refreshState();
+    wireCleanCacheButtons();
   }
 
   function renderBuildRows() {
@@ -1083,17 +1191,31 @@
   const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
   // What the driver holds now, not what the menu asks for.
-  function heapPills(heap) {
+  function heapPills(heap, slug) {
     if (!heap || !heap.state) return "";
     const from = heap.profile ? ` Driver profile: ${heap.profile}.` : "";
     const known = heap.active_mb !== null && heap.active_mb !== undefined;
     const active = known ? pill(`Active: ${heap.active_mb} MB`, heap.state === "active" ? "pass" : "hold", `${heap.text}.${from}`) : "";
+    const setButton = (label) => `<button class="btn btn-sm heap-set-btn" data-heap-set="${esc(slug || "")}" title="Opens Windows UAC and writes the ${esc(heap.wanted_mb)} MB shader heap profile for this build">${esc(label)}</button>`;
     if (heap.state === "active") return active;
     if (heap.state === "needs_admin") return active + pill(`${heap.wanted_mb} MB: Needs Admin / UAC to apply`, "hold",
-      "Close Meridian, right-click it and choose Run as administrator, then run this build once. The setting stays in the driver, so later runs do not need it.");
-    if (heap.state === "pending") return active + pill(`${heap.wanted_mb} MB: set when a run starts`, "hold", heap.text);
-    if (heap.state === "failed") return active + pill(`${heap.wanted_mb} MB: not applied`, "hold", heap.text);
+      "Click Set (UAC) to apply this shader heap profile. The setting stays in the driver, so later runs do not need it.") + setButton("Set (UAC)");
+    if (heap.state === "pending") return active + pill(`${heap.wanted_mb} MB: set when a run starts`, "hold", heap.text) + setButton("Set now");
+    if (heap.state === "failed") return active + pill(`${heap.wanted_mb} MB: not applied`, "hold", heap.text) + setButton("Retry (UAC)");
     return pill("Heap unknown", "hold", heap.text);
+  }
+
+  async function applyHeapSetting(btn) {
+    if (!btn || btn.disabled) return;
+    const slug = btn.dataset.heapSet;
+    if (!slug) return;
+    btn.disabled = true;
+    const label = btn.textContent;
+    btn.textContent = "Setting...";
+    const result = await call("apply_nvidia_heap", slug);
+    // call() renders the new state on success; for a refusal or cancel refresh the pills in place.
+    if (!(result && result.ok) && selectedBuildSlug === slug) await showHeapState();
+    if (btn.isConnected && btn.disabled) { btn.disabled = false; btn.textContent = label; }
   }
 
   async function showHeapState() {
@@ -1101,7 +1223,7 @@
     if (!slug || !$("#buildNvidiaHeapState")) return;
     const answer = await call("nvidia_heap_state", slug);
     const box = $("#buildNvidiaHeapState"); // the page may have been drawn again, or another build picked
-    if (box && slug === selectedBuildSlug) box.innerHTML = heapPills(answer?.heap);
+    if (box && slug === selectedBuildSlug) box.innerHTML = heapPills(answer?.heap, slug);
   }
 
   function renderBuildConfigPanel() {
@@ -1156,8 +1278,21 @@
   }
 
   function renderBuilds() {
+    const tab = buildsTab === "browser" ? "browser" : "mine";
+    const tabs = `<div class="builds-tabs" role="tablist" aria-label="Builds views">
+      <button class="builds-tab ${tab === "mine" ? "active" : ""}" data-builds-tab="mine" role="tab" aria-selected="${tab === "mine" ? "true" : "false"}">My Builds <span class="builds-tab-count">${(state.builds || []).length}</span></button>
+      <button class="builds-tab ${tab === "browser" ? "active" : ""}" data-builds-tab="browser" role="tab" aria-selected="${tab === "browser" ? "true" : "false"}">Build Browser <span class="builds-tab-count">${forge.loaded ? forge.builds.length : "…"}</span></button>
+    </div>`;
+    if (tab === "browser") {
+      return `<div class="view builds-view">
+        <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
+        ${tabs}
+        ${renderForgeBrowser()}
+      </div>`;
+    }
     return `<div class="view builds-view">
       <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
+      ${tabs}
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card builds-list-card">
         <div class="builds-list-head">
@@ -1177,7 +1312,382 @@
     </div>`;
   }
 
+  // ---------------------------------------------------------------------------
+  // Build Browser: build repositories from https://git.gtahub.st/explore/repos
+  // ---------------------------------------------------------------------------
+  function forgeGpusFor(build, detail) {
+    const gpus = [];
+    const add = (list) => {
+      if (!Array.isArray(list)) return;
+      list.forEach((gpu) => { if (gpu && !gpus.includes(gpu)) gpus.push(gpu); });
+    };
+    add(build && build.gpus);
+    add(detail && detail.gpus);
+    const order = ["NVIDIA", "AMD", "Intel"];
+    return gpus.sort((a, b) => order.indexOf(a) - order.indexOf(b));
+  }
+
+  function forgeOsFor(build, detail) {
+    const base = String((build && build.os) || "Windows");
+    const extra = String((detail && detail.os) || "");
+    if (base.includes("Linux") || extra.includes("Linux")) return "Windows · Linux";
+    return base || "Windows";
+  }
+
+  function forgeDetailLoaded(fullName) {
+    return Object.prototype.hasOwnProperty.call(forge.details, fullName);
+  }
+
+  function forgeVersion(build) {
+    return String((forge.details[build.fullName] && forge.details[build.fullName].version) || "").trim();
+  }
+
+  function forgeVersionHtml(build) {
+    if (!forgeDetailLoaded(build.fullName)) {
+      return `<span class="forge-ver mono pending" title="Reading the latest release or tag">…</span>`;
+    }
+    const version = forgeVersion(build);
+    return version
+      ? `<span class="forge-ver mono">${esc(version)}</span>`
+      : `<span class="forge-muted" title="No release or tag on this repository">—</span>`;
+  }
+
+  function forgeGpuHtml(build, detail) {
+    const gpus = forgeGpusFor(build, detail);
+    if (!gpus.length) {
+      return `<span class="forge-muted" title="GPU support is not stated in the repository description or README">—</span>`;
+    }
+    return gpus.map((gpu) => `<span class="forge-vg ${esc(String(gpu).toLowerCase())}">${esc(gpu)}</span>`).join("");
+  }
+
+  function forgeFamilyHue(family) {
+    const hues = { victory: 275, larp: 215, vodka: 25, darner: 175, jaxe: 90, mandy: 330, cnf: 210, tequila: 40, larp_neo: 200 };
+    if (hues[family]) return hues[family];
+    let hash = 0;
+    for (const ch of String(family || "")) hash = (hash * 31 + ch.charCodeAt(0)) % 360;
+    return hash;
+  }
+
+  function forgeFilteredRows() {
+    const q = forge.search.trim().toLowerCase();
+    return forge.builds.filter((build) => {
+      if (q) {
+        const haystack = `${build.name} ${build.fullName} ${build.owner} ${build.description} ${build.family} ${(build.gpus || []).join(" ")}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      if (forge.os) {
+        const os = forgeOsFor(build, forge.details[build.fullName]);
+        if (!os.includes(forge.os)) return false;
+      }
+      if (forge.gpu) {
+        const gpus = forgeGpusFor(build, forge.details[build.fullName]);
+        if (!gpus.includes(forge.gpu)) return false;
+      }
+      return true;
+    });
+  }
+
+  function forgePageRows() {
+    const rows = forgeFilteredRows();
+    const pages = Math.max(1, Math.ceil(rows.length / FORGE_PAGE_SIZE));
+    const page = Math.min(Math.max(1, forge.page), pages);
+    forge.page = page;
+    const start = (page - 1) * FORGE_PAGE_SIZE;
+    return { rows, pages, page, start, items: rows.slice(start, start + FORGE_PAGE_SIZE) };
+  }
+
+  function forgePageItems(page, pages) {
+    if (pages <= 7) return Array.from({ length: pages }, (_, i) => i + 1);
+    const items = [1];
+    if (page > 4) items.push("…");
+    for (let p = Math.max(2, page - 1); p <= Math.min(pages - 1, page + 1); p++) items.push(p);
+    if (page < pages - 3) items.push("…");
+    items.push(pages);
+    return items;
+  }
+
+  function forgeTimeAgo(stamp) {
+    if (!stamp) return "";
+    const seconds = Math.max(0, Math.round((Date.now() - stamp) / 1000));
+    if (seconds < 60) return "just now";
+    const minutes = Math.round(seconds / 60);
+    if (minutes < 60) return `${minutes} min ago`;
+    return `${Math.round(minutes / 60)} h ago`;
+  }
+
+  function forgeChip(label, active, attr, value) {
+    return `<button class="forge-chip${active ? " on" : ""}" ${attr}="${esc(value)}" aria-pressed="${active ? "true" : "false"}">${esc(label)}</button>`;
+  }
+
+  function forgeActionHtml(build) {
+    if (build.inMeridian) {
+      return `<span class="forge-in-meridian" title="${build.installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
+    }
+    const name = esc(build.fullName);
+    const version = forgeVersion(build);
+    const busy = forge.adding.has(build.fullName);
+    const pinned = version
+      ? `<button class="btn btn-sm btn-primary forge-add" data-forge-add="${name}" data-forge-tag="${esc(version)}" title="Add release tag ${esc(version)}"${busy ? " disabled" : ""}>+ Add</button>`
+      : !forgeDetailLoaded(build.fullName)
+        ? `<button class="btn btn-sm btn-primary forge-add" title="Waiting for the release or tag" disabled>+ Add</button>`
+        : "";
+    return `${pinned}${pinned ? " " : ""}<button class="btn btn-sm${pinned ? "" : " btn-primary"} forge-add" data-forge-add="${name}" title="Add without pinning a version"${busy ? " disabled" : ""}>+ Latest</button>`;
+  }
+
+  function renderForgeRow(build) {
+    const detail = forge.details[build.fullName];
+    const hue = forgeFamilyHue(build.family);
+    const initial = esc(String(build.name || "?").trim().charAt(0).toUpperCase() || "?");
+    const installed = Boolean(build.installed);
+    const action = forgeActionHtml(build);
+    return `<tr data-forge-full="${esc(build.fullName)}">
+      <td><div class="forge-build-cell"><span class="forge-avatar" style="--fa-h:${hue}">${initial}</span><div class="forge-build-text"><div class="forge-build-name">${esc(build.name)}</div><div class="forge-build-full" title="${esc(build.fullName + (build.description ? " · " + build.description : ""))}">${esc(build.fullName)}</div></div></div></td>
+      <td data-forge-cell="version">${forgeVersionHtml(build)}</td>
+      <td><span class="forge-pill ${installed ? "installed" : "notinstalled"}"><span class="forge-dot"></span>${installed ? "Installed" : "Not installed"}</span></td>
+      <td data-forge-cell="os" class="forge-os">${esc(forgeOsFor(build, detail))}</td>
+      <td><span class="forge-fam" style="--fh:${hue}">${esc(build.family)}</span></td>
+      <td data-forge-cell="gpu">${forgeGpuHtml(build, detail)}</td>
+      <td class="forge-action-cell" data-forge-cell="action">${action}</td>
+    </tr>`;
+  }
+
+  function renderForgeBrowser() {
+    if (!forge.loaded && forge.loading) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span class="forge-spinner"></span><span>Scanning git.gtahub.st/explore/repos…</span></div></div>`;
+    }
+    if (!forge.loaded && forge.error) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span>${esc(forge.error)}</span><button class="btn btn-sm btn-primary" id="forgeRetry">Retry</button></div></div>`;
+    }
+    if (!forge.loaded) {
+      return `<div class="glass-card forge-card"><div class="forge-loading"><span>Open the browser to load builds from git.gtahub.st.</span></div></div>`;
+    }
+    const info = forgePageRows();
+    const { rows, pages, page, start, items } = info;
+    const total = rows.length;
+    const first = total ? start + 1 : 0;
+    const last = Math.min(total, start + FORGE_PAGE_SIZE);
+    const body = items.length
+      ? items.map(renderForgeRow).join("")
+      : `<tr><td colspan="7" class="empty-state">No builds match these filters.</td></tr>`;
+    const pager = [
+      `<button class="forge-pg" data-forge-page="${page - 1}" ${page <= 1 ? "disabled" : ""} aria-label="Previous page">‹</button>`,
+      ...forgePageItems(page, pages).map((item) => item === "…"
+        ? `<span class="forge-pg more">…</span>`
+        : `<button class="forge-pg${item === page ? " on" : ""}" data-forge-page="${item}" aria-current="${item === page ? "page" : "false"}">${item}</button>`),
+      `<button class="forge-pg" data-forge-page="${page + 1}" ${page >= pages ? "disabled" : ""} aria-label="Next page">›</button>`,
+    ].join("");
+    return `<div class="glass-card forge-card">
+      <div class="forge-toolbar">
+        <label class="forge-search" for="forgeSearch">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m20 20-3.5-3.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+          <input id="forgeSearch" type="search" placeholder="Search builds, owners, families…" value="${esc(forge.search)}" autocomplete="off" spellcheck="false" />
+        </label>
+        <div class="forge-filter-group">
+          <span class="forge-filter-label">OS</span>
+          ${forgeChip("All", !forge.os, "data-forge-os", "")}
+          ${forgeChip("Windows", forge.os === "Windows", "data-forge-os", "Windows")}
+          ${forgeChip("Linux", forge.os === "Linux", "data-forge-os", "Linux")}
+        </div>
+        <div class="forge-filter-group">
+          <span class="forge-filter-label">GPU</span>
+          ${forgeChip("All", !forge.gpu, "data-forge-gpu", "")}
+          ${["NVIDIA", "AMD", "Intel"].map((gpu) => forgeChip(gpu, forge.gpu === gpu, "data-forge-gpu", gpu)).join("")}
+        </div>
+        <button class="btn btn-sm" id="forgeRefresh" ${forge.loading ? "disabled" : ""}>${forge.loading ? "Refreshing…" : "Refresh"}</button>
+      </div>
+      <div class="forge-meta">
+        <span>${total} build${total === 1 ? "" : "s"} matched · ${forge.scanned} repos scanned · cached ${esc(forgeTimeAgo(forge.fetchedAt))}${forge.error ? ` · ${esc(forge.error)}` : ""}${forge.loading ? " · refreshing…" : ""}</span>
+        <span>Versions load for the visible rows only</span>
+      </div>
+      <div class="table-wrap forge-table-wrap">
+        <table class="forge-table">
+          <thead><tr><th>Build</th><th>Version</th><th>Installed</th><th>OS</th><th>Family</th><th>GPU</th><th>Action</th></tr></thead>
+          <tbody>${body}</tbody>
+        </table>
+      </div>
+      <div class="forge-pager">
+        <span>Showing ${first}–${last} of ${total} builds</span>
+        <div class="forge-pages">${pager}</div>
+      </div>
+    </div>
+    <div class="forge-note"><span class="forge-info">i</span><span>Repositories come from <span class="mono">git.gtahub.st/explore/repos</span>. Family, OS and GPU tags are inferred from the repo name, description and README; the version is the latest release or tag. + Add pins that tag; + Latest queues an unpinned build. Refresh re-scans the forge.</span></div>`;
+  }
+
+  function rerenderBuildsKeepScroll(focusSearch) {
+    if (current !== "builds") return;
+    const root = $("#viewRoot");
+    const top = root ? root.scrollTop : 0;
+    const active = document.activeElement;
+    const hadSearchFocus = focusSearch || Boolean(active && active.id === "forgeSearch");
+    renderView();
+    if (root) root.scrollTop = top;
+    if (hadSearchFocus) {
+      const input = $("#forgeSearch");
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        try { input.setSelectionRange(end, end); } catch (_) {}
+      }
+    }
+  }
+
+  async function loadForgeBuilds(force = false) {
+    if (forge.loading) return;
+    if (forge.loaded && !force) { ensureForgeDetails(); return; }
+    forge.loading = true;
+    forge.error = "";
+    rerenderBuildsKeepScroll(false);
+    try {
+      const bridge = api();
+      if (!bridge || typeof bridge.browse_forge_builds !== "function") throw new Error("Meridian bridge is not ready");
+      const res = await bridge.browse_forge_builds();
+      if (res && res.ok) {
+        forge.builds = Array.isArray(res.builds) ? res.builds : [];
+        forge.scanned = Number(res.scanned) || forge.builds.length;
+        forge.loaded = true;
+        forge.fetchedAt = Date.now();
+        forge.page = 1;
+        if (force) { forge.details = {}; forge.pending = {}; }
+      } else {
+        forge.error = (res && res.message) || "Could not load the build browser.";
+      }
+    } catch (err) {
+      forge.error = String(err && err.message ? err.message : err);
+    }
+    forge.loading = false;
+    rerenderBuildsKeepScroll(false);
+    ensureForgeDetails();
+  }
+
+  function updateForgeRow(fullName) {
+    if (current !== "builds" || buildsTab !== "browser") return;
+    const build = forge.builds.find((item) => item.fullName === fullName);
+    if (!build) return;
+    const detail = forge.details[fullName];
+    $$("tr[data-forge-full]", $("#viewRoot")).forEach((row) => {
+      if (row.dataset.forgeFull !== fullName) return;
+      const version = row.querySelector("[data-forge-cell='version']");
+      if (version) version.innerHTML = forgeVersionHtml(build);
+      const os = row.querySelector("[data-forge-cell='os']");
+      if (os) os.textContent = forgeOsFor(build, detail);
+      const gpu = row.querySelector("[data-forge-cell='gpu']");
+      if (gpu) gpu.innerHTML = forgeGpuHtml(build, detail);
+      const action = row.querySelector("[data-forge-cell='action']");
+      if (action) {
+        action.innerHTML = forgeActionHtml(build);
+        wireForgeAdd(action);
+      }
+    });
+  }
+
+  function ensureForgeDetails() {
+    if (current !== "builds" || buildsTab !== "browser" || !forge.loaded) return;
+    const bridge = api();
+    const { items } = forgePageRows();
+    for (const build of items) {
+      const key = build.fullName;
+      if (forgeDetailLoaded(key) || forge.pending[key]) continue;
+      forge.pending[key] = true;
+      if (!bridge || typeof bridge.forge_repo_details !== "function") {
+        forge.details[key] = { version: "", os: "", gpus: [] };
+        delete forge.pending[key];
+        updateForgeRow(key);
+        continue;
+      }
+      bridge.forge_repo_details(key).then((res) => {
+        forge.details[key] = (res && res.ok)
+          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [] }
+          : { version: "", os: "", gpus: [] };
+      }).catch(() => {
+        forge.details[key] = { version: "", os: "", gpus: [] };
+      }).finally(() => {
+        delete forge.pending[key];
+        updateForgeRow(key);
+      });
+    }
+  }
+
+  function wireForgeAdd(root) {
+    $$("[data-forge-add]", root).forEach((btn) => {
+      btn.onclick = async () => {
+        if (btn.disabled) return;
+        const fullName = btn.dataset.forgeAdd;
+        const build = forge.builds.find((item) => item.fullName === fullName);
+        if (!build || !build.cloneUrl || build.inMeridian || forge.adding.has(fullName)) return;
+        // Read the rendered tag, not a later background lookup. Latest is explicit.
+        const tag = btn.dataset.forgeTag || null;
+        forge.adding.add(fullName);
+        // Keep the clicked control stable until the request finishes.
+        $$("[data-forge-add]", root).filter((item) => item.dataset.forgeAdd === fullName)
+          .forEach((item) => { item.disabled = true; });
+        try {
+          const result = await call("add_builds", build.cloneUrl, tag);
+          if (result && result.ok) build.inMeridian = true;
+        } finally {
+          forge.adding.delete(fullName);
+          const currentBuild = forge.builds.find((item) => item.fullName === fullName);
+          if (currentBuild && build.inMeridian) currentBuild.inMeridian = true;
+          updateForgeRow(fullName);
+        }
+      };
+    });
+  }
+
+  function wireForgeBrowser() {
+    const retry = $("#forgeRetry");
+    if (retry) retry.onclick = () => loadForgeBuilds(true);
+    const refresh = $("#forgeRefresh");
+    if (refresh) refresh.onclick = () => loadForgeBuilds(true);
+    const search = $("#forgeSearch");
+    if (search) search.oninput = () => {
+      forge.search = search.value;
+      forge.page = 1;
+      rerenderBuildsKeepScroll(true);
+    };
+    $$("[data-forge-os]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        forge.os = btn.dataset.forgeOs || "";
+        forge.page = 1;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    $$("[data-forge-gpu]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        forge.gpu = btn.dataset.forgeGpu || "";
+        forge.page = 1;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    $$("[data-forge-page]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        if (btn.disabled) return;
+        const page = Number(btn.dataset.forgePage);
+        if (!Number.isFinite(page) || page < 1) return;
+        forge.page = page;
+        rerenderBuildsKeepScroll(false);
+      };
+    });
+    wireForgeAdd($("#viewRoot"));
+    ensureForgeDetails();
+  }
+
   function wireBuilds() {
+    $$("[data-builds-tab]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = () => {
+        const next = btn.dataset.buildsTab === "browser" ? "browser" : "mine";
+        if (next === buildsTab) return;
+        buildsTab = next;
+        renderView();
+        if (buildsTab === "browser") {
+          if (!forge.loaded && !forge.loading) loadForgeBuilds(false);
+          else if (forge.loaded) ensureForgeDetails();
+        }
+      };
+    });
+    if (buildsTab === "browser") {
+      wireForgeBrowser();
+      return;
+    }
     const add = $("#openAddBuild");
     if (add) add.onclick = openModal;
     const imp = $("#importLocalBuild");
@@ -1274,6 +1784,22 @@
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
+  function queueStatusBadge(row) {
+    const raw = String((row && row.status) || "").trim();
+    const lower = raw.toLowerCase();
+    let label = "Ready";
+    let cls = "ready";
+    if (row && row.paused) { label = "Paused"; cls = "paused"; }
+    else if (lower === "running" || lower === "active") { label = "Running"; cls = "running"; }
+    else if (lower === "error" || lower === "failed") { label = "Error"; cls = "error"; }
+    else if (lower === "cancelled" || lower === "canceled") { label = "Cancelled"; cls = "cancelled"; }
+    else if (lower === "completed" || lower === "complete" || lower === "done") { label = "Done"; cls = "done"; }
+    else if (lower === "paused") { label = "Paused"; cls = "paused"; }
+    else if (lower === "queued" || lower === "ready" || lower === "") { label = "Ready"; cls = "ready"; }
+    else { label = raw; cls = "neutral"; }
+    return `<span class="queue-badge ${cls}"><i aria-hidden="true"></i>${esc(label)}</span>`;
+  }
+
   function renderQueueCard() {
     const rows = state.queue || [];
     // An item that left the queue is in no row, but its id stayed selected and went out with the next action.
@@ -1284,14 +1810,28 @@
       const key = String(row.testKitKey || "").trim().toLowerCase() || kitKeyFor(row.testKit);
       return key !== "freecam";
     });
-    const body = rows.length ? rows.map((row) => `
-      <tr data-queue-id="${esc(row.id)}" class="${selectedQueue.has(row.id) ? "selected" : ""}">
-        <td><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
-        <td class="mono">${esc(row.revision)}</td>
-        <td>${esc(row.testKit)}</td>
-        <td><div>${pill(row.status)}</div>${row.lastResult ? `<div class="build-meta queue-last-result">${esc(row.lastResult)}</div>` : ""}${row.lastResult && PERM_BLOCK_RE.test(row.lastResult) ? `<div class="queue-perm-fix">${permFixButtonHtml(row.lastResult)}</div>` : ""}</td>
-      </tr>`).join("") : "";
-    const table = rows.length ? `<div class="table-wrap"><table>
+    const body = rows.length ? rows.map((row) => {
+      const err = String(row.lastResult || "").trim();
+      const selected = selectedQueue.has(row.id);
+      const main = `<tr data-queue-id="${esc(row.id)}" class="queue-row ${selected ? "selected" : ""}">
+        <td class="queue-build-cell"><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
+        <td class="mono queue-ref-cell">${esc(row.revision)}</td>
+        <td class="queue-kit-cell">${esc(row.testKit)}</td>
+        <td class="queue-status-cell">${queueStatusBadge(row)}</td>
+      </tr>`;
+      if (!err) return main;
+      const isError = /error|fail|cancel/i.test(String(row.status || ""));
+      const tag = isError ? "Error" : "Note";
+      return `${main}<tr class="queue-error-row" data-queue-error-row="${esc(row.id)}">
+        <td colspan="4"><div class="queue-error-box">
+          <span class="queue-error-tag ${isError ? "is-error" : ""}">${tag}</span>
+          <span class="queue-error-msg" title="${esc(err)}">${esc(err)}</span>
+          ${PERM_BLOCK_RE.test(err) ? permFixButtonHtml(err) : ""}
+          <button class="link-btn queue-error-toggle" type="button" data-queue-error-toggle="${esc(row.id)}" aria-expanded="false">Show full</button>
+        </div></td>
+      </tr>`;
+    }).join("") : "";
+    const table = rows.length ? `<div class="table-wrap queue-table-wrap"><table class="queue-table">
         <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
         <tbody>${body}</tbody>
       </table></div>` : `<div class="queue-empty">
@@ -1303,8 +1843,11 @@
         </div>
       </div>`;
     return `<div class="glass-card queue-card">
-      <h2 class="card-title">Run Queue</h2>
-      <p class="card-sub">Select rows to reorder, pause, remove or run.</p>
+      <div class="queue-head">
+        <div><h2 class="card-title">Run Queue</h2>
+        <p class="card-sub">Select rows to reorder, pause, remove or run.</p></div>
+        <span class="queue-count">${rows.length} ${rows.length === 1 ? "build" : "builds"}</span>
+      </div>
       ${table}
       ${showPresentmon ? `<p class="card-sub" role="alert">${esc(state.presentmonProblem)}</p>` : ""}
       <div class="queue-toolbar">
@@ -1325,12 +1868,26 @@
 
   function wireQueue() {
     $$("tr[data-queue-id]", $("#viewRoot")).forEach((row) => {
-      row.onclick = () => {
+      row.onclick = (event) => {
+        if (event.target && event.target.closest("button, a")) return;
         const id = row.dataset.queueId;
         if (selectedQueue.has(id)) selectedQueue.delete(id); else selectedQueue.add(id);
         row.classList.toggle("selected", selectedQueue.has(id));
       };
-      row.ondblclick = () => { if (!starting) startCall("queue_action", "run_selected", [row.dataset.queueId]); };
+      row.ondblclick = (event) => {
+        if (event.target && event.target.closest("button, a")) return;
+        if (!starting) startCall("queue_action", "run_selected", [row.dataset.queueId]);
+      };
+    });
+    $$("[data-queue-error-toggle]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = (event) => {
+        event.stopPropagation();
+        const row = btn.closest("tr");
+        if (!row) return;
+        const open = row.classList.toggle("expanded");
+        btn.setAttribute("aria-expanded", open ? "true" : "false");
+        btn.textContent = open ? "Show less" : "Show full";
+      };
     });
     $$("[data-queue-action]", $("#viewRoot")).forEach((btn) => {
       btn.onclick = () => {
@@ -2440,7 +2997,8 @@
     const runs = resultRuns();
     const failed = Array.isArray(state.failedRuns) ? state.failedRuns : [];
     const history = Array.isArray(freecam?.history) ? freecam.history : [];
-    const kitKey = activeKitKey();
+    const active = activeKit();
+    const kitKey = active.key;
     if (resultsTab === null || kitKey !== lastKitKeyForTab) {
       resultsTab = kitKey === "freecam" ? "freecam" : "savegame";
       lastKitKeyForTab = kitKey;
@@ -2457,6 +3015,7 @@
           ${tabButton("savegame", KIT_ACTIVITY_LABEL, runs.length + failed.length, !freeActive, "resultsTabSavegame")}
         </div>
         <div class="results-tabs results-mode-tabs" role="group" aria-label="View">${modeButton("runs", "Runs")}${modeButton("compare", "Compare A/B")}${modeButton("ranking", "Ranking")}${modeButton("gates", "Gates")}</div>
+        <span class="kit-context-pill results-kit-context" title="Active kit from the Kit view">Active kit: ${esc(active.name)}</span>
       </div>
       <div class="results-panel" id="resultsPanel" role="tabpanel" aria-labelledby="${freeActive ? "resultsTabFreecam" : "resultsTabSavegame"}">
         ${panel}
@@ -2834,7 +3393,7 @@
     const gates = check.gates || {};
     const gatePills = ["G1", "G2", "G3", "G4", "Item5"].filter((k) => gates[k]).map((k) =>
       pill(`${gateId(k)}: ${displayGateStatus(k, gates[k].status)}`, badgeClass(displayGateStatus(k, gates[k].status)), gates[k].detail || "")).join("");
-    const parity = check.parity ? pill(`Console settings: ${check.parity.status}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
+    const parity = check.parity ? pill(`Console settings: ${formatGateStatus(check.parity.status)}`, badgeClass(check.parity.status), check.parity.detail || "") : "";
     const heapMb = flight.nvidia_heap?.active_mb;
     const heap = heapMb ? pill(`Shader heap: ${heapMb} MB`, flight.nvidia_heap.state === "active" ? "pass" : "hold", flight.nvidia_heap.text) : "";
     const beside = flight.background;
@@ -2887,19 +3446,21 @@
   }
 
   function renderRouteRows() {
-    if (!freecam) return `<span></span><div class="hint">Loading...</div>`;
+    if (!freecam) return `<div class="freecam-field"><span class="field-label">Track or route</span><div class="hint">Loading...</div></div>`;
     const routes = freecam.routes || [];
     const route = routes.find((r) => r.file === freecam.route);
     const about = (r) => r.track ? `${r.name} (track, ${r.zones} zones)` : r.name;
     const note = !freecam.runner?.ok ? freecam.runner?.message || "Meridian's own flight program is missing."
       : !route ? "There is no route yet. Record one below."
       : `${Math.round(route.seconds)} s, ${route.track ? "starts at " : ""}${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Meridian." : "Recorded on this PC."} The queue flies it too.`;
-    return `<label class="field-label" for="freecamRoute">Track or route</label>
+    return `<div class="freecam-field">
+          <label class="field-label" for="freecamRoute">Track or route</label>
           <div class="freecam-tool">
             ${routes.length ? selectHtml("freecamRoute", routes.map((r) => ({ value: r.file, label: about(r), title: cleanPath(r.file) })), freecam.route) : `<div class="hint">None</div>`}
             ${route && !route.bundled ? `<button class="btn btn-sm btn-danger" id="freecamRouteDelete">Delete</button>` : ""}
           </div>
-          <span></span><div class="hint ${freecam.runner?.ok && route ? "" : "freecam-warn"}">${esc(note)}</div>`;
+          <div class="hint ${freecam.runner?.ok && route ? "" : "freecam-warn"}">${esc(note)}</div>
+        </div>`;
   }
 
   /** The state of the recorder in words, and which of its buttons work now. */
@@ -2960,24 +3521,45 @@
     }
     const running = Boolean(state.live?.running);
     const ready = freecamToolReady() && freecamForm.slug && !running;
-    return `<div class="view">
-      <div class="glass-card">
-        <h2 class="card-title">Freecam Flight</h2>
-        <p class="card-sub">Flies the camera along the same track or route for every build. The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+    const active = activeKit();
+    return `<div class="view freecam-view">
+      <div class="glass-card freecam-flight-card">
+        <div class="card-head freecam-head">
+          <div>
+            <h2 class="card-title">Freecam Flight</h2>
+            <p class="card-sub">Flies the camera along the same track or route for every build. The first flight compiles the shaders, the second one is measured. Results stay on this PC.</p>
+          </div>
+          <span class="kit-context-pill" title="Active kit from the Kit view">Active kit: ${esc(active.name)}</span>
+        </div>
         <div class="freecam-form">
           ${renderRouteRows()}
-          <label class="field-label" for="freecamBuild">Build</label>
-          ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
-            : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
-          <label class="field-label" for="freecamConsole">Console settings</label>
-          ${selectHtml("freecamConsole", FREECAM_CONSOLES, freecamForm.consoles)}
-          <span></span><div class="hint" id="freecamMemory">${esc(freecamMemory(freecamForm.consoles))}</div>
-          <label class="field-label" for="freecamCap">Frame rate cap</label>
-          ${selectHtml("freecamCap", FREECAM_CAPS, freecamForm.cap)}
-          <span></span><label class="freecam-check"><input type="checkbox" id="freecamSkip" ${freecamForm.skipWarmup ? "checked" : ""} /> Skip the warm-up flight (only if this build already flew: shader stutter lowers the result)</label>
-          <label class="field-label" for="freecamRepeats">Flights in a row</label>
-          ${selectHtml("freecamRepeats", FREECAM_REPEATS, freecamForm.repeats)}
-          <span></span><label class="freecam-check"><input type="checkbox" id="freecamIdle" ${freecamForm.waitIdle ? "checked" : ""} /> Wait until other programs are quiet before each flight (10 minutes at most)</label>
+          <div class="freecam-field">
+            <label class="field-label" for="freecamBuild">Build</label>
+            ${builds.length ? selectHtml("freecamBuild", builds.map((card) => ({ value: card.slug, label: card.name || card.slug })), freecamForm.slug)
+              : `<div class="hint">No build has an exe yet. Build one on the Benchmarks page first.</div>`}
+          </div>
+          <div class="freecam-field">
+            <label class="field-label" for="freecamConsole">Console settings</label>
+            ${selectHtml("freecamConsole", FREECAM_CONSOLES, freecamForm.consoles)}
+            <div class="hint" id="freecamMemory">${esc(freecamMemory(freecamForm.consoles))}</div>
+          </div>
+          <div class="freecam-field">
+            <label class="field-label" for="freecamCap">Frame rate cap</label>
+            ${selectHtml("freecamCap", FREECAM_CAPS, freecamForm.cap)}
+            <div class="hint">240 FPS is the standard cap used by queued flights.</div>
+          </div>
+          <div class="freecam-field">
+            <label class="field-label" for="freecamRepeats">Flights in a row</label>
+            ${selectHtml("freecamRepeats", FREECAM_REPEATS, freecamForm.repeats)}
+            <div class="hint">Repeats the measured flight to show how far equal flights spread.</div>
+          </div>
+          <div class="freecam-field freecam-checks-field">
+            <span class="field-label">Options</span>
+            <div class="freecam-checks">
+              <label class="freecam-check"><input type="checkbox" id="freecamSkip" ${freecamForm.skipWarmup ? "checked" : ""} /> <span>Skip the warm-up flight <span class="check-note">(only if this build already flew; shader stutter lowers the result)</span></span></label>
+              <label class="freecam-check"><input type="checkbox" id="freecamIdle" ${freecamForm.waitIdle ? "checked" : ""} /> <span>Wait until other programs are quiet before each flight <span class="check-note">(10 minutes at most)</span></span></label>
+            </div>
+          </div>
         </div>
         <div class="freecam-actions">
           <button class="btn btn-primary" id="freecamStart" ${ready ? "" : "disabled"}>Start Flight</button>
@@ -2985,18 +3567,20 @@
           <button class="link-btn" id="freecamConsoleLink">Live Console</button>
         </div>
         <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${noticeHtml(freecamNotice)}</div>
-      </div>
-      ${renderRecorder()}
-      <div class="glass-card status-strip" id="statusStrip">
-        <div class="strip-title">LIVE RUN STATUS</div>
-        <span class="state" id="liveState">IDLE</span>
-        <span class="pass" id="livePass">Scene: -</span>
-        <span class="metric" id="liveElapsed">Elapsed: 0.0s</span>
-        <span class="metric" id="liveFps">Live FPS: -</span>
+        <div class="glass-card status-strip" id="statusStrip">
+          <div class="strip-title">LIVE RUN STATUS</div>
+          <span class="state" id="liveState">IDLE</span>
+          <span class="pass" id="livePass">No active run</span>
+          <span class="metric" id="liveElapsed">Elapsed: -</span>
+          <span class="metric" id="liveFps">Live FPS: -</span>
+          <span class="metric" id="liveVram">VRAM: -</span>
+          <span class="metric" id="liveFrametime">Frame: -</span>
+        </div>
       </div>
       ${renderFreecamCompare(history)}
       ${history.length ? history.slice(0, 30).map(renderFlight).join("") : `<div class="glass-card empty-state">No flights yet.</div>`}
       ${history.length > 30 ? `<div class="hint">Showing the newest 30 of ${history.length} flights. Older ones are in ${esc(freecam.root)}.</div>` : ""}
+      ${renderRecorder()}
     </div>`;
   }
 
@@ -3091,6 +3675,7 @@
       id: flightRowId(flight), build: flight.slug || flight.build || "", name: [flight.build || flight.slug || "Flight", version].filter(Boolean).join(" "),
       time: Date.parse(flight.started_utc || "") || 0, label: [flightDateShort(flight.started_utc), flight.console_label || flight.console, flightTrack(flight)].filter(Boolean).join(DOT),
       overall: check.overall || "", gates: { ...(check.parity ? { Parity: check.parity } : {}), ...(check.gates || {}) }, settings: check.parity?.status || "",
+      entryPoint: check.entryPoint || check.entry_point || flight.entryPoint || flight.entry_point || "",
       findings: logNotes(check), status: flightStatusPill(flight), reason: outcomeReasonHtml(flight),
       folder: flight.dir ? `<button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button>` : "",
     };
@@ -3104,6 +3689,7 @@
       id: run.id, build, name: build, time: runTime(run) ?? 0, label: [runDateText(run), runRefText(run), run.profile, isLinuxRun(run) ? "Linux" : ""].filter(Boolean).join(DOT),
       // The backend settles this already. A PASS never stands next to console values that did not hold.
       overall: held === false && badgeClass(run.gateOverall) === "pass" ? "HOLD" : run.gateOverall || "", gates: receipt.gates || {},
+      entryPoint: receipt.entryPoint || receipt.entry_point || receipt.scoredEntryPoint || receipt.scored_entry_point || "",
       settings: held === true ? "PASS" : held === false ? "FAIL" : "", findings: [], status: runStatusPill(run), reason: outcomeReasonHtml(run),
       folder: `<button class="btn btn-sm" data-run-folder="${esc(run.id)}" ${zipButtonAttrs(run, "Show in folder")}>Show ZIP</button>`, made: receipt.generatedUtc || "",
     };
@@ -3116,7 +3702,7 @@
     return [kitGates({ id: "receipt", build: live.label || "Newest receipt", date: live.generatedUtc, gateReceipt: live, gateOverall: live.overall, consoleValuesHeld: live.consoleValuesHeld, status: live.runStatus || "Recorded" })];
   }
 
-  function gateCards(gates) {
+  function gateCards(gates, entryPoint = "") {
     const hasReceipt = Object.keys(gates).length > 0;
     return GATES.map(([id, key, caption]) => {
       const gate = gates[key] || (key === "Item5" && gates["Item 5"]) || {};
@@ -3124,10 +3710,15 @@
       const unchecked = rawStatus === "-";
       const status = unchecked && hasReceipt ? "NOT CHECKED" : displayGateStatus(key, rawStatus);
       const tip = gateTooltip(key, rawStatus);
+      const entry = id === "G6"
+        ? (gate.entry_point || gate.entryPoint || entryPoint || "not recorded")
+        : "";
+      const detail = gate.detail || (unchecked ? (hasReceipt ? "This run's receipt has no check for it." : "No receipt") : "");
+      const shownDetail = id === "G6" ? [detail, `Entry point: ${entry}`].filter(Boolean).join(" · ") : detail;
       return `<div class="gate-card ${badgeClass(status)}"${tip ? ` title="${esc(tip)}"` : ""}>
         <div class="gate-status">${esc(status)}</div>
         <div class="gate-caption">${esc(`${id} ${caption}`)}</div>
-        <div class="gate-detail">${esc(gate.detail || (unchecked ? (hasReceipt ? "This run's receipt has no check for it." : "No receipt") : ""))}</div>
+        <div class="gate-detail">${esc(shownDetail)}</div>
       </div>`;
     }).join("");
   }
@@ -3164,12 +3755,12 @@
         <div class="section-head" style="justify-content:space-between;">
           <div><h2 class="card-title">${esc(run.name)}</h2><div class="card-sub">${esc(run.label)}</div></div>
           <div class="run-head-controls">${run.status}
-            ${pill(`Overall: ${run.overall || "-"}`, badgeClass(run.overall))}
-            ${pill(`Console settings: ${run.settings || "-"}`, badgeClass(run.settings))}
+            ${pill(`Overall: ${formatGateStatus(run.overall || "-")}`, badgeClass(run.overall))}
+            ${pill(`Console settings: ${formatGateStatus(run.settings || "-")}`, badgeClass(run.settings))}
             ${run.folder}</div>
         </div>
         ${run.reason}
-        <div class="gates-grid">${gateCards(run.gates)}</div>
+        <div class="gates-grid">${gateCards(run.gates, run.entryPoint)}</div>
         ${anyManual ? `<div class="gate-note">${esc(MANUAL_GATE_NOTE)}</div>` : ""}
         ${run.findings.length ? `<div class="sub-heading">Log check</div><div class="kv-list">${run.findings.map((finding) => `<div class="kv"><span class="k">${esc(finding.what)}</span><span class="v">${esc(finding.evidence)}</span></div>`).join("")}</div>` : ""}
       </div>` : ""}
@@ -3201,30 +3792,26 @@
     const noticeClass = updateState.error ? "" : "hidden";
     const betaEnabled = Boolean(state && state.beta_updates);
     const channelLabel = betaEnabled ? "beta" : (state && state.update_channel) || "stable";
-    return `<div class="glass-card" style="grid-column:1/-1;">
-      <h2 class="card-title">App Updates</h2>
-      <p class="card-sub">Meridian was called Dora Bench until v0.2.0-rc3a. Settings, builds and results are the same.</p>
-      <p class="card-sub">Meridian checks GitHub only when you click Check for updates. No background update request is made. The download is verified before it is installed.</p>
-      <div class="kv-list">
-        <div class="kv"><span class="k">Installed version</span><span class="v">v${esc(state.version || "-")}</span></div>
-        <div class="kv"><span class="k">Channel</span><span class="v" id="updateChannel">${esc(channelLabel)}</span></div>
-        <div class="kv"><span class="k">Status</span><span class="v" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
+    return `<div class="glass-card update-card">
+      <div class="update-card-head">
+        <h2 class="card-title">App Updates</h2>
+        <span class="update-channel-pill"><span id="updateChannel">${esc(channelLabel)}</span> channel</span>
       </div>
-      <div class="setting-row" style="margin-top:10px;">
-        <div class="label-col">
-          <div class="label">Receive beta updates</div>
-          <div class="desc">Check the opt-in beta channel (meridian-beta.json) for pre-release builds when you click Check for updates.</div>
+      <div class="update-grid">
+        <div class="update-info">
+          <div class="update-version-row"><span class="update-k">Installed version</span><strong class="update-version">v${esc(state.version || "-")}</strong></div>
+          <div class="update-status-row"><span class="update-k">Status</span><span class="update-status" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
+          <p class="card-sub update-note">Meridian was called Dora Bench until v0.2.0-rc3a. It checks GitHub only when you click Check for updates; the download is verified before it is installed.</p>
         </div>
-        <label style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);">
-          <input type="checkbox" id="settingsBetaUpdates" ${betaEnabled ? "checked" : ""} />
-          Beta channel
-        </label>
-      </div>
-      <div class="card-sub ${updateState.notes ? "" : "hidden"}" id="updateNotes" style="white-space:pre-wrap;margin-top:8px;">${esc(updateState.notes || "")}</div>
-      <div class="inline-notice ${noticeClass}" id="updateNotice" role="alert">${esc(updateState.error || "")}</div>
-      <div class="toolbar-group" style="margin-top:10px;">
-        <button class="btn btn-sm" id="checkUpdates" ${updateState.busy ? "disabled" : ""}>Check for updates</button>
-        <button class="btn btn-sm btn-primary ${updateState.available ? "" : "hidden"}" id="installUpdate" ${updateState.busy || (state.live && state.live.running) ? "disabled" : ""}>Install update and restart</button>
+        <div class="update-side">
+          <label class="update-beta"><input type="checkbox" id="settingsBetaUpdates" ${betaEnabled ? "checked" : ""} /><span><strong>Beta channel</strong><small>Check meridian-beta.json for pre-release builds</small></span></label>
+          <div class="card-sub ${updateState.notes ? "" : "hidden"} update-notes" id="updateNotes">${esc(updateState.notes || "")}</div>
+          <div class="inline-notice ${noticeClass}" id="updateNotice" role="alert">${esc(updateState.error || "")}</div>
+          <div class="toolbar-group update-buttons">
+            <button class="btn btn-sm" id="checkUpdates" ${updateState.busy ? "disabled" : ""}>Check for updates</button>
+            <button class="btn btn-sm btn-primary ${updateState.available ? "" : "hidden"}" id="installUpdate" ${updateState.busy || (state.live && state.live.running) ? "disabled" : ""}>Install update and restart</button>
+          </div>
+        </div>
       </div>
     </div>`;
   }
@@ -3267,8 +3854,13 @@
     ["cache clean --dry-run", "Show what old shader caches take. Without --dry-run they are deleted"],
   ];
 
-  const codeRow = (text, note = "") => `<div class="code-row"><div><code>${esc(text)}</code>${note ? `<div class="desc">${esc(note)}</div>` : ""}</div>
-      <button class="btn btn-sm" type="button" data-copy="${esc(text)}">Copy</button></div>`;
+  const codeRow = (text, note = "", extraClass = "") => `<div class="code-row ${extraClass}">
+      <div class="code-main">
+        <div class="code-scroll"><code>${esc(text)}</code></div>
+        ${note ? `<div class="desc">${esc(note)}</div>` : ""}
+      </div>
+      <button class="btn btn-sm" type="button" data-copy="${esc(text)}">Copy</button>
+    </div>`;
 
   function renderTools() {
     const s = state.settings || {};
@@ -3283,36 +3875,51 @@
     const line = [server, ...args].map((part) => (part.startsWith("--") ? part : `"${part}"`)).join(" ");
     const other = JSON.stringify({ mcpServers: { meridian: { command: server, ...(args.length ? { args } : {}) } } }, null, 2);
     const on = s.mcp_flights === true;
-    return `<div class="view"><div class="settings-grid">
-        <div class="glass-card">
-          <h2 class="card-title">Command line</h2>
-          <p class="card-sub">meridian-cli uses the same builds, queue and results as this window. Add <code>--json</code> for scripts.</p>
-          ${cli ? codeRow(windows ? `cd "${cli.replace(/[\\/][^\\/]*$/, "")}"` : cli, windows ? "First go to Meridian's folder in PowerShell. Then use the commands below." : "The program")
+    return `<div class="view tools-view">
+      <div class="tools-grid">
+        <div class="glass-card tools-cli-card">
+          <div class="card-head">
+            <h2 class="card-title">Command line</h2>
+            <p class="card-sub">meridian-cli uses the same builds, queue and results as this window. Add <code>--json</code> for scripts.</p>
+          </div>
+          ${cli ? codeRow(windows ? `cd "${cli.replace(/[\\/][^\\/]*$/, "")}"` : cli, windows ? "First go to Meridian's folder in PowerShell. Then use the commands below." : "The program", "code-row-setup")
             : `<div class="inline-notice">meridian-cli${suffix} is not in Meridian's folder. It comes with the release ZIP.</div>`}
-          ${CLI_COMMANDS.map(([command, note]) => codeRow(`${windows ? ".\\" : "./"}meridian-cli ${command}`, note)).join("")}
+          <div class="cli-command-list">
+            ${CLI_COMMANDS.map(([command, note]) => codeRow(`${windows ? ".\\" : "./"}meridian-cli ${command}`, note)).join("")}
+          </div>
         </div>
-        <div class="glass-card">
-          <h2 class="card-title">AI assistants (MCP)</h2>
-          <p class="card-sub">Once it is set up, ask your assistant in your own words, such as "fly LarpRTX on Series S and tell me the result".</p>
-          <div class="setting-row">
+        <div class="glass-card tools-mcp-card">
+          <div class="card-head">
+            <h2 class="card-title">AI assistants (MCP)</h2>
+            <p class="card-sub">Once it is set up, ask your assistant in your own words, such as "fly LarpRTX on Series S and tell me the result".</p>
+          </div>
+          <div class="setting-row mcp-toggle-row">
             <div class="label-col">
               <div class="label"><label for="settingsMcpFlights">Let AI assistants start runs</label></div>
               <div class="desc">Off by default. For the separate program meridian-mcp. It can start Freecam flights and Activity Kit runs, which start the game on this PC. Reading states and results works without this.</div>
             </div>
-            <input type="checkbox" id="settingsMcpFlights" ${s.mcp_flights === true ? "checked" : ""}
-                   style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
+            <input type="checkbox" class="settings-check" id="settingsMcpFlights" ${s.mcp_flights === true ? "checked" : ""} />
           </div>
           <div class="sub-heading">1. Get the server</div>
-          ${mcp ? `<div class="desc">meridian-mcp is in Meridian's folder. ${pill("Ready", "pass")}</div>`
+          ${mcp ? `<div class="desc mcp-ready">meridian-mcp is in Meridian's folder. ${pill("Ready", "pass")}</div>`
             : `<div class="desc">meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it to Meridian's folder.</div>`}
           <div class="sub-heading">2. Add it to your assistant</div>
-          ${codeRow(`claude mcp add --scope user meridian -- ${line}`, "Claude Code")}
-          ${codeRow(`opencode mcp add --global meridian -- ${line}`, "OpenCode")}
-          ${codeRow(other, "Other assistants: put this into their MCP settings")}
+          <div class="mcp-steps">
+            ${codeRow(`claude mcp add --scope user meridian -- ${line}`, "Claude Code")}
+            ${codeRow(`opencode mcp add --global meridian -- ${line}`, "OpenCode")}
+          </div>
+          <details class="mcp-json-details">
+            <summary>Other assistants: MCP JSON config</summary>
+            <div class="mcp-json-block">
+              <div class="mcp-json-head"><span>MCP settings JSON</span><button class="btn btn-sm" type="button" data-copy="${esc(other)}">Copy JSON</button></div>
+              <pre><code>${esc(other)}</code></pre>
+            </div>
+          </details>
           <div class="sub-heading">3. Allow runs</div>
           <div class="desc">${on ? "On. Your assistant may start runs." : "Off. Your assistant can only read. Turn on the switch above to let it start runs."}</div>
         </div>
-      </div></div>`;
+      </div>
+    </div>`;
   }
 
   function wireTools() {
@@ -3335,106 +3942,78 @@
       fields.forEach((f) => { settingsDraft[f.key] = f.value; });
     }
     const fieldRows = fields.map((f) => `
-      <div class="setting-row">
+      <div class="setting-row path-setting-row">
         <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
-        <input class="setting-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}"
-               style="width:46%;min-width:180px;background:var(--field,rgba(9,13,22,.62));border:1px solid var(--border);border-radius:var(--radius-ctrl);padding:8px 10px;font-family:var(--mono);font-size:11px;outline:none;" />
+        <input class="setting-input setting-path-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}" spellcheck="false" autocomplete="off" />
       </div>`).join("");
-    return `<div class="view">
+    return `<div class="view settings-view">
       <div class="settings-grid">
-        <div class="glass-card">
-          <h2 class="card-title">Paths &amp; Defaults</h2>
-          <p class="card-sub">Project paths and defaults.</p>
-          ${fieldRows}
-          <div class="toolbar-group" style="margin-top:12px;">
+        <div class="settings-col settings-col-main">
+        <div class="glass-card settings-paths">
+          <div class="card-head">
+            <h2 class="card-title">Paths &amp; Defaults</h2>
+            <p class="card-sub">Project paths and defaults used by builds, saves and results.</p>
+          </div>
+          <div class="settings-fields">${fieldRows}</div>
+          <div class="settings-actions">
             <button class="btn btn-primary btn-sm" id="saveSettings">Save project</button>
             <button class="btn btn-sm" id="reuseSavedPaths">Reuse saved paths</button>
-            <button class="btn btn-sm" id="settingsOpenKit">Open Kit Folder</button>
-          </div>
-        </div>
-        <div class="glass-card">
-          <h2 class="card-title">Appearance</h2>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Theme</div></div>
-            ${selectHtml("settingsTheme",
-              (state.themes && state.themes.length
-                ? state.themes
-                : (s.themeOptions || ["Dora", "Luna", "Orchid", "Seafoam"]).map((name) => ({ id: name, name }))
-              ).map((t) => ({ value: t.id, label: t.name })),
-              s.theme || "Dora")}
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Background Image</div></div>
-            <div class="toolbar-group">
-              <button class="btn btn-sm" id="settingsSetBackground">Background Image</button>
-              <button class="btn btn-sm btn-ghost" id="settingsClearBackground">Clear</button>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Dim</div></div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <input type="range" id="bgDimSlider" min="0.15" max="0.90" step="0.01" value="${Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90}" />
-              <span class="value" id="bgDimValue" style="min-width:38px;text-align:right;">${(Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90).toFixed(2)}</span>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Backdrop Blur</div></div>
-            <div style="display:flex;align-items:center;gap:8px;">
-              <input type="range" id="bgBlurSlider" min="0" max="24" step="1" value="${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}" />
-              <span class="value" id="bgBlurValue" style="min-width:38px;text-align:right;">${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}px</span>
-            </div>
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Themes</div></div>
-            <button class="btn btn-sm" id="settingsOpenThemes">Open Themes Folder</button>
-          </div>
-          <div class="setting-row">
-            <div class="label-col">
-              <div class="label"><label for="settingsTelemetryEnabled">Allow telemetry</label></div>
-              <div class="desc">Off by default. Nothing is sent unless you turn this on. Benchmark results stay on this PC.</div>
-            </div>
-            <input type="checkbox" id="settingsTelemetryEnabled" aria-label="Allow telemetry" ${s.telemetry_enabled === true ? "checked" : ""}
-                   style="width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0;" />
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label"><label for="memoryTimings">Memory timings</label></div>
-              <div class="desc">Optional, such as 30-38-38-96 1T. Windows does not tell programs the timings, so type them from your BIOS or ZenTimings. New results name them. Memory speed, GPU power limit and clocks are read automatically.</div></div>
-            <input class="setting-input timings-input" id="memoryTimings" maxlength="60" value="${esc(s.memory_timings || "")}" placeholder="Not set">
-          </div>
-          <div class="setting-row">
-            <div class="label-col"><div class="label">Active Kit</div></div>
-            <div class="value">${esc(s.testKit || "-")}</div>
           </div>
         </div>
         ${updateCardHtml()}
-        <div class="glass-card" style="grid-column:1/-1;">
-          <h2 class="card-title">Kit &amp; Workspace</h2>
-          <div class="kv-list">
-            <div class="kv"><span class="k">Project kit</span><span class="v">${esc(s.projectRoot || "-")}</span></div>
-            <div class="kv"><span class="k">Kit root</span><span class="v">${esc(s.kitRoot || "-")}</span></div>
-            <div class="kv"><span class="k">State file</span><span class="v">${esc(s.statePath || "-")}</span></div>
-          </div>
-          <div class="setting-row">
-            <div class="label-col">
-              <div class="label">Benchmarks without administrator rights</div>
-              <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-                : allowNotice || "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
+        </div>
+        <div class="settings-col settings-col-side">
+          <div class="glass-card settings-appearance">
+            <div class="card-head">
+              <h2 class="card-title">Appearance</h2>
+              <p class="card-sub">Theme, background and display options.</p>
             </div>
-            ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
-          </div>
-          <div class="setting-row">
-            <div class="label-col">
-              <div class="label">Shader caches</div>
-              <div class="desc">Free disk space. Old builds are those that are no longer in Meridian or cannot run, and those whose cache did not change for 30 days. You see the size first. Games, saves, builds and results stay.</div>
+            <div class="setting-row">
+              <div class="label-col"><div class="label">Theme</div></div>
+              ${selectHtml("settingsTheme",
+                (state.themes && state.themes.length
+                  ? state.themes
+                  : (s.themeOptions || ["Dora", "Luna", "Orchid", "Seafoam"]).map((name) => ({ id: name, name }))
+                ).map((t) => ({ value: t.id, label: t.name })),
+                s.theme || "Dora")}
             </div>
-            <div class="toolbar-group">
-              <button class="btn btn-sm" data-clean-caches="old" ${state.live && state.live.running ? "disabled" : ""}>Clean old builds</button>
-              <button class="btn btn-sm btn-ghost" data-clean-caches="all" ${state.live && state.live.running ? "disabled" : ""}>Clean all</button>
+            <div class="setting-row">
+              <div class="label-col"><div class="label">Background Image</div></div>
+              <div class="toolbar-group setting-inline-actions">
+                <button class="btn btn-sm" id="settingsSetBackground">Background Image</button>
+                <button class="btn btn-sm btn-ghost" id="settingsClearBackground">Clear</button>
+              </div>
             </div>
-          </div>
-          <div class="toolbar-group" style="margin-top:12px;">
-            <button class="btn btn-sm" id="settingsRefresh">Refresh</button>
-            <button class="btn btn-sm" id="settingsOpenKitFolder">Open Kit Folder</button>
+            <div class="setting-row">
+              <div class="label-col"><div class="label">Dim</div></div>
+              <div class="range-control">
+                <input type="range" id="bgDimSlider" min="0.15" max="0.90" step="0.01" value="${Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90}" />
+                <span class="value range-value" id="bgDimValue">${(Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90).toFixed(2)}</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="label-col"><div class="label">Backdrop Blur</div></div>
+              <div class="range-control">
+                <input type="range" id="bgBlurSlider" min="0" max="24" step="1" value="${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}" />
+                <span class="value range-value" id="bgBlurValue">${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}px</span>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="label-col"><div class="label">Themes</div></div>
+              <button class="btn btn-sm" id="settingsOpenThemes">Open Themes Folder</button>
+            </div>
+            <div class="setting-row">
+              <div class="label-col">
+                <div class="label"><label for="settingsTelemetryEnabled">Allow telemetry</label></div>
+                <div class="desc">Off by default. Nothing is sent unless you turn this on. Benchmark results stay on this PC.</div>
+              </div>
+              <input type="checkbox" class="settings-check" id="settingsTelemetryEnabled" aria-label="Allow telemetry" ${s.telemetry_enabled === true ? "checked" : ""} />
+            </div>
+            <div class="setting-row">
+              <div class="label-col"><div class="label"><label for="memoryTimings">Memory timings</label></div>
+                <div class="desc">Optional, such as 30-38-38-96 1T. Windows does not tell programs the timings, so type them from your BIOS or ZenTimings. New results name them. Memory speed, GPU power limit and clocks are read automatically.</div></div>
+              <input class="setting-input timings-input" id="memoryTimings" maxlength="60" value="${esc(s.memory_timings || "")}" placeholder="Not set">
+            </div>
           </div>
         </div>
       </div>
@@ -3466,9 +4045,6 @@
         renderAll();
       }
     };
-    $$("#settingsOpenKit, #settingsOpenKitFolder").forEach((btn) => {
-      btn.onclick = () => call("open_kit_folder");
-    });
     const theme = $("#settingsTheme");
     if (theme) theme.onchange = async () => {
       applyTheme(theme.value);
@@ -3521,33 +4097,6 @@
         syncUpdateCard();
       }
     };
-    const cleanButtons = $$("[data-clean-caches]", $("#viewRoot"));
-    cleanButtons.forEach((btn) => { btn.onclick = async () => {
-      const oldOnly = btn.dataset.cleanCaches === "old";
-      cleanButtons.forEach((other) => { other.disabled = true; });
-      try {
-        const preview = await call("clean_shader_caches", oldOnly, true);
-        if (!preview || !preview.ok) return;
-        const { caches, skipped, files } = preview.report;
-        const line = (c) => `${c.build} (${c.kind === "freecam" ? `Freecam, ${c.console === "series-x" ? "Series X" : "Series S"}` : "Activity Kit"}): ${c.gb.toFixed(2)} GB`;
-        const list = (rows) => rows.slice(0, 12).map(line).concat(rows.length > 12 ? [`and ${rows.length - 12} more`] : []);
-        const left = skipped.length ? ["", "These stay, because other files are in them or they cannot be checked:", ...list(skipped)] : [];
-        if (!files) {
-          if (left.length) window.alert(["There is no shader cache to delete.", ...left].join("\n"));
-          else toast(oldOnly ? "Old builds have no shader caches." : "There are no shader caches.");
-          return;
-        }
-        const question = [
-          `Delete ${preview.report.gb.toFixed(2)} GB of shader caches (${files.toLocaleString("en-US")} files)?`, "", ...list(caches), ...left, "",
-          "Games, saves, builds and results stay. The next run of these builds makes their shaders again, so it takes longer to start.",
-        ];
-        if (window.confirm(question.join("\n"))) await call("clean_shader_caches", oldOnly, false);
-      } finally {
-        cleanButtons.forEach((other) => { other.disabled = Boolean(state.live && state.live.running); });
-      }
-    }; });
-    const refresh = $("#settingsRefresh");
-    if (refresh) refresh.onclick = () => refreshState();
     const checkUpdates = $("#checkUpdates");
     if (checkUpdates) checkUpdates.onclick = async () => {
       if (updateState.busy) return;
@@ -3655,6 +4204,7 @@
       if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(true); }
     }
     else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
+    else if (current === "kit") { html = renderKit(); root.innerHTML = html; wireKit(); }
     else if (current === "freecam") {
       root.innerHTML = renderFreecam();
       wireFreecam();
@@ -3676,18 +4226,25 @@
   }
 
   function updateLiveStrip(live) {
-    if (!live) return;
+    const running = live?.running === true && live.state?.toUpperCase() !== "IDLE";
     const stateEl = $("#liveState");
     if (!stateEl) return;
-    stateEl.textContent = live.state || "IDLE";
-    stateEl.classList.toggle("running", Boolean(live.running));
-    const p = $("#livePass");
-    if (p) p.textContent = live.scene ? `Scene: ${live.scene}${live.retry ? ` (${live.retry})` : ""}` : (live.pass || "Scene: -");
-    const e = $("#liveElapsed"); if (e) e.textContent = `Elapsed: ${Number(live.elapsed || 0).toFixed(1)}s`;
-    const f = $("#liveFps"); if (f) f.textContent = `Live FPS: ${live.fps || "-"}`;
-    const v = $("#liveVram"); if (v) v.textContent = `VRAM: ${live.vram || "-"}`;
-    const ft = $("#liveFrametime"); if (ft) ft.textContent = `Frame: ${live.frametime || "-"}`;
-    const dr = $("#liveDraws"); if (dr) dr.textContent = `Draws: ${live.draws || "-"}`;
+    stateEl.textContent = running ? (live.state || "RUNNING") : "IDLE";
+    stateEl.classList.toggle("running", running);
+    const scene = $("#livePass");
+    if (scene) scene.textContent = running
+      ? `Scene: ${live.scene || "-"}${live.retry ? " (" + live.retry + ")" : ""}`
+      : "No active run";
+    const elapsed = running && live.elapsed != null ? Number(live.elapsed) : NaN;
+    const metric = (id, label, value) => {
+      const el = $(id);
+      if (el) el.textContent = label + ": " + (running && value != null && value !== "" ? value : "-");
+    };
+    metric("#liveElapsed", "Elapsed", Number.isFinite(elapsed) && elapsed >= 0 ? elapsed.toFixed(1) + "s" : "-");
+    metric("#liveFps", "Live FPS", live?.fps);
+    metric("#liveVram", "VRAM", live?.vram);
+    metric("#liveFrametime", "Frame", live?.frametime);
+    metric("#liveDraws", "Draws", live?.draws);
   }
 
   async function refreshState() {
@@ -3730,13 +4287,6 @@
     $$("#nav .nav-item").forEach((btn) => {
       btn.onclick = () => { current = btn.dataset.view; updateNav(); updateTopbar(); renderView(); };
     });
-    const sidebarKit = $("#sidebarKit");
-    if (sidebarKit) sidebarKit.onchange = () => call("set_test_kit", sidebarKit.value);
-    // After these another kit is active. What stands in Settings was read from the kit before, and Save would
-    // write that kit's paths into this one.
-    const otherKit = async (method) => { const result = await call(method); if (result && result.ok) { settingsDraft = {}; renderAll(); } };
-    const addKit = $("#sidebarAddKit"); if (addKit) addKit.onclick = () => otherKit("add_kit");
-    const remKit = $("#sidebarRemoveKit"); if (remKit) remKit.onclick = () => otherKit("remove_kit");
     const refresh = $("#refreshBtn"); if (refresh) refresh.onclick = () => { loadPcSpec(); refreshState(); if (["freecam", "results", "benchmarks"].includes(current)) loadFreecam(); };
     const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
     const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;

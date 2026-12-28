@@ -1,0 +1,7 @@
+name = "Meridian Camera"
+version = "0.1.0"
+author = "Meridian"
+description = "Native Linux PengVIn Freecam camera plugin for Meridian."
+abi = "1.0"
+library = "libmeridian_camera.so"
+enabled = false

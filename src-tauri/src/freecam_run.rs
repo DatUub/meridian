@@ -281,7 +281,7 @@ impl Flight {
     async fn run_console(&self, console: Console, begun: &Begun) -> (Result<(), String>, Option<String>) {
         let flight = self.root.join(begun.run_id());
         let result = self.fly_console(console, &flight, &begun.started_utc).await;
-        self.note(json!({"phase": "saving", "scene": null, "live_fps": null}));
+        self.note(json!({"phase": "saving", "scene": null, "live_fps": null, "frametime": null, "draws": null, "vram": null}));
         // Without a flight there are no results.
         if !flight.join("freecam.json").is_file() { return (result, None); }
         let project = self.project.clone();
@@ -303,7 +303,7 @@ impl Flight {
     /// Waits until other programs are quiet for some seconds, at most `background::PATIENCE`. After that the flight starts
     /// anyway: its zones are marked when the load goes on.
     async fn wait_until_idle(&self) {
-        self.note(json!({"phase": "waiting", "scene": "Waiting for a quiet PC", "live_fps": null}));
+        self.note(json!({"phase": "waiting", "scene": "Waiting for a quiet PC", "live_fps": null, "frametime": null, "draws": null, "vram": null}));
         let flight = self.clone();
         let waited = tokio::task::spawn_blocking(move || background::wait_until_idle(&mut background::Watch::new(), || flight.aborted(),
             |busy| log(&*flight.sink, "stdout", format!("Freecam: waiting for a quiet PC. {busy}")), std::thread::sleep)).await;
@@ -537,7 +537,7 @@ impl Flight {
         if self.backend.stop_line().is_some() { command.stdin(std::process::Stdio::piped()); }
         let which = if warmup { "Warm-up" } else { "Measured" };
         self.set_live(console.label(), warmup, "Starting");
-        self.note(json!({"phase": if warmup { "warmup" } else { "measured" }, "scene": "Starting", "progress": 0.0, "live_fps": null}));
+        self.note(json!({"phase": if warmup { "warmup" } else { "measured" }, "scene": "Starting", "progress": 0.0, "live_fps": null, "frametime": null, "draws": null, "vram": null}));
         let mut child = no_window_async(&mut command).spawn().map_err(|err| format!("Could not start {}: {}", self.backend.program(), err))?;
         if let Ok(mut pid) = self.job_pid.lock() { *pid = child.id(); }
         if let Ok(mut started) = self.started_at.lock() { *started = Some(Instant::now()); }
@@ -572,11 +572,23 @@ impl Flight {
                 result = child.wait() => break result.ok().and_then(|status| status.code()).unwrap_or(-1),
                 _ = tick.tick() => {
                     let (dir, backend) = (runs_dir.clone(), self.backend.clone());
-                    if let Ok(Some(fps)) = tokio::task::spawn_blocking(move || live_fps(&backend.live_log(&dir)?)).await {
-                        update_job_metric(&self.job_status, "fps", &fps);
-                        if let Some(record) = &self.record { record.set(json!({"live_fps": fps.parse::<f64>().ok()})); }
-                        self.sink.send("run:telemetry", json!({"fps": fps}));
+                    let sample = tokio::task::spawn_blocking(move || {
+                        let log = backend.live_log(&dir)?;
+                        let tail = audit::read_log_tail(&log, 16 * 1024).ok()?;
+                        last_sample(&audit::strip_ansi(&tail))
+                    }).await.ok().flatten();
+                    let vram = load.as_ref().and_then(|sampler| sampler.vram_mb());
+                    let metrics = flight_metrics(sample, vram);
+                    if let Ok(mut status) = self.job_status.lock() {
+                        for key in ["fps", "frametime", "draws", "vram"] {
+                            status[key] = metrics[key].clone();
+                        }
                     }
+                    if let Some(record) = &self.record {
+                        record.set(json!({"live_fps": metrics["fps"].as_str().and_then(|v| v.parse::<f64>().ok()),
+                            "frametime": metrics["frametime"], "draws": metrics["draws"], "vram": metrics["vram"]}));
+                    }
+                    self.sink.send("run:telemetry", metrics);
                     if let Some(record) = &self.record { record.save(); }
                     if !stopped && self.aborted() {
                         stopped = true;
@@ -752,57 +764,90 @@ async fn forward(sink: Arc<dyn EventSink>, pipe: impl tokio::io::AsyncRead + Unp
     }
 }
 
-/// The newest "<number> fps" the build printed, from the end of its log.
-fn live_fps(log: &Path) -> Option<String> {
-    last_fps(&audit::strip_ansi(&audit::read_log_tail(log, 16 * 1024).ok()?))
+#[derive(Debug, PartialEq)]
+struct FlightSample {
+    fps: f64,
+    frame_ms: Option<f64>,
+    draws: Option<f64>,
 }
 
-fn last_fps(log: &str) -> Option<String> {
+/// Only combine counters from the same game log line. Builds vary in what they print.
+fn last_sample(log: &str) -> Option<FlightSample> {
     log.lines().rev().find_map(|line| {
-        let before = &line[..line.to_ascii_lowercase().find(" fps")?];
-        let value: f64 = before.rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).next()?.parse().ok()?;
-        (0.5..=2000.0).contains(&value).then(|| format!("{:.1}", value))
+        let lower = line.to_ascii_lowercase();
+        let before = |unit: &str| {
+            let prefix = lower.split_once(unit)?.0;
+            let number = prefix.rsplit(|c: char| !(c.is_ascii_digit() || c == '.')).next()?;
+            number.parse::<f64>().ok().filter(|n| n.is_finite())
+        };
+        let fps = before(" fps")?;
+        (0.5..=2000.0).contains(&fps).then(|| FlightSample {
+            fps, frame_ms: before(" ms/frame"), draws: before(" draws/frame"),
+        })
     })
+}
+
+fn flight_metrics(sample: Option<FlightSample>, vram: Option<u64>) -> Value {
+    let sample = sample.as_ref();
+    json!({
+        "fps": sample.map_or_else(|| "-".into(), |v| format!("{:.1}", v.fps)),
+        "frametime": sample.and_then(|v| v.frame_ms).map_or_else(|| "-".into(), |v| format!("{v} ms")),
+        "draws": sample.and_then(|v| v.draws).map_or_else(|| "-".into(), |v| v.to_string()),
+        "vram": vram.map_or_else(|| "-".into(), |mb| format!("{mb} MB")),
+    })
+}
+
+/// Reads the Freecam state synchronously; shared by the Tauri command and the egui bridge.
+pub(crate) fn freecam_state_sync() -> Value {
+    let st = read_state();
+    let project = active_project(&st);
+    let root = flights_root(project);
+    let mut history = if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) };
+    for flight in history.iter_mut() {
+        flight["outcome"] = outcome::of_flight(flight);
+        flight["fidelity"] = crate::fidelity::of(flight);
+        flight["track_group"] = freecam::track_group(flight);
+    }
+    let own = runner::find_tool(project, std::env::current_exe().ok().as_deref());
+    let routes = routes::list(project, own.as_ref().ok().map(|tool| tool.exe.as_path()));
+    let route = routes::chosen(project, &routes).map(|route| display_path(&route.file));
+    json!({"runner": {"ok": own.is_ok(), "message": own.err().map(|err| err.to_string())}, "routes": routes, "route": route, "root": root.to_string_lossy(),
+        "game": text(project, "game"), "history": history})
 }
 
 #[tauri::command]
 pub(crate) async fn freecam_state() -> Value {
-    tokio::task::spawn_blocking(|| {
-        let st = read_state();
-        let project = active_project(&st);
-        let root = flights_root(project);
-        let mut history = if root.as_os_str().is_empty() { Vec::new() } else { freecam::history(&root) };
-        for flight in history.iter_mut() {
-            flight["outcome"] = outcome::of_flight(flight);
-            flight["fidelity"] = crate::fidelity::of(flight);
-            flight["track_group"] = freecam::track_group(flight);
-        }
-        let own = runner::find_tool(project, std::env::current_exe().ok().as_deref());
-        let routes = routes::list(project, own.as_ref().ok().map(|tool| tool.exe.as_path()));
-        let route = routes::chosen(project, &routes).map(|route| display_path(&route.file));
-        json!({"runner": {"ok": own.is_ok(), "message": own.err()}, "routes": routes, "route": route, "root": root.to_string_lossy(),
-            "game": text(project, "game"), "history": history})
-    }).await.unwrap_or(Value::Null)
+    tokio::task::spawn_blocking(freecam_state_sync).await.unwrap_or(Value::Null)
 }
 
 /// Starts the game with the route recorder. `console`: "series-s" or "series-x".
 #[tauri::command]
 pub(crate) async fn start_recorder(app: AppHandle, state: State<'_, AppState>, slug: String, console: String, fps_cap: u32) -> Result<Value, String> {
+    start_recorder_with(Arc::new(app), &*state, slug, console, fps_cap).await
+}
+
+/// Starts the route recorder for the native egui front end, with its own event sink.
+pub(crate) async fn start_recorder_for_egui(sink: Arc<dyn EventSink>, state: &AppState, slug: String, console: String, fps_cap: u32) -> Result<Value, String> {
+    start_recorder_with(sink, state, slug, console, fps_cap).await
+}
+
+async fn start_recorder_with(sink: Arc<dyn EventSink>, state: &AppState, slug: String, console: String, fps_cap: u32) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
     let console = match Console::parse(&console) { Ok(console) => console, Err(message) => return refuse(message) };
-    let parts = AppStateParts::from(&*state);
+    let parts = AppStateParts::from(state);
     let free = || may_start(parts.job_pid.lock().ok().and_then(|pid| *pid), parts.build_active.lock().map(|active| *active).unwrap_or(false));
     if let Err(message) = free() { return refuse(message.to_string()); }
     if let Ok(mut flag) = parts.abort_flag.lock() { *flag = false; }
     let lock = match run_record::lock_for_app() { Ok(lock) => lock, Err(message) => return refuse(message) };
     let parts_for_prepare = parts.clone();
+    let sink_for_prepare = sink.clone();
     let prepared = tokio::task::spawn_blocking(move || {
         let stamp: String = memguard::utc_now_rfc3339().chars().filter(|c| c.is_ascii_digit()).collect();
         let project = active_project(&read_state()).clone();
         // Without the right to record frame times too: the recorder measures nothing, and the runner does not ask for it.
         let recorder = runner::Runner::to_record(&project, std::env::current_exe().ok().as_deref(), format!("route-{stamp}"))?;
         fs::create_dir_all(routes::own_folder(&project)).map_err(|err| format!("Could not create the folder for routes: {}", err))?;
-        prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, None, Some(Arc::new(recorder)))
+        prepare(sink_for_prepare, parts_for_prepare, slug, fps_cap, true, None, false, None, None, Some(Arc::new(recorder)))
     }).await.map_err(|err| err.to_string())?;
     let flight = match prepared { Ok(flight) => Flight { lock, ..flight }, Err(message) => return refuse(message) };
     {
@@ -851,8 +896,17 @@ pub(crate) async fn zip_flight(dir: String) -> Value {
 /// `consoles`: "series-s", "series-x" or "both". Refuses with a message when something is wrong.
 #[tauri::command]
 pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool, repeats: u32, wait_idle: bool) -> Result<Value, String> {
+    start_freecam_with(Arc::new(app), AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, repeats, wait_idle).await
+}
+
+/// Starts a Freecam flight for the native egui front end, with its own event sink.
+pub(crate) async fn start_freecam_for_egui(sink: Arc<dyn EventSink>, state: &AppState, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool, repeats: u32, wait_idle: bool) -> Result<Value, String> {
+    start_freecam_with(sink, AppStateParts::from(state), slug, consoles, fps_cap, skip_warmup, repeats, wait_idle).await
+}
+
+async fn start_freecam_with(sink: Arc<dyn EventSink>, parts: AppStateParts, slug: String, consoles: String, fps_cap: u32, skip_warmup: bool, repeats: u32, wait_idle: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
-    if state.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
+    if parts.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let consoles = match consoles.as_str() {
         "both" => vec![Console::S, Console::X],
         one => match Console::parse(one) {
@@ -860,10 +914,40 @@ pub(crate) async fn start_freecam(app: AppHandle, state: State<'_, AppState>, sl
             Err(message) => return refuse(message),
         },
     };
-    let (pid, active) = (state.job_pid.lock().ok().and_then(|pid| *pid), state.build_active.lock().map(|active| *active).unwrap_or(false));
+    let (pid, active) = (parts.job_pid.lock().ok().and_then(|pid| *pid), parts.build_active.lock().map(|active| *active).unwrap_or(false));
     if let Err(message) = may_start(pid, active) { return refuse(message.to_string()); }
-    if let Ok(mut flag) = state.abort_flag.lock() { *flag = false; }
-    launch_flight(app, AppStateParts::from(&*state), slug, consoles, fps_cap, skip_warmup, (repeats, wait_idle), None, false).await
+    if let Ok(mut flag) = parts.abort_flag.lock() { *flag = false; }
+    launch_flight(sink, parts, slug, consoles, fps_cap, skip_warmup, (repeats, wait_idle), None, false).await
+}
+
+/// Ends the active flight for the native egui front end, as `abort_active_run` does for Tauri.
+pub(crate) async fn abort_flight(state: &AppState) -> Result<Value, String> {
+    if let Some(run) = run_record::runs().elsewhere() {
+        // A build does not look for the cancel file.
+        return Ok(match run["run_id"].as_str().filter(|_| run["kind"] == "freecam" || run["kind"] == "kit") {
+            Some(id) => match run_record::runs().request_cancel(id) {
+                Ok(()) => json!({"ok": true, "message": "Abort requested"}),
+                Err(err) => json!({"ok": false, "message": format!("Could not ask the other run to stop: {}", err)}),
+            },
+            None => json!({"ok": false, "message": "This was not started in this window, and Abort cannot reach it now. Stop it where it was started."}),
+        });
+    }
+    let again = state.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
+    if let Ok(mut ab) = state.abort_flag.lock() { *ab = true; }
+    if let Ok(mut q) = state.queue_running.lock() { *q = false; }
+    let flying = state.job_pid.lock().ok().is_some_and(|pid| pid.is_some())
+        && state.job_status.lock().ok().is_some_and(|status| flight_is_stopped_by_itself(&status));
+    // The flight sees the flag and asks its runner to stop, which keeps the zones that are done and closes the
+    // game. Ended from here, all of the flight is lost. A second Abort ends it at once.
+    if flying && !again {
+        return Ok(json!({"ok": true, "message": "Abort requested. The flight closes the game; press Abort again to end it at once."}));
+    }
+    let pids = [state.job_pid.lock().ok().and_then(|g| *g), state.build_pid.lock().ok().and_then(|g| *g)];
+    for pid in pids.into_iter().flatten() { kill_tree(pid).await; }
+    if let Ok(mut guard) = state.job_pid.lock() { *guard = None; }
+    if let Ok(mut st) = state.job_status.lock() { *st = json!({}); }
+    if let Ok(mut started) = state.started_at.lock() { *started = None; }
+    Ok(json!({"ok": true, "message": "Abort requested"}))
 }
 
 /// The names of the logs that are longer than what is read of them.
@@ -881,10 +965,10 @@ fn cut_notes(which: &str, cut: &[String]) -> Vec<String> {
 /// Starts a queued freecam flight with the default console settings, 240 fps cap and warm-up.
 pub(crate) async fn start_selected_flight(app: AppHandle, state: &AppState, item: Value, queue_mode: bool, console: Console) -> Result<Value, String> {
     let slug = text(&item, "slug").to_string();
-    launch_flight(app, AppStateParts::from(state), slug, vec![console], 240, false, (1, false), Some(item), queue_mode).await
+    launch_flight(Arc::new(app), AppStateParts::from(state), slug, vec![console], 240, false, (1, false), Some(item), queue_mode).await
 }
 
-async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, (repeats, wait_idle): (u32, bool), selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
+async fn launch_flight(sink: Arc<dyn EventSink>, parts: AppStateParts, slug: String, consoles: Vec<Console>, fps_cap: u32, skip_warmup: bool, (repeats, wait_idle): (u32, bool), selected: Option<Value>, queue_mode: bool) -> Result<Value, String> {
     let refuse = |message: String| Ok(json!({"ok": false, "message": message}));
     if parts.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false) { return refuse("A run is already active.".into()); }
     let queue_item_id = selected.as_ref().and_then(|item| item.get("id")).and_then(|v| v.as_str())
@@ -897,10 +981,9 @@ async fn launch_flight(app: AppHandle, parts: AppStateParts, slug: String, conso
         }
     };
     let mut flight = {
-        let app_for_prepare: Arc<dyn EventSink> = Arc::new(app);
         let parts_for_prepare = parts.clone();
         let item_id_for_prepare = queue_item_id.clone();
-        match tokio::task::spawn_blocking(move || prepare(app_for_prepare, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare, None, None)).await.map_err(|err| err.to_string())? {
+        match tokio::task::spawn_blocking(move || prepare(sink, parts_for_prepare, slug, fps_cap, skip_warmup, selected, queue_mode, item_id_for_prepare, None, None)).await.map_err(|err| err.to_string())? {
             Ok(flight) => flight,
             Err(message) => {
                 if let Some(id) = queue_item_id.as_deref() { set_queue_status(Some(id), "error", &message); }
@@ -959,6 +1042,11 @@ pub(crate) fn prepare_for_cli(sink: Arc<dyn EventSink>, slug: String, route: Opt
 }
 
 /// `route`: the name of what flies in place of the project's track or route. `backend`: the route recorder.
+/// A single queued flight. The native queue owns the run lock and advances after run() returns.
+pub(crate) fn queued_flight(sink: Arc<dyn EventSink>, state: &AppState, item: Value, id: String) -> Result<Flight, String> {
+    prepare(sink, AppStateParts::from(state), String::new(), 240, false, Some(item), false, Some(id), None, None)
+}
+
 fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap: u32, skip_warmup: bool, selected: Option<Value>, queue_mode: bool, queue_item_id: Option<String>, route: Option<String>, backend: Option<Arc<dyn FlightBackend>>) -> Result<Flight, String> {
     let st = read_state();
     let project = active_project(&st);
@@ -977,18 +1065,20 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
     let source = build_source_for(project, &item, &slug);
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) { return Err(reason); }
     let program = std::env::current_exe().ok();
+    let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
+    if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
     let backend: Arc<dyn FlightBackend> = match backend {
         Some(backend) => backend,
         None => {
             // The runner would refuse too, but it cannot name the button that helps.
             if !session_user::may_record_frames() { return Err(NO_CAPTURE_RIGHT.into()); }
             let runner = runner::Runner::to_fly(project, program.as_deref(), route.as_deref())?;
+            #[cfg(target_os = "linux")]
+            let runner = runner.for_linux_build(&build_exe)?;
             log(&*sink, "stdout", format!("Freecam: {}.", runner.what_flies()));
             Arc::new(runner)
         }
     };
-    let build_exe = PathBuf::from(resolve_executable_path(project, &item, &slug));
-    if !build_exe.is_file() { return Err(format!("'{}' is not built yet. Press Build first.", name)); }
     let game_exe = PathBuf::from(text(project, "game"));
     if !game_exe.is_file() { return Err("Set the game's exe in Settings first.".into()); }
     let work = work_dir(project);
@@ -1485,11 +1575,14 @@ mod tests {
     }
 
     #[test]
-    fn live_fps_takes_the_last_plausible_number() {
-        assert_eq!(last_fps("a 58.2 fps, 17 ms\nloading\n61.75 fps, 16 ms/frame"), Some("61.8".into()));
-        assert_eq!(last_fps("99999 fps\n no number fps"), None);
-        assert_eq!(last_fps("é 30 FPS"), Some("30.0".into()));
-        assert_eq!(last_fps(""), None);
+    fn live_sample_uses_only_the_newest_plausible_line() {
+        let log = "a 58.2 fps, 17 ms/frame, 80 draws/frame\nloading\n61.75 fps, 16 ms/frame\n99999 fps";
+        let metrics = flight_metrics(last_sample(log), Some(1024));
+        assert_eq!(metrics, json!({"fps":"61.8", "frametime":"16 ms", "draws":"-", "vram":"1024 MB"}));
+        let metrics = flight_metrics(last_sample("é 30 FPS, 33.3 ms/frame, 120 draws/frame"), None);
+        assert_eq!(metrics, json!({"fps":"30.0", "frametime":"33.3 ms", "draws":"120", "vram":"-"}));
+        assert_eq!(last_sample("99999 fps\n no number fps"), None);
+        assert_eq!(last_sample(""), None);
     }
 
     #[test]

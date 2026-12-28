@@ -1,0 +1,657 @@
+//! Native frame-time graph: one flight or an A/B overlay aligned zone by zone,
+//! plus the CPU/GPU-limited share bars. Drawn with egui_plot.
+use crate::data::zone_label;
+use crate::theme::{with_alpha, Palette};
+use crate::widgets::{heading, mini_toggle, muted, section_label, share_bar};
+use eframe::egui::{self, Label, RichText, Stroke, Ui};
+use egui_plot::{HLine, Line, Plot, PlotPoint, PlotPoints, Polygon, Text, VLine};
+use meridian_lib::egui_bridge as bridge;
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default)]
+pub struct Limited {
+    pub gpu_pct: f64,
+    pub cap_pct: f64,
+    pub cpu_pct: f64,
+    pub unmeasured: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FrameZone {
+    pub index: i64,
+    pub seconds: f64,
+    pub at: Vec<f64>,
+    pub ms: Vec<f64>,
+    pub limited: Option<Limited>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FramePayload {
+    pub ok: bool,
+    pub message: String,
+    pub zones: Vec<FrameZone>,
+    pub gpu_limited_from_pct: f64,
+}
+
+fn num(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|v| v.is_finite()).or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+}
+
+fn parse_payload(value: &Value) -> FramePayload {
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    if !ok {
+        let message = value
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("No frame times were recorded for this flight.")
+            .to_string();
+        return FramePayload { ok: false, message, zones: Vec::new(), gpu_limited_from_pct: 85.0 };
+    }
+    let mut zones = Vec::new();
+    for zone in value.get("zones").and_then(Value::as_array).into_iter().flatten() {
+        let seconds = num(&zone["seconds"]).unwrap_or(0.0);
+        if seconds <= 0.0 {
+            continue;
+        }
+        let at: Vec<f64> = zone["at"].as_array().into_iter().flatten().filter_map(num).collect();
+        let ms: Vec<f64> = zone["ms"].as_array().into_iter().flatten().filter_map(num).collect();
+        let count = at.len().min(ms.len());
+        if count == 0 {
+            continue;
+        }
+        let limited = if zone["limited"].is_object() {
+            let l = &zone["limited"];
+            Some(Limited {
+                gpu_pct: num(&l["gpu_pct"]).unwrap_or(0.0),
+                cap_pct: num(&l["cap_pct"]).unwrap_or(0.0),
+                cpu_pct: num(&l["cpu_pct"]).unwrap_or(0.0),
+                unmeasured: num(&l["unmeasured"]).unwrap_or(0.0).max(0.0) as u64,
+            })
+        } else {
+            None
+        };
+        zones.push(FrameZone {
+            index: zone["index"].as_i64().or_else(|| zone["index"].as_f64().map(|v| v.round() as i64)).unwrap_or(0),
+            seconds,
+            at: at[..count].to_vec(),
+            ms: ms[..count].to_vec(),
+            limited,
+        });
+    }
+    FramePayload {
+        ok: true,
+        message: String::new(),
+        zones,
+        gpu_limited_from_pct: num(&value["gpu_limited_from_pct"]).unwrap_or(85.0),
+    }
+}
+
+/// Small per-session cache keyed by the flight folder.
+#[derive(Default)]
+pub struct FrameStore {
+    entries: HashMap<String, FramePayload>,
+}
+
+impl FrameStore {
+    pub fn get(&mut self, dir: &str) -> &FramePayload {
+        if !self.entries.contains_key(dir) {
+            let value = bridge::flight_frames(dir);
+            self.entries.insert(dir.to_string(), parse_payload(&value));
+        }
+        self.entries.get(dir).expect("inserted above")
+    }
+
+}
+
+/// One flight to draw in the chart.
+pub struct ChartRequest {
+    pub name: String,
+    pub letter: &'static str,
+    pub dir: String,
+    pub passes: Vec<(i64, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct PlotRun {
+    letter: &'static str,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+struct PlotSeries {
+    seconds: f64,
+    raw_at: Vec<f64>,
+    raw_ms: Vec<f64>,
+    points: Vec<[f64; 2]>,
+    limited: Option<Limited>,
+}
+
+#[derive(Clone, Debug)]
+struct PlotZone {
+    label: String,
+    index: i64,
+    from: f64,
+    to: f64,
+    series: Vec<PlotSeries>,
+}
+
+struct PlotModel {
+    zones: Vec<PlotZone>,
+    total: f64,
+    y_top: f64,
+    paired: bool,
+    runs: Vec<PlotRun>,
+    omitted_zones: usize,
+}
+
+fn decimate(x: &[f64], y: &[f64], max_points: usize) -> Vec<[f64; 2]> {
+    let n = x.len().min(y.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    if n <= max_points || n <= 2 {
+        return (0..n).map(|i| [x[i], y[i]]).collect();
+    }
+    let buckets = (max_points / 2).max(1);
+    let inner = n - 2;
+    let mut out = Vec::with_capacity(max_points + 4);
+    out.push([x[0], y[0]]);
+    for bucket in 0..buckets {
+        let start = 1 + bucket * inner / buckets;
+        let end = 1 + (bucket + 1) * inner / buckets;
+        if start >= end {
+            continue;
+        }
+        let mut lo = start;
+        let mut hi = start;
+        for i in start + 1..end {
+            if y[i] < y[lo] {
+                lo = i;
+            }
+            if y[i] > y[hi] {
+                hi = i;
+            }
+        }
+        if lo == hi {
+            out.push([x[lo], y[lo]]);
+        } else if lo < hi {
+            out.push([x[lo], y[lo]]);
+            out.push([x[hi], y[hi]]);
+        } else {
+            out.push([x[hi], y[hi]]);
+            out.push([x[lo], y[lo]]);
+        }
+    }
+    out.push([x[n - 1], y[n - 1]]);
+    out
+}
+
+fn pass_name(passes: &[(i64, String)], index: i64) -> Option<&str> {
+    passes.iter().find(|(idx, _)| *idx == index).map(|(_, name)| name.as_str())
+}
+
+fn align_model(requests: &[ChartRequest], payloads: &[&FramePayload]) -> Result<PlotModel, String> {
+    let paired = requests.len() > 1;
+    let mut selected: Vec<(usize, &FrameZone, Vec<&FrameZone>)> = Vec::new();
+    let omitted_zones;
+    if paired {
+        let first = &payloads[0];
+        let second = &payloads[1];
+        let mut omitted = 0usize;
+        for zone in &first.zones {
+            let first_name = pass_name(&requests[0].passes, zone.index);
+            let other = second.zones.iter().find(|other| {
+                other.index == zone.index && pass_name(&requests[1].passes, other.index) == first_name
+            });
+            if let Some(other) = other {
+                selected.push((zone.index as usize, zone, vec![zone, other]));
+            } else {
+                omitted += 1;
+            }
+        }
+        if selected.is_empty() {
+            return Err("The two flights have no zone in common.".to_string());
+        }
+        omitted_zones = omitted;
+    } else {
+        for zone in &payloads[0].zones {
+            selected.push((zone.index as usize, zone, vec![zone]));
+        }
+        omitted_zones = 0;
+    }
+
+    let mut zones = Vec::new();
+    let mut offset = 0.0;
+    let mut all_ms: Vec<f64> = Vec::new();
+    for (_ordinal, zone, run_zones) in &selected {
+        let width = run_zones.iter().map(|z| z.seconds).fold(0.0_f64, f64::max);
+        let index = zone.index;
+        let label = zone_label(index, pass_name(&requests[0].passes, index).unwrap_or(""));
+        let mut series = Vec::new();
+        for run_zone in run_zones {
+            let mut xs = Vec::with_capacity(run_zone.at.len());
+            for at in &run_zone.at {
+                let fraction = (at / run_zone.seconds).clamp(0.0, 1.0);
+                xs.push(offset + fraction * width);
+            }
+            all_ms.extend(run_zone.ms.iter().copied().filter(|v| v.is_finite()));
+            let points = decimate(&xs, &run_zone.ms, 900);
+            series.push(PlotSeries {
+                seconds: run_zone.seconds,
+                raw_at: run_zone.at.clone(),
+                raw_ms: run_zone.ms.clone(),
+                points,
+                limited: run_zone.limited.clone(),
+            });
+        }
+        zones.push(PlotZone { label, index, from: offset, to: offset + width, series });
+        offset += width;
+    }
+    if offset <= 0.0 {
+        return Err("The flights have no usable frame times.".to_string());
+    }
+    let y_top = if all_ms.is_empty() {
+        33.3
+    } else {
+        all_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p99_index = ((all_ms.len() as f64 * 0.99).ceil() as usize).saturating_sub(1).min(all_ms.len() - 1);
+        let p99 = all_ms[p99_index].max(1.0);
+        let slowest = *all_ms.last().unwrap_or(&p99);
+        let top = if slowest <= p99 * 2.3 { slowest * 1.05 } else { p99 * 2.05 };
+        top.max(16.7).min(4000.0)
+    };
+    Ok(PlotModel {
+        zones,
+        total: offset,
+        y_top,
+        paired,
+        runs: requests.iter().map(|r| PlotRun { letter: r.letter, name: r.name.clone() }).collect(),
+        omitted_zones,
+    })
+}
+
+fn nearest_index(values: &[f64], target: f64) -> Option<usize> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = values.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if values[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let candidates = [lo.saturating_sub(1), lo.min(values.len() - 1)];
+    candidates.into_iter().min_by(|a, b| {
+        (values[*a] - target).abs().partial_cmp(&(values[*b] - target).abs()).unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+fn tooltip_text(model: &PlotModel, point: &PlotPoint) -> String {
+    let Some(zone) = model
+        .zones
+        .iter()
+        .find(|zone| point.x <= zone.to)
+        .or_else(|| model.zones.last())
+    else {
+        return String::new();
+    };
+    let span = (zone.to - zone.from).max(1e-9);
+    let fraction = ((point.x - zone.from) / span).clamp(0.0, 1.0);
+    let mut lines = vec![zone.label.clone()];
+    if model.paired {
+        lines.push(format!("{:.1}% of zone", fraction * 100.0));
+    } else if let Some(series) = zone.series.first() {
+        lines.push(format!("{:.2} s · {:.1}% of zone", fraction * series.seconds, fraction * 100.0));
+    }
+    let mut times = Vec::new();
+    for (run, series) in model.runs.iter().zip(zone.series.iter()) {
+        let local_at = fraction * series.seconds;
+        let Some(idx) = nearest_index(&series.raw_at, local_at) else { continue; };
+        let ms = series.raw_ms.get(idx).copied().unwrap_or(0.0);
+        times.push(ms);
+        let fps = if ms > 0.001 { 1000.0 / ms } else { 0.0 };
+        if model.paired {
+            lines.push(format!("{}: {:.2} ms · {:.1} FPS", run.letter, ms, fps));
+        } else {
+            lines.push(format!("{:.2} ms · {:.1} FPS", ms, fps));
+        }
+    }
+    if model.paired && times.len() == 2 {
+        let a = times[0];
+        let b = times[1];
+        let apart = b - a;
+        let sign = if apart > 0.0 { "+" } else { "" };
+        let pct = if a > 0.001 { apart / a * 100.0 } else { 0.0 };
+        lines.push(format!("B vs A: {sign}{apart:.2} ms ({sign}{pct:.1}%)"));
+    }
+    lines.join("\n")
+}
+
+fn truncate_label(label: &str, max_chars: usize) -> String {
+    if label.chars().count() <= max_chars {
+        label.to_string()
+    } else {
+        let take = max_chars.saturating_sub(1);
+        format!("{}…", label.chars().take(take).collect::<String>())
+    }
+}
+
+/// Draws the title, zone pills, overlay legend, interactive plot and limited-share panel.
+pub fn frame_chart_panel(
+    ui: &mut Ui,
+    p: &Palette,
+    store: &mut FrameStore,
+    key: &str,
+    requests: &[ChartRequest],
+    zoom_zone: &mut Option<i64>,
+) {
+    ui.horizontal(|ui| {
+        heading(ui, p, "Frame times", 14.0);
+        ui.add_space(6.0);
+        muted(
+            ui,
+            p,
+            if requests.len() > 1 {
+                "Zone-aligned A/B overlay. Lower is better."
+            } else {
+                "Every frame of the measured flight, zone by zone. Lower is better."
+            },
+            12.0,
+        );
+    });
+    ui.add_space(2.0);
+
+    let payloads_owned: Vec<FramePayload> = requests.iter().map(|r| store.get(&r.dir).clone()).collect();
+    if let Some(failed) = payloads_owned.iter().enumerate().find(|(_, payload)| !payload.ok) {
+        let prefix = if requests.len() > 1 {
+            format!("{}: ", requests[failed.0].letter)
+        } else {
+            String::new()
+        };
+        muted(ui, p, &format!("{prefix}{}", failed.1.message), 12.5);
+        return;
+    }
+    let payloads: Vec<&FramePayload> = payloads_owned.iter().collect();
+    let model = match align_model(requests, &payloads) {
+        Ok(model) => model,
+        Err(message) => {
+            muted(ui, p, &message, 12.5);
+            return;
+        }
+    };
+    if model.omitted_zones > 0 {
+        muted(
+            ui,
+            p,
+            &format!("Only the zones both flights recorded are shown ({} omitted). Lower is better.", model.omitted_zones),
+            12.0,
+        );
+        ui.add_space(2.0);
+    }
+
+    // Zone pills. `None` means the whole flight.
+    if *zoom_zone == Some(i64::MIN) {
+        *zoom_zone = None;
+    }
+    if let Some(zone) = *zoom_zone {
+        if !model.zones.iter().any(|item| item.index == zone) {
+            *zoom_zone = None;
+        }
+    }
+    ui.horizontal_wrapped(|ui| {
+        if mini_toggle(ui, p, "Whole flight", zoom_zone.is_none(), true).clicked() {
+            *zoom_zone = None;
+        }
+        for zone in &model.zones {
+            let active = *zoom_zone == Some(zone.index);
+            if mini_toggle(ui, p, &truncate_label(&zone.label, 30), active, true).clicked() {
+                *zoom_zone = if active { None } else { Some(zone.index) };
+            }
+        }
+    });
+
+    if model.paired {
+        ui.add_space(3.0);
+        ui.horizontal_wrapped(|ui| {
+            for (run, color) in model.runs.iter().zip([p.frames_a, p.frames_b]) {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 10.0), egui::Sense::hover());
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(3), color);
+                ui.add(
+                    Label::new(RichText::new(format!("{} · {}", run.letter, run.name)).size(12.0).color(p.muted))
+                        .selectable(false),
+                );
+                ui.add_space(8.0);
+            }
+        });
+    }
+    ui.add_space(5.0);
+
+    let (x_min, x_max) = match *zoom_zone {
+        Some(index) => model
+            .zones
+            .iter()
+            .find(|zone| zone.index == index)
+            .map(|zone| (zone.from, zone.to))
+            .unwrap_or((0.0, model.total)),
+        None => (0.0, model.total),
+    };
+    let zoom_key = zoom_zone.unwrap_or(i64::MIN);
+    let plot_source = (key.to_string(), "frame_plot", zoom_key);
+    let tooltip_model = &model;
+    let y_top = model.y_top;
+    let mut add_limited = None;
+
+    ui.scope(|ui| {
+        ui.visuals_mut().extreme_bg_color = p.plot_bg;
+        ui.visuals_mut().override_text_color = Some(p.muted);
+        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+        Plot::new(plot_source)
+            .height(255.0)
+            .allow_zoom(true)
+            .allow_drag(true)
+            .allow_scroll(true)
+            .allow_boxed_zoom(true)
+            .allow_double_click_reset(true)
+            .show_background(true)
+            .show_x(true)
+            .show_y(true)
+            .show_grid([true, true])
+            .grid_spacing(egui::Rangef::new(36.0, 170.0))
+            .cursor_color(with_alpha(p.text, 128))
+            .default_x_bounds(x_min, x_max)
+            .default_y_bounds(0.0, y_top)
+            .y_axis_min_width(48.0)
+            .x_axis_formatter(|mark, _range| {
+                let step = mark.step_size.abs();
+                if step >= 1.0 {
+                    format!("{:.0}", mark.value)
+                } else if step >= 0.1 {
+                    format!("{:.1}", mark.value)
+                } else {
+                    format!("{:.2}", mark.value)
+                }
+            })
+            .y_axis_formatter(|mark, _range| {
+                if mark.value >= 100.0 {
+                    format!("{:.0}", mark.value)
+                } else {
+                    format!("{:.1}", mark.value)
+                }
+            })
+            .label_formatter(move |_name, point| tooltip_text(tooltip_model, point))
+            .show(ui, |plot_ui| {
+                for (ordinal, zone) in model.zones.iter().enumerate() {
+                    if ordinal % 2 == 0 {
+                        let band = vec![
+                            [zone.from, 0.0],
+                            [zone.to, 0.0],
+                            [zone.to, y_top],
+                            [zone.from, y_top],
+                        ];
+                        plot_ui.polygon(
+                            Polygon::new(format!("band-{}-{}", zone.index, ordinal), PlotPoints::new(band))
+                                .fill_color(p.frames_band)
+                                .stroke(Stroke::NONE)
+                                .allow_hover(false),
+                        );
+                    }
+                    let label_zone = truncate_label(&zone.label, 34);
+                    plot_ui.text(
+                        Text::new(
+                            format!("zone-label-{}", zone.index),
+                            PlotPoint::new(zone.from + (zone.to - zone.from) * 0.012, y_top * 0.965),
+                            RichText::new(label_zone).size(11.0).color(p.muted),
+                        )
+                        .anchor(egui::Align2::LEFT_TOP)
+                        .allow_hover(false),
+                    );
+                }
+                // Zone boundaries.
+                for (ordinal, zone) in model.zones.iter().enumerate() {
+                    let edges: Vec<f64> = if ordinal + 1 == model.zones.len() {
+                        vec![zone.from, zone.to]
+                    } else {
+                        vec![zone.from]
+                    };
+                    for edge in edges {
+                        plot_ui.vline(
+                            VLine::new(format!("edge-{}-{ordinal}", edge), edge)
+                                .color(with_alpha(p.muted, 70))
+                                .width(1.0_f32)
+                                .allow_hover(false),
+                        );
+                    }
+                }
+                // A couple of quiet frame-rate guide lines when they fit the scale.
+                for fps in [60.0_f64, 30.0_f64] {
+                    let ms = 1000.0 / fps;
+                    if ms < y_top * 0.92 && ms > y_top * 0.06 {
+                        plot_ui.hline(
+                            HLine::new(format!("fps-{fps:.0}"), ms)
+                                .color(with_alpha(p.frames_grid, 110))
+                                .width(1.0_f32)
+                                .allow_hover(false),
+                        );
+                    }
+                }
+                for (run_index, run) in model.runs.iter().enumerate() {
+                    let color = if run_index == 0 { p.frames_a } else { p.frames_b };
+                    for zone in &model.zones {
+                        let Some(series) = zone.series.get(run_index) else { continue; };
+                        if series.points.is_empty() {
+                            continue;
+                        }
+                        let name = format!("{}-zone-{}-run-{}", run.letter, zone.index, run_index);
+                        plot_ui.line(
+                            Line::new(name, PlotPoints::new(series.points.clone()))
+                                .color(color)
+                                .width(1.15_f32)
+                                .allow_hover(true),
+                        );
+                    }
+                }
+                add_limited = Some(&model);
+            });
+    });
+
+    if let Some(model) = add_limited {
+        ui.add_space(8.0);
+        limited_panel(ui, p, model, payloads[0].gpu_limited_from_pct);
+    }
+}
+
+fn limited_panel(ui: &mut Ui, p: &Palette, model: &PlotModel, gpu_from_pct: f64) {
+    let all: Vec<Option<Limited>> = model.zones.iter().flat_map(|zone| zone.series.iter().map(|s| s.limited.clone())).collect();
+    let any = all.iter().any(|item| item.is_some());
+    let capped = all.iter().flatten().any(|item| item.cap_pct > 0.0);
+    section_label(ui, p, "WHAT LIMITED THE FRAME RATE");
+    if !any {
+        muted(
+            ui,
+            p,
+            if model.paired {
+                "GPU timing unavailable: these flights did not record how long the GPU worked on each frame."
+            } else {
+                "GPU timing unavailable: this flight did not record how long the GPU worked on each frame."
+            },
+            12.0,
+        );
+        return;
+    }
+    let gpu_color = p.frames_a;
+    let cap_color = p.amber;
+    let cpu_color = p.violet;
+    ui.horizontal_wrapped(|ui| {
+        let key = |ui: &mut Ui, color: egui::Color32, text: &str| {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+            ui.painter().circle_filled(rect.center(), 3.5, color);
+            ui.add(Label::new(RichText::new(text).size(11.0).color(p.muted)).selectable(false));
+            ui.add_space(4.0);
+        };
+        key(ui, gpu_color, "GPU-limited");
+        if capped {
+            key(ui, cap_color, "Frame rate cap");
+        }
+        key(ui, cpu_color, "CPU-limited");
+    });
+    ui.add_space(4.0);
+
+    for zone in &model.zones {
+        ui.add(Label::new(RichText::new(&zone.label).size(12.5).color(p.text)).selectable(false));
+        for (run, series) in model.runs.iter().zip(zone.series.iter()) {
+            let Some(limited) = &series.limited else {
+                ui.horizontal(|ui| {
+                    ui.add_space(10.0);
+                    muted(ui, p, "GPU timing unavailable", 11.5);
+                });
+                continue;
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(10.0);
+                if model.paired {
+                    let (rect, _) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                    let color = if run.letter == "A" { p.frames_a } else { p.frames_b };
+                    ui.painter().rect_filled(rect, egui::CornerRadius::same(4), with_alpha(color, 46));
+                    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, run.letter, egui::FontId::proportional(10.5), color);
+                }
+                let bar_width = (ui.available_width() - 255.0).clamp(130.0, 460.0);
+                let mut shares = vec![
+                    (limited.gpu_pct as f32, gpu_color),
+                    (limited.cap_pct as f32, cap_color),
+                    (limited.cpu_pct as f32, cpu_color),
+                ];
+                shares.retain(|(pct, _)| *pct > 0.0);
+                share_bar(ui, p, bar_width, 10.0, &shares);
+                let mut parts = vec![format!("GPU {:.1}%", limited.gpu_pct)];
+                if limited.cap_pct > 0.0 {
+                    parts.push(format!("Cap {:.1}%", limited.cap_pct));
+                }
+                parts.push(format!("CPU {:.1}%", limited.cpu_pct));
+                ui.add(
+                    Label::new(RichText::new(parts.join(" · ")).size(11.5).monospace().color(p.muted))
+                        .selectable(false),
+                )
+                .on_hover_text(if limited.unmeasured > 0 {
+                    format!("{} frames without GPU time are left out.", limited.unmeasured)
+                } else {
+                    "Share of the zone's time.".to_string()
+                });
+            });
+        }
+        ui.add_space(4.0);
+    }
+    let mut hint = format!(
+        "Share of each zone's time. GPU-limited: the GPU was busy for at least {:.0}% of the time around a frame. CPU-limited: it waited for the game, the driver or the processor.",
+        gpu_from_pct
+    );
+    if capped {
+        hint.push_str(" Frame rate cap: neither was slow; the flight's cap held the frame rate.");
+    }
+    hint.push_str(" For information only, it changes no score.");
+    muted(ui, p, &hint, 11.5);
+}

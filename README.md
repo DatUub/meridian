@@ -9,8 +9,12 @@
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0-only" src="https://img.shields.io/badge/license-GPL--3.0--only-0f766e?style=flat-square"></a>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-stable-334155?style=flat-square">
-  <img alt="Tauri 2" src="https://img.shields.io/badge/Tauri-2-334155?style=flat-square">
-  <img alt="Platform: Windows" src="https://img.shields.io/badge/platform-Windows-334155?style=flat-square">
+  <img alt="Native UI: egui" src="https://img.shields.io/badge/native_UI-egui-334155?style=flat-square">
+  <img alt="Platform: Windows | Linux" src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux-334155?style=flat-square">
+</p>
+
+<p align="center">
+  <a href="https://github.com/ERROR890/meridian/releases/latest">Download</a> │ <a href="#quick-start">Getting Started</a> │ <a href="docs/">Documentation</a> │ <a href="docs/INTEGRITY.md">Benchmark Integrity</a> │ <a href="CONTRIBUTING.md">Contributing</a> │ <a href="SUPPORT.md">Support</a> │ <a href="runner/CREDITS.md">Credits</a>
 </p>
 
 **Uniform benchmarking & parity verification.**
@@ -24,17 +28,22 @@ Meridian was called **Dora Bench** until v0.2.0-rc3a. See [Coming from Dora Benc
 - **Verified:** a gate receipt says what the log proves and what it does not.
 - **Offline first:** no telemetry and no automatic network requests. You upload result files yourself, if you want to.
 
-Meridian runs on Windows and has two kits. They keep separate results and never run at the same time:
+Meridian runs on **Windows and Linux** and has two kits. They keep separate results and never run at the same time:
 
-- **Freecam (default)** flies the camera along the same track for every build. See [Freecam](#freecam).
-- **Activity Kit** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Scripted input can get stuck on scenery or in a scene.
+- **Freecam (default)** flies the camera along the same track for every build (PresentMon on Windows, MangoHud on Linux). See [Freecam](#freecam).
+- **Activity Kit** plays from save games with scripted input: two 180 s warm-ups, then prologue, open world, open world with ray tracing at its lowest, and city, 300 s each. Supports Windows builds, Proton on Linux, and native Linux builds (`run.sh` / ELF). Scripted input can get stuck on scenery or in a scene.
 
 ## Quick Start
 
-1. Download the latest release from the [Releases page](https://github.com/ERROR890/meridian/releases). Take `Meridian-<version>-win-x64.zip`; the `-update-` zip is for the in-app updater.
+**Windows**
+1. Download `Meridian-<version>-win-x64.zip` from the [Releases page](https://github.com/ERROR890/meridian/releases) (the `-update-` zip is for the in-app updater).
 2. Extract the archive and start `Meridian.exe`. Both kits need the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results**: **Gates** there shows every gate of the build and run you choose.
+
+**Linux**
+1. Download `Meridian-<version>-linux-x86_64.AppImage` from the [Releases page](https://github.com/ERROR890/meridian/releases), make it executable (`chmod +x`), and launch it.
+2. Ensure **MangoHud** and **Proton** (or a native Linux build with `run.sh` / ELF binary) are installed. See [assets/activity-kit/docs/LINUX.md](assets/activity-kit/docs/LINUX.md) for setup details.
 
 ## Architecture
 
@@ -60,7 +69,7 @@ Flights up to v0.3 were flown by another program, a port of VIrage. Meridian v0.
 
 ## Integrity & Parity Verification
 
-The locked v2 gate rubric (G0-G6) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
+The v3 gate rubric (G0-G6, updated 2026-12-28) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
 
 `meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
 
@@ -346,7 +355,9 @@ For a development launch without the Tauri CLI, run `cargo run -p meridian`. The
 
 Pre-release test builds keep the upcoming stable release number and advance only the pre-release suffix, for example `0.2.0-beta -> 0.2.0-rc1 -> 0.2.0-rc2 -> 0.2.0`. Keep the version synchronized in `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the `meridian` entry in `Cargo.lock`.
 
-`python tools/package.py release target/release/meridian.exe out` makes two zips with the same program. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
+Build the native Windows UI and companion tools with `cargo build --release --locked -p meridian-egui -p meridian --bins`.
+
+`python tools/package.py release target/release/meridian-egui.exe out` makes two zips with the same program. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
 
 - `Meridian-<version>-win-x64.zip` is the download.
 - `Meridian-<version>-update-win-x64.zip` is what the in-app updater installs. It keeps the `Dora Bench/Dora-Bench.exe` layout, because the updater of v0.2.0-rc3a refuses any other.
@@ -389,6 +400,6 @@ Meridian is free software: you can redistribute it and/or modify it under the te
 
 The flight program `meridian-runner` is our own. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The camera paths of `meridian-city` are by ERROR890 and BZRK.
 
-Meridian v0.2 and v0.3 flew with a port of VIrage (GPL-3.0-or-later). Meridian v0.4.0 and later have none of its code or tracks. The older versions and their credits stay in the history of this repository.
+Meridian v0.2 and v0.3 used a port of VIrage by The VIrage Team (GPL-3.0-or-later). Meridian v0.4.0 introduced our native flight runner. See [Legacy flights](docs/legacy-flights.md) for retired releases, historical source and guidance on comparing results.
 
 Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).

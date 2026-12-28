@@ -50,9 +50,9 @@ jobs:
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$env:GITHUB_WORKSPACE=.${sep}--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo"
-          cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+          cargo build --release --locked -p meridian-egui -p meridian --bins
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tools/package.py release target/release/meridian.exe artifacts
+          python tools/package.py release target/release/meridian-egui.exe artifacts
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-package

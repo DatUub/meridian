@@ -226,14 +226,16 @@ mod tests {
         assert_eq!(status.and_then(|s| s.code()), Some(3));
     }
 
+    /// Where the release takes PresentMon from (tools/package.py). `runner/tools` is only in a release.
+    fn shipped_tools() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/tools")
+    }
+
     #[test]
     fn the_shipped_presentmon_is_the_expected_file() {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
-        let exe = tools.join("PresentMon.exe");
-        if exe.is_file() {
-            assert_eq!(sha256(&exe).unwrap(), SHA256);
-            assert!(tools.join("PresentMon-LICENSE.txt").is_file());
-        }
+        let tools = shipped_tools();
+        assert_eq!(sha256(&tools.join("PresentMon.exe")).unwrap(), SHA256);
+        assert!(tools.join("PresentMon-LICENSE.txt").is_file());
         assert!(sha256(&tools.join("missing.exe")).is_err());
     }
 
@@ -244,7 +246,7 @@ mod tests {
     #[ignore = "needs the right to capture"]
     fn the_real_presentmon_starts_and_ends() {
         assert!(may_capture(), "{NO_RIGHT}");
-        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("PresentMon.exe");
+        let exe = shipped_tools().join("PresentMon.exe");
         let csv = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("real.csv");
         let pid = std::process::id();
         let begin = || Capture::start(&exe, "MeridianRunnerTest", pid, &csv, 60.0).unwrap();

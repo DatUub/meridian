@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect,
-    VirtualQuery,
+    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     TLS_OUT_OF_INDEXES, TlsAlloc, TlsGetValue, TlsSetValue,
@@ -121,10 +121,16 @@ unsafe fn exchange(at: usize, from: usize, to: usize) -> bool {
         let mut page: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         VirtualQuery(entry.cast(), &mut page, size_of::<MEMORY_BASIC_INFORMATION>());
         // Data pages only: a page with code would not run for a moment.
-        if !matches!(page.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY)
-            || entry.read_volatile() != from
-        {
+        let data = matches!(page.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY);
+        // But a build that maps the image by hand can leave all of it as code
+        // that may be written. Such an entry was refused, and is now changed
+        // as it stands: its page keeps the right to run.
+        let writable_code = page.Protect == PAGE_EXECUTE_READWRITE;
+        if !(data || writable_code) || entry.read_volatile() != from {
             return false;
+        }
+        if writable_code {
+            return AtomicUsize::from_ptr(entry).compare_exchange(from, to, SeqCst, SeqCst).is_ok();
         }
         let mut old = 0;
         if VirtualProtect(entry.cast(), 8, PAGE_READWRITE, &mut old) == 0 {
@@ -174,4 +180,58 @@ pub unsafe fn install(base: usize) -> bool {
 /// Threads that are in our code now.
 pub fn inside() -> usize {
     INSIDE.load(SeqCst)
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, VirtualAlloc,
+    };
+
+    use super::*;
+
+    /// A page of its own with an entry that holds 1.
+    fn entry(protect: u32) -> usize {
+        // SAFETY: a new page, written before it gets its protection.
+        unsafe {
+            let at = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            assert!(!at.is_null());
+            at.cast::<usize>().write(1);
+            let mut old = 0;
+            assert!(VirtualProtect(at, 8, protect, &mut old) != 0);
+            at as usize
+        }
+    }
+
+    /// What the entry holds, and the protection of its page.
+    fn state(at: usize) -> (usize, u32) {
+        // SAFETY: a page of `entry`, which can be read.
+        unsafe {
+            let mut page: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+            VirtualQuery(at as *const c_void, &mut page, size_of::<MEMORY_BASIC_INFORMATION>());
+            ((at as *const usize).read_volatile(), page.Protect)
+        }
+    }
+
+    #[test]
+    fn an_entry_in_code_that_may_be_written_is_changed_as_it_stands() {
+        // SAFETY: entries of our own.
+        unsafe {
+            // As in an image that a build has mapped by hand.
+            let at = entry(PAGE_EXECUTE_READWRITE);
+            assert!(exchange(at, 1, 2));
+            assert_eq!(state(at), (2, PAGE_EXECUTE_READWRITE));
+            // It does not hold what it should: nothing is changed.
+            assert!(!exchange(at, 1, 3));
+            assert_eq!(state(at), (2, PAGE_EXECUTE_READWRITE));
+            // Code that may not be written is still refused.
+            let at = entry(PAGE_EXECUTE_READ);
+            assert!(!exchange(at, 1, 2));
+            assert_eq!(state(at), (1, PAGE_EXECUTE_READ));
+            // A data page, as in the real image: it is read only again.
+            let at = entry(PAGE_READONLY);
+            assert!(exchange(at, 1, 2));
+            assert_eq!(state(at), (2, PAGE_READONLY));
+        }
+    }
 }

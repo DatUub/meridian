@@ -144,6 +144,7 @@ Its cells are the place (2), the kind (an entry of the title's table of explosio
 | Closing with `WM_SYSCOMMAND`, `SC_CLOSE`; the crash text that QFV prints | QFV `lifecycle.rs` lines 224 to 229; `crash.rs` lines 396, 408, 501 to 529 |
 | `MAX_POS_M` 0.10, `MAX_ANGLE_DEG` 2, `MAX_LAG` 3, every frame counts | the brief |
 | 10 s of steady frames (`STEADY_MAX_FRAME_S` 0.25), `MAX_CLOCK_S` 0.005, `MAX_GAP_S` 5, `MAX_RETURN_S` 2, 5 of 6 one-second samples | the probe (50 of 60 samples there) |
+| `MAX_PAUSE_S` 0.020 for one frame in every started 1000 of the route | our own: Windows holds a program for some ms now and then. It failed test flights in which nothing else was wrong; the longest was 8.4 ms |
 | Five moves of 1 m, 0.5 s each, straight up and down; 2 s of rest before the route | our own: a shorter form of the probe's step 4. Up, because nothing is known about walls beside the camera |
 | `MAX_CLOCK_OFF_MIN` 5 game minutes | our own: about 10 s of the title's clock at the 2 s per minute of the earlier titles |
 | `MIN_COVERED` 0.9 | our own: a capture with less than 90 % of the route's time is no measurement |

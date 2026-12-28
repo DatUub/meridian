@@ -169,10 +169,15 @@ pub fn expose_compiled_shaders(build: &BuildFiles) -> Result<(), String> {
 /// Windows needs no extra rights for a junction, unlike for a symbolic link.
 #[cfg(windows)]
 fn link_folder(existing: &Path, link: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
     // mklink takes "/" for the start of an option.
     let native = |path: &Path| path.to_string_lossy().replace('/', "\\");
+    // Both paths always in quotes. Without them cmd reads "&", "^" and brackets in a path as its own signs, and
+    // they were only put around a path with a space: a build folder such as "R&D" got no link. No path of Windows
+    // has a quote in it.
     no_window(&mut Command::new("cmd"))
-        .args(["/D", "/C", "mklink", "/J", &native(link), &native(existing)])
+        .args(["/D", "/C", "mklink", "/J"])
+        .raw_arg(format!("\"{}\" \"{}\"", native(link), native(existing)))
         .stdin(std::process::Stdio::null())
         .output()
         .is_ok_and(|output| output.status.success())
@@ -423,5 +428,20 @@ mod tests {
         write_file(&build.source().join("target/shader-replace/a.bin"), b"x").unwrap();
         expose_compiled_shaders(&build).unwrap();
         assert!(build.source().join("target/release/shader-replace/a.bin").is_file());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_is_linked_in_a_path_with_signs_of_cmd() {
+        let dir = ScratchFolder::new("link").unwrap();
+        let compiled = dir.0.join("r&d").join("target").join("shader-replace");
+        write_file(&compiled.join("a.bin"), b"x").unwrap();
+        let wanted = dir.0.join("r&d").join("(run)^1").join("shader-replace");
+        fs::create_dir_all(wanted.parent().unwrap()).unwrap();
+        assert!(link_folder(&compiled, &wanted));
+        assert_eq!(fs::read(wanted.join("a.bin")).unwrap(), b"x");
+        // Taking the link away leaves the files that it points to.
+        fs::remove_dir(&wanted).unwrap();
+        assert!(compiled.join("a.bin").is_file());
     }
 }

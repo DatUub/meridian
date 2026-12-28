@@ -210,6 +210,13 @@ pub fn parse_computer_system_json(json: &str) -> (Option<String>, Option<String>
     (manufacturer, model)
 }
 
+/// A script for Windows PowerShell with a first line that makes it write UTF-8. To a pipe it writes in the code page
+/// of the PC otherwise: a letter outside that code page came back as a question mark and one inside it as bytes that
+/// are no UTF-8, so a name of Windows or of the PC with such letters was lost.
+pub(crate) fn utf8_script(script: &str) -> String {
+    format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; {script}")
+}
+
 pub(crate) fn hidden_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command
@@ -299,7 +306,7 @@ fn probe_system(meta: &mut HwMeta) {
         .arg("-NoProfile")
         .arg("-NonInteractive")
         .arg("-Command")
-        .arg(WMI_COMMAND);
+        .arg(utf8_script(WMI_COMMAND));
     let output = match run_with_timeout(command) {
         Some(output) => output,
         None => return,
@@ -554,6 +561,16 @@ mod tests {
         let mixed = r#"{"Memory":[{"Manufacturer":"Unknown","Capacity":8589934592,"ConfiguredClockSpeed":3600},{"Capacity":17179869184,"ConfiguredClockSpeed":3200}]}"#;
         assert_eq!(parse_memory_json(mixed), (Some(3200), Some("1 x 8 GB; 1 x 16 GB".into())));
         for none in ["", "[]", r#"{"Memory":null}"#, r#"{"Memory":[]}"#] { assert_eq!(parse_memory_json(none), (None, None), "{none}"); }
+    }
+
+    /// The real Windows PowerShell, started the way the probes start it.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_gives_letters_outside_the_code_page_of_the_pc() {
+        let mut command = hidden_command(Path::new("powershell.exe"));
+        command.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(utf8_script("[string][char]0x416 + [string][char]0x4E2D"));
+        let output = run_with_timeout_for(command, Duration::from_secs(60)).expect("Windows PowerShell answers");
+        assert_eq!(output.trim(), "\u{416}\u{4e2d}");
     }
 
     /// Asks this PC. Run by hand: cargo test this_pc -- --ignored --nocapture

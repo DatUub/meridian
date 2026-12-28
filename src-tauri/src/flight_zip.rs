@@ -7,6 +7,7 @@
 //! (its data folder, DLLs, memory dumps) stay out. Account names and the like are taken out
 //! of the copies in the ZIP, because users share it.
 
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -27,16 +28,29 @@ pub(crate) struct Metadata {
 }
 
 /// Where the ZIP of this flight folder goes, or where it is.
-pub(crate) fn path_for(flight: &Path) -> Option<PathBuf> {
+pub(crate) fn path_for(flight: &Path) -> Option<PathBuf> { path_among(flight, None) }
+
+/// The names of the files in the folder of the ZIPs below `root`, in the order in which the folder gives them.
+pub(crate) fn listed(root: &Path) -> Vec<OsString> {
+    fs::read_dir(root.join("zips")).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect()
+}
+
+/// `path_for`. `listed` is what `listed` gave for the folder that `flight` is in, or None to read it now. The list of
+/// past flights reads it once for all of them: read anew for each flight, some hundred flights took some hundred
+/// times as long as one.
+pub(crate) fn path_among(flight: &Path, listed: Option<&[OsString]>) -> Option<PathBuf> {
     let folder = flight.file_name()?.to_string_lossy();
-    let zips = flight.parent()?.join("zips");
+    let root = flight.parent()?;
+    let zips = root.join("zips");
     // The ZIPs of Meridian v0.3 have the name of the flight folder.
     let older = zips.join(format!("{folder}.zip"));
     if older.is_file() { return Some(older); }
     // A build can have another name in its ZIP (`named_like_its_release`), but only one flight begins in a second.
     if let Some(ending) = zip_name(&folder).and_then(|name| name.rfind("-freecam-").map(|at| name[at - 3..].to_string() + ".zip")) {
-        let made = fs::read_dir(&zips).into_iter().flatten().flatten().find(|entry| entry.file_name().to_string_lossy().ends_with(&ending));
-        if let Some(made) = made { return Some(made.path()); }
+        let read_now;
+        let names = match listed { Some(names) => names, None => { read_now = self::listed(root); &read_now } };
+        let made = names.iter().find(|name| name.to_string_lossy().ends_with(&ending));
+        if let Some(made) = made { return Some(zips.join(made)); }
     }
     Some(zips.join(format!("{}.zip", zip_name(&folder).unwrap_or_else(|| folder.into_owned()))))
 }
@@ -228,10 +242,13 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     let target = path_for(flight).map(|target| named_like_its_release(target, text(&summary, "slug"), &metadata.build_info))
         .ok_or_else(|| format!("Not a flight folder: {}", flight.display()))?;
     let failed = |err: io::Error| format!("Could not write {}: {}", target.display(), err);
-    let mut points = crate::flight_points::of(flight, &summary);
-    if summary.is_object() { points.push(("REVIEW.txt".to_string(), crate::fidelity::review(&summary))); }
+    // Read once. The data points and the page asked for the same zones four times, each time from the files.
     let measured = flight.join("measured");
-    if let Some(page) = crate::flight_report::page(&summary, &crate::quality::of(&measured), &crate::quality::of_round(&measured)) { points.push(("report.html".to_string(), page)); }
+    let round = crate::quality::read_round(&measured);
+    let quality = crate::quality::of_round(&measured, &round);
+    let mut points = crate::flight_points::of(flight, &summary, &quality);
+    if summary.is_object() { points.push(("REVIEW.txt".to_string(), crate::fidelity::review(&summary))); }
+    if let Some(page) = crate::flight_report::page(&summary, &quality, &round.zones) { points.push(("report.html".to_string(), page)); }
     // freecam.json in the ZIP names the build as build-info.json does.
     let (name, display) = (slug_for_bots(&metadata.build_info, text(&summary, "slug")), text(&metadata.build_info, "display"));
     let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
@@ -258,8 +275,14 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             let body = crate::issue_report::clean_copy(&body);
             add(name, body.as_bytes())?;
         }
+        // A log of the game is in the ZIP twice: under the name of its first zone, as the kit has it, and where the
+        // runner wrote it. Cleaning goes over all of a log many times, so the second copy takes the text of the first.
+        let mut cleaned: Vec<(&str, String)> = Vec::new();
         for (name, body) in &points {
-            if !name.ends_with(".csv") { add(name, crate::issue_report::clean_copy(body).as_bytes())?; } else { add(name, body.as_bytes())?; }
+            if name.ends_with(".csv") { add(name, body.as_bytes())?; continue; }
+            let clean = crate::issue_report::clean_copy(body);
+            add(name, clean.as_bytes())?;
+            if name.ends_with(".log") { cleaned.push((body.as_str(), clean)); }
         }
         let mut has_measured_victory_log = false;
         let mut measured_game_stdout: Option<String> = None;
@@ -276,11 +299,15 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 Ok(body) => body,
                 Err(_) => { unread.push(name); continue; }
             };
-            if name == "measured/run/game-stdout.txt" {
-                measured_game_stdout = Some(crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)));
-            }
             if has_extension(&file, &CLEANED) {
-                add(&name, crate::issue_report::clean_copy(&String::from_utf8_lossy(&body)).as_bytes())?;
+                let text = String::from_utf8_lossy(&body);
+                // The same text gives the same clean text, whichever file it is from. Each is taken once.
+                let clean = match cleaned.iter().position(|(raw, _)| *raw == text.as_ref()) {
+                    Some(at) => cleaned.swap_remove(at).1,
+                    None => crate::issue_report::clean_copy(&text),
+                };
+                add(&name, clean.as_bytes())?;
+                if name == "measured/run/game-stdout.txt" { measured_game_stdout = Some(clean); }
             } else {
                 add(&name, &body)?;
             }
@@ -393,6 +420,46 @@ mod tests {
         // A second time writes over the first one and leaves nothing behind.
         write_with(&flight, &test_metadata()).unwrap();
         assert_eq!(fs::read_dir(dir.0.join("zips")).unwrap().count(), 1);
+    }
+
+    /// The ZIP reads the measured round once and cleans each log of the game once. What it holds is what it held
+    /// when the data points and the page each read the round for themselves, and each copy of a log was cleaned.
+    #[test]
+    fn a_flight_with_frames_has_its_logs_clean_in_both_places_and_its_page() {
+        let dir = crate::build_repairs::ScratchFolder::new("flightziplogs").unwrap();
+        let flight = dir.0.join("20261226T010203Z-demo-series-x");
+        let run = flight.join("measured").join("run");
+        fs::create_dir_all(&run).unwrap();
+        let camera = "H 2 1000 20 1 10\nU 1 21 2 6 1\nP 0 5000\nP 4 10000\nP 5 12000\nP 6 12100\nZ RELEASED 0\n";
+        let frames = (0..20).fold("Application,ProcessID,SwapChainAddress,MsBetweenPresents,CPUStartQPC\n".to_string(), |text, at| text + &format!("demo.exe,42,0xA,100,{}\n", 10_001 + at * 100));
+        let (out, err) = ("gpu     A Card (vendor 0x10de), driver 1\nloading C:\\Users\\Jane Doe\\build\\x.dll\n", "shaders from C:\\Users\\Jane Doe\\cache\n");
+        for (name, text) in [("camera.log", camera), ("frames.csv", frames.as_str()), ("game-stdout.txt", out), ("game-stderr.txt", err)] { fs::write(run.join(name), text).unwrap(); }
+        fs::write(run.join("result.json"), json!({"schema": 1, "status": "ok", "zones": [{"name": "coast", "status": "ok", "reason": null, "seconds": 2.0, "capture": {"frames": 20, "low_1pct_fps": 10.0}}]}).to_string()).unwrap();
+        let summary = json!({"build": "demo", "console": "series-x", "console_label": "Series X", "track": "city", "fps_cap": 240, "rules": "2026-12-24-uniform", "complete": true,
+            "started_utc": "2026-12-26T01:02:03Z", "finished_utc": "2026-12-26T01:30:00Z", "measured": {"fps": 10.0, "track_sha256": "ab", "passes": [{"index": 1, "name": "coast", "fps": 10.0}]},
+            "check": {"overall": "HOLD", "gates": {"G1": {"status": "PASS", "detail": ""}}, "parity": {"status": "HOLD", "detail": "no readback"}, "findings": []}});
+        fs::write(flight.join("freecam.json"), summary.to_string()).unwrap();
+
+        let (zip, unread) = write_with(&flight, &test_metadata()).unwrap();
+        assert!(unread.is_empty(), "{unread:?}");
+        let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        let mut read = |name: &str| {
+            let mut text = String::new();
+            archive.by_name(name).unwrap_or_else(|_| panic!("{name} is not in the ZIP")).read_to_string(&mut text).unwrap();
+            text
+        };
+        let clean = crate::issue_report::clean_copy;
+        assert!(!clean(out).contains("Jane") && clean(out).contains("<user>") && clean(out) != clean(err));
+        for (point, file, raw) in [("coast.game.log", "measured/run/game-stdout.txt", out), ("coast.game.err.log", "measured/run/game-stderr.txt", err)] {
+            assert_eq!((read(point), read(file)), (clean(raw), clean(raw)), "{point}");
+        }
+        assert_eq!(read("measured/run/victory.log"), log_for_bots(&clean(out), &test_metadata().pc_info));
+        let measured = flight.join("measured");
+        let points = crate::flight_points::of(&flight, &summary, &crate::quality::of(&measured));
+        let summary_of_run = &points.iter().find(|(name, _)| name == "run_summary.json").unwrap().1;
+        assert_eq!(read("run_summary.json"), clean(summary_of_run));
+        let page = crate::flight_report::page(&summary, &crate::quality::of(&measured), &crate::quality::zones(camera, &frames)).unwrap();
+        assert_eq!(read("report.html"), clean(&page));
     }
 
     #[test]

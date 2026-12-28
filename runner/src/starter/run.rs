@@ -143,8 +143,15 @@ pub(super) enum Stop {
 
 /// Flies and measures. Fills in the report and answers with the exit code.
 pub fn run(job: &Job, report: &mut Report) -> i32 {
-    let game = match Game::start(job.target, job.out) {
-        Ok(g) => g,
+    // The DLL's functions and the path of its log need nothing from the game.
+    // An older DLL without all four functions, or a path that is too long,
+    // used to fail the flight only after the game had loaded for minutes.
+    let started = game::exports_all(job.dll).and_then(|exports| {
+        params(&job.task, 0, 0, &job.times, &job.out.join(CAMERA_LOG))?;
+        Ok((exports, Game::start(job.target, job.out)?))
+    });
+    let (exports, game) = match started {
+        Ok(started) => started,
         Err(e) => {
             (report.status, report.reason) = (Status::Failed, Some(e));
             return 2;
@@ -153,6 +160,7 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
     let mut r = Run {
         job,
         game,
+        exports,
         begun: Instant::now(),
         flown: 0.0,
         dll: None,
@@ -176,6 +184,9 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
 pub(super) struct Run<'a> {
     pub(super) job: &'a Job<'a>,
     pub(super) game: Game,
+    /// Where the DLL's functions are, from its start: `start`, `stop`,
+    /// `begin_zone`, `end_zone`.
+    exports: [u64; 4],
     pub(super) begun: Instant,
     /// How much of the route is flown, for the caller: from 0 to 1.
     pub(super) flown: f64,
@@ -456,8 +467,7 @@ impl Run<'_> {
         said.iter().for_each(|s| self.note(s));
         self.good(looked)?;
 
-        let [start, stop, begin_zone, end_zone] =
-            game::exports_all(self.job.dll).map_err(Stop::Failed)?;
+        let [start, stop, begin_zone, end_zone] = self.exports;
         let section = Section::new().map_err(Stop::Failed)?;
         let shared = section.shared();
         section.keep_alive();

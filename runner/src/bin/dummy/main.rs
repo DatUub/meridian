@@ -14,8 +14,8 @@
 //! a cut to the normal camera, a black picture and then the game. A camera put
 //! before the picture is back is a wrong call, and so is a key in the world.
 //!
-//! Options: lag=1 fps=60 entry=bad exit=0 fly=0 enter=0 window=0 (ms
-//! before there is a window), and with a number of
+//! Options: lag=1 (frames, 1 at the least) fps=60 entry=bad exit=0 fly=0
+//! enter=0 window=0 (ms before there is a window), and with a number of
 //! camera puts (or of engine frames for `outside`) after which it happens:
 //! stick= taken= pause= inside= outside= sky=
 //! With `prepare=` and a number of ms it first compiles as XEL does: it counts
@@ -247,7 +247,10 @@ unsafe fn answer(a: *mut Args, v: [f32; 3]) {
 }
 
 fn seen() -> View {
-    let lag = number("lag", 1) as usize;
+    // A camera is shown one frame late at the least. lag=0 asked for the
+    // place behind the last frame, and the panic in this command of the title
+    // ended the dummy.
+    let lag = number("lag", 1).max(1) as usize;
     let h = &CAMERA.lock().unwrap().history;
     h[h.len().saturating_sub(lag)]
 }

@@ -372,6 +372,12 @@ def send_key(backend, controller, window, name, action):
     return controller
 
 
+def nudge_after(world: float) -> int:
+    """When the camera nudge after the one at `world` is due: every 5 s. The loop comes by about once a second, and
+    the nudge was made only when it came in the first half of the right one: some passes got all, others none."""
+    return 5 * (int(world // 5) + 1)
+
+
 def capture_shot(path: Path, window):
     if sys.platform.startswith("linux") and linux_run.is_wayland():
         from universal_fairkit import take_screenshot
@@ -1032,6 +1038,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     end = "time"
     next_v = 0.0
     next_shot = 5.0
+    next_nudge = 0.0
     shot_n = 0
     pm = None
     pm_started = False
@@ -1077,7 +1084,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 start_now = draws >= world_draws or (not draws_seen and elapsed >= no_title_start)
                 if start_now:
                     world_start = now
-                    world_clock = time.time()
+                    # The same moment on the clock that files have. The search for the game and its window lies between
+                    # `now` and here and can take seconds: MangoHud's frames were then cut out that much too late.
+                    world_clock = time.time() - (time.monotonic() - now)
                     if presentmon and not pm_started:
                         stop_old_recordings()
                         try:
@@ -1168,7 +1177,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                                 controller = send_key(input_backend, controller, window, "w", "up")
                                 pad_down.discard("w")
                                 w_down = False
-                            if int(c) % 5 == 0 and c - math.floor(c) < 0.5:
+                            if world >= next_nudge:
+                                next_nudge = nudge_after(world)
                                 controller = send_key(input_backend, controller, window, "l", "down")
                                 time.sleep(0.25)
                                 controller = send_key(input_backend, controller, window, "l", "up")
@@ -1577,38 +1587,44 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
     steps = [(1600, 80, 4 * MIB), (1280, 75, 4 * MIB), (1024, 70, 4 * MIB), (800, 60, 4 * MIB), (640, 50, 4 * MIB),
              (480, 40, 4 * MIB), (480, 40, MIB // 4)]
     size = 0
-    for max_width, quality, log_cap in steps:
-        temp = Path(tempfile.mkdtemp(prefix="ufk-pack-"))
-        try:
-            for file in files:
-                rel = file.relative_to(run_dir)
-                if file.suffix.lower() == ".png" and Image is not None:
-                    with Image.open(file) as image:
-                        width = min(image.width, max_width * (2 if file.name.startswith("sheet_") else 1))
-                        height = int(image.height * width / image.width)
-                        converted = image.convert("RGB").resize((width, height))
-                        target = temp / rel.with_suffix(".jpg")
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        converted.save(target, format="JPEG", quality=quality, optimize=True)
-                else:
-                    target = temp / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if file.suffix.lower() in TEXT_FILES:
-                        target.write_bytes(scrub(file.read_bytes(), rules))
-                    else:
-                        shutil.copy2(file, target)
-            for name, source in extras.items():
-                if source and Path(source).is_file():
-                    (temp / name).write_bytes(scrub(Path(source).read_bytes(), rules))
-            if game_logs:
-                logs = temp / "game-logs"
-                logs.mkdir(exist_ok=True)
-                for source in game_logs:
-                    try:
-                        body = scrub(Path(source).read_bytes(), rules)
-                        (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(ends_of(body, log_cap))
-                    except OSError:
-                        continue
+    # Only the pictures, and in the last step the game logs, get smaller from step to step. The rest is copied and
+    # cleaned once: every step read and cleaned all logs and frame times again, and most runs need a few steps to fit.
+    temp = Path(tempfile.mkdtemp(prefix="ufk-pack-"))
+    try:
+        pictures = []
+        for file in files:
+            target = temp / file.relative_to(run_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if file.suffix.lower() == ".png" and Image is not None:
+                pictures.append((file, target.with_suffix(".jpg")))
+            elif file.suffix.lower() in TEXT_FILES:
+                target.write_bytes(scrub(file.read_bytes(), rules))
+            else:
+                shutil.copy2(file, target)
+        for name, source in extras.items():
+            if source and Path(source).is_file():
+                (temp / name).write_bytes(scrub(Path(source).read_bytes(), rules))
+        logs, cap = temp / "game-logs", steps[0][2]
+        if game_logs:
+            logs.mkdir(exist_ok=True)
+            for source in game_logs:
+                try:
+                    body = scrub(Path(source).read_bytes(), rules)
+                    (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(ends_of(body, cap))
+                except OSError:
+                    continue
+        for max_width, quality, log_cap in steps:
+            for file, target in pictures:
+                with Image.open(file) as image:
+                    width = min(image.width, max_width * (2 if file.name.startswith("sheet_") else 1))
+                    height = int(image.height * width / image.width)
+                    converted = image.convert("RGB").resize((width, height))
+                    converted.save(target, format="JPEG", quality=quality, optimize=True)
+            if log_cap < cap:
+                # The ends of the ends are those of the whole log.
+                cap = log_cap
+                for log in (logs.iterdir() if logs.is_dir() else ()):
+                    log.write_bytes(ends_of(log.read_bytes(), cap))
             zip_path.parent.mkdir(parents=True, exist_ok=True)
             zip_path.unlink(missing_ok=True)
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -1618,8 +1634,8 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
             size = zip_path.stat().st_size
             if size <= limit_mb * MIB:
                 break
-        finally:
-            shutil.rmtree(temp, ignore_errors=True)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
     if size > limit_mb * MIB:
         zip_path.unlink(missing_ok=True)
         raise RuntimeError(f"{zip_path.name} is still {size / MIB:.1f} MB (limit {limit_mb} MB), so it was removed. "
@@ -1925,6 +1941,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
     print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench starts")
     ran_any = False
     stop_requested = False
+    failed = []
     for queue_entry in queue_entries:
         if only and queue_entry["name"] != only:
             continue
@@ -1970,6 +1987,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
                     pass
                 if isinstance(exc, FrameCaptureError):
                     return 1
+                failed.append(name)
                 continue
             ran_any = True
             with done_path.open("a", encoding="utf-8") as handle:
@@ -1979,6 +1997,13 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
             break
     if not ran_any and not done and not only:
         print("QUEUE EMPTY")
+    if failed:
+        # A run that failed is not packed and is not in done.txt. The bench said "finished" and gave 0 back all
+        # the same, so the one who started it took it for a bench without a problem.
+        print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench ended, but {len(failed)} run(s) failed and were "
+              f"not packed: {', '.join(failed)}. The lines above say why, and the next start runs them again. "
+              f"The zips of the runs that finished are in {zips_root}.")
+        return 1
     print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench finished. Send the zips in {zips_root} "
           "(README.md, 'Step 4').")
     return 0

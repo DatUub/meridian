@@ -64,10 +64,13 @@ pub struct Fake {
     pub helps: bool,
     /// The windows in front are the real ones; only Enter stays a message.
     pub real: bool,
+    /// When the starter first asked what is in front.
+    pub asked: Mutex<Option<Instant>>,
 }
 
 impl Desktop for Fake {
     fn front(&self, game: &Game) -> Front {
+        self.asked.lock().unwrap().get_or_insert_with(Instant::now);
         if self.real {
             return Windows.front(game);
         }
@@ -150,6 +153,8 @@ pub struct Test {
     pub stop: AtomicBool,
     /// The lines for the caller so far.
     pub told: Mutex<Vec<Value>>,
+    /// The DLL that is loaded into the dummy.
+    pub dll: PathBuf,
     pub out: PathBuf,
 }
 
@@ -177,9 +182,15 @@ impl Test {
             image: Image::Printed,
             route: ROUTE.into(),
             times: SHORT,
-            desktop: Fake { front: Mutex::new(Front::Other), helps: true, real: false },
+            desktop: Fake {
+                front: Mutex::new(Front::Other),
+                helps: true,
+                real: false,
+                asked: Mutex::new(None),
+            },
             stop: AtomicBool::new(false),
             told: Mutex::new(vec![]),
+            dll: dll(),
             out,
         }
     }
@@ -215,7 +226,7 @@ impl Test {
             &Job {
                 target: &target,
                 task,
-                dll: &dll(),
+                dll: &self.dll,
                 out: &self.out,
                 times: self.times,
                 stop: &self.stop,

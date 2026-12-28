@@ -413,6 +413,9 @@ try {
     Clear-OrphanBenchEtwSessions | Out-Null
     if (Test-Path "$dir\memguard.alive") { New-Item -ItemType File -Force "$dir\memguard.quit" | Out-Null }   # the memory watchdog ends
 }
+# The bench came to its end. scripts\run.ps1 reads this number: without it, it would be the exit code of the last
+# program that the bench started, and a bench that came to its end could not be told from one that stopped.
+$global:LASTEXITCODE = 0
 "$(Get-Date -Format HH:mm:ss) bench finished. Send the zips in $dir\zips (README.md, 'Step 4')."
 
 }

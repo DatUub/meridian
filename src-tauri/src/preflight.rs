@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 use serde::Serialize;
 
@@ -400,15 +402,30 @@ pub fn check(input: &Input) -> Vec<Finding> {
 
 /// Bounded read-only scan of a port executable: env prefixes (exact known
 /// list plus a delimited-token pass), mods-dir support markers and D3D12 or
-/// SDL3 imports. At most 128 MiB of the file is read.
+/// SDL3 imports. At most 128 MiB of the file is read. The answer for the last
+/// program is kept while its size and date stay: the start of one flight asks
+/// twice, and so does each flight after it.
 pub fn probe_exe(path: &Path) -> io::Result<Probe> {
+    static LAST: Mutex<Option<(PathBuf, u64, SystemTime, Probe)>> = Mutex::new(None);
     let meta = fs::metadata(path)?;
     if !meta.is_file() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
     }
+    let (size, changed) = (meta.len(), meta.modified()?);
+    if let Ok(last) = LAST.lock() {
+        if let Some((of, was_size, was_changed, probe)) = &*last {
+            if of == path && *was_size == size && *was_changed == changed {
+                return Ok(probe.clone());
+            }
+        }
+    }
     let bytes = read_bounded(path, MAX_PROBE_BYTES)
         .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "could not read the file"))?;
-    Ok(scan_binary(&bytes))
+    let probe = scan_binary(&bytes);
+    if let Ok(mut last) = LAST.lock() {
+        *last = Some((path.to_path_buf(), size, changed, probe.clone()));
+    }
+    Ok(probe)
 }
 
 /// Scores how well an executable stem matches the build identity (site id,
@@ -1287,6 +1304,20 @@ mod tests {
         assert_eq!(probe.prefixes, vec!["MOTHERCORE_", "LARP_", "VODKA_"]);
         assert!(!probe.needs_d3d12);
         assert!(!probe.needs_sdl3);
+    }
+
+    #[test]
+    fn a_program_that_changed_is_read_again() {
+        let fx = clean_fixture();
+        let first = write_file(&fx.build_dir, "first.exe", b"MZ\x90\x00VODKA_MODS_DIR");
+        for _ in 0..2 {
+            assert_eq!(probe_exe(&first).unwrap().prefixes, vec!["VODKA_"]);
+        }
+        let second = write_file(&fx.build_dir, "second.exe", b"MZ\x90\x00MOTHERCORE_DATA_DIR");
+        assert_eq!(probe_exe(&second).unwrap().prefixes, vec!["MOTHERCORE_"]);
+        // Built again: another size, under the same name.
+        write_file(&fx.build_dir, "second.exe", b"MZ\x90\x00VODKA_MODS_DIR\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert_eq!(probe_exe(&second).unwrap().prefixes, vec!["VODKA_"]);
     }
 
     #[test]

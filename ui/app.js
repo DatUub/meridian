@@ -31,6 +31,7 @@
   let settingsDraft = {};
   let toastTimer = null;
   let liveLogLines = [];
+  let liveLogFrame = 0; // the frame that will show the new lines, when one is asked for
   let benchNotice = "";
   let tauriEventsWired = false;
   let freecam = null; // last freecam_state answer
@@ -53,13 +54,19 @@
     if (liveLogLines.length > 500) liveLogLines.splice(0, liveLogLines.length - 500);
     reportLog.push(liveLogLines[liveLogLines.length - 1]);
     if (reportLog.length > 5000) reportLog.splice(0, reportLog.length - 5000);
+    // A build prints thousands of lines fast, and each one wrote all 500 lines into the page and measured them.
+    // The page now takes them once per frame.
+    if (!liveLogFrame) liveLogFrame = requestAnimationFrame(showLiveLog);
+  }
+
+  function showLiveLog() {
+    liveLogFrame = 0;
     const el = $("#liveConsole");
-    if (el) {
-      $("#benchChecklist")?.remove();
-      el.classList.remove("hidden");
-      el.textContent = liveLogLines.join("\n");
-      el.scrollTop = el.scrollHeight;
-    }
+    if (!el) return;
+    $("#benchChecklist")?.remove();
+    el.classList.remove("hidden");
+    el.textContent = liveLogLines.join("\n");
+    el.scrollTop = el.scrollHeight;
   }
 
   function wireTauriEvents() {
@@ -237,6 +244,15 @@
   }
 
   let appliedThemeVars = [];
+  let shownBackground = null; // the image that the background layer shows now
+  let bootThemeText = ""; // what the start of the page reads from the storage
+
+  // Every answer with the state applies the theme again, and nearly always nothing changed. A CSS variable on
+  // <html> is written only when it differs from what is there, so the page is not styled again for nothing.
+  function setRootVar(key, value) {
+    const style = document.documentElement.style;
+    if (style.getPropertyValue(key) !== value) style.setProperty(key, value);
+  }
 
   function applyBackgroundAppearance(selectedTheme) {
     const settings = (state && state.settings) || {};
@@ -244,35 +260,51 @@
     const rawBlur = Number(settings.background_blur);
     const dim = Number.isFinite(rawDim) ? rawDim : 0.90;
     const blur = Number.isFinite(rawBlur) ? rawBlur : 0;
-    document.documentElement.style.setProperty("--bg-dim", String(dim));
-    document.documentElement.style.setProperty("--bg-blur", `${blur}px`);
+    setRootVar("--bg-dim", String(dim));
+    setRootVar("--bg-blur", `${blur}px`);
     const layer = $("#bg-layer");
     if (!layer) return;
     const override = settings.background_image_data || settings.background_image || "";
     const themeImage = (selectedTheme && selectedTheme.backgroundImageData) ? selectedTheme.backgroundImageData : "";
     const image = override || themeImage;
+    // The image comes with every answer as a data URL of some megabytes. Nothing else writes it to the layer.
+    if (image === shownBackground) return;
     layer.style.backgroundImage = image ? `url("${String(image).replace(/"/g, "%22")}")` : "none";
+    shownBackground = image;
   }
 
   function applyTheme(themeOrName) {
     const themes = (state && Array.isArray(state.themes)) ? state.themes : [];
     const selected = (typeof themeOrName === "object" && themeOrName) ? themeOrName
       : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
-    appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
-    appliedThemeVars = [];
+    const wanted = new Map();
+    if (selected && selected.vars && typeof selected.vars === "object") {
+      Object.entries(selected.vars).forEach(([key, value]) => {
+        if (/^--[A-Za-z0-9_-]+$/.test(key)) wanted.set(key, String(value));
+      });
+    }
+    const style = document.documentElement.style;
+    const before = new Set(appliedThemeVars);
+    appliedThemeVars.forEach((key) => { if (!wanted.has(key)) style.removeProperty(key); });
+    wanted.forEach((value, key) => {
+      if (style.getPropertyValue(key) === value) return;
+      // Taken out first, as before: a value that CSS refuses then leaves no older one behind.
+      if (before.has(key)) style.removeProperty(key);
+      style.setProperty(key, value);
+    });
+    appliedThemeVars = [...wanted.keys()];
     const mode = selected && selected.mode === "light" ? "light" : "dark";
     document.documentElement.dataset.mode = mode;
     try {
       const bgBase = selected && selected.vars && typeof selected.vars["--bg-base"] === "string"
         ? selected.vars["--bg-base"] : "";
-      window.localStorage.setItem("meridian_boot_theme", JSON.stringify({ mode, bgBase }));
+      const boot = JSON.stringify({ mode, bgBase });
+      if (boot !== bootThemeText) {
+        window.localStorage.setItem("meridian_boot_theme", boot);
+        bootThemeText = boot;
+      }
     } catch (_) {}
     if (selected && selected.vars && typeof selected.vars === "object") {
-      Object.entries(selected.vars).forEach(([key, value]) => {
-        if (!/^--[A-Za-z0-9_-]+$/.test(key)) return;
-        document.documentElement.style.setProperty(key, String(value));
-        appliedThemeVars.push(key);
-      });
       document.body.dataset.theme = selected.name || selected.id || "Dora";
       document.body.dataset.themeId = selected.id || "";
       applyBackgroundAppearance(selected);
@@ -562,6 +594,20 @@
       toast(message);
       if (PERM_BLOCK_RE.test(message)) showBenchNotice(message);
       return null;
+    }
+  }
+
+  let starting = false; // a Run or a Build was asked for and Meridian has not answered yet
+
+  // call() for what starts a run or a build. Their buttons do nothing while `starting` is set: a second click
+  // before the answer was refused by Meridian, and that refusal stayed in the yellow banner over a run that had
+  // started.
+  async function startCall(method, ...args) {
+    starting = true;
+    try {
+      return await call(method, ...args);
+    } finally {
+      starting = false;
     }
   }
 
@@ -967,10 +1013,11 @@
         toast(msg);
         return;
       }
+      if (starting) return;
       selectedBuildSlug = slug;
       showBenchNotice("");
       pushLiveLog(`Building build: ${slug}`);
-      call("build_build", slug);
+      startCall("build_build", slug);
     };
     const kitSettings = $("#openKitSettings");
     if (kitSettings) kitSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
@@ -1168,31 +1215,35 @@
         pushLiveLog(msg);
         return;
       }
+      if (starting) return;
       showBenchNotice("");
       pushLiveLog(`Starting selected build: ${selectedBuildSlug}`);
-      call("run_selected_build", selectedBuildSlug);
+      startCall("run_selected_build", selectedBuildSlug);
     };
     $$("[data-build-open]", $("#viewRoot")).forEach((btn) => {
       if (btn.disabled) return;
       btn.onclick = () => call("open_build_folder", btn.dataset.buildOpen);
     });
     $$("[data-build-build]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildBuild;
       showBenchNotice("");
       pushLiveLog(`Building build: ${btn.dataset.buildBuild}`);
-      call("build_build", btn.dataset.buildBuild);
+      startCall("build_build", btn.dataset.buildBuild);
     }; });
     $$("[data-build-repair]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildRepair;
       showBenchNotice("");
       pushLiveLog(`Repairing launcher: ${btn.dataset.buildRepair}`);
-      call("build_build", btn.dataset.buildRepair);
+      startCall("build_build", btn.dataset.buildRepair);
     }; });
     $$("[data-build-run]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildRun;
       showBenchNotice("");
       pushLiveLog(`Run build: ${btn.dataset.buildRun}`);
-      call("run_build", btn.dataset.buildRun);
+      startCall("run_build", btn.dataset.buildRun);
     }; });
     $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue); });
     $$("[data-build-delete]", $("#viewRoot")).forEach((btn) => {
@@ -1225,6 +1276,9 @@
 
   function renderQueueCard() {
     const rows = state.queue || [];
+    // An item that left the queue is in no row, but its id stayed selected and went out with the next action.
+    const queued = new Set(rows.map((row) => String(row.id)));
+    selectedQueue.forEach((id) => { if (!queued.has(String(id))) selectedQueue.delete(id); });
     const showPresentmon = Boolean(state?.presentmonProblem) && rows.some((row) => {
       if (row.paused) return false;
       const key = String(row.testKitKey || "").trim().toLowerCase() || kitKeyFor(row.testKit);
@@ -1276,7 +1330,7 @@
         if (selectedQueue.has(id)) selectedQueue.delete(id); else selectedQueue.add(id);
         row.classList.toggle("selected", selectedQueue.has(id));
       };
-      row.ondblclick = () => call("queue_action", "run_selected", [row.dataset.queueId]);
+      row.ondblclick = () => { if (!starting) startCall("queue_action", "run_selected", [row.dataset.queueId]); };
     });
     $$("[data-queue-action]", $("#viewRoot")).forEach((btn) => {
       btn.onclick = () => {
@@ -1286,7 +1340,8 @@
           toast("Select a queue item first");
           return;
         }
-        call("queue_action", action, ids);
+        if (action !== "run_selected" && action !== "run_queue") call("queue_action", action, ids);
+        else if (!starting) startCall("queue_action", action, ids);
       };
     });
     const openBuilds = $("#queueOpenBuilds");
@@ -1910,7 +1965,8 @@
       return renderGates("savegame", [...entries, ...looseReceipt(entries)], failed);
     }
     const orderedRuns = newestFirst(runs);
-    const orderedFailed = failed.slice().sort((a, b) => String(b.name || "").localeCompare(String(a.name || "")));
+    // As Meridian sends them, the newest first. Sorted by name, a new failure of "alpha" stood below old ones of "zeta".
+    const orderedFailed = failed;
     const passNames = passIdsForRuns(runs);
     const openRun = runs.find((run) => run.id === selectedRunId) || null;
     if (openRun) {
@@ -2005,12 +2061,25 @@
     return [...new Set(wrong)].join(", ");
   }
 
+  let seriesIn = { history: null, byId: new Map() }; // the series of the list of flights that was looked at last
+
   /** The usable flights that were flown in one go with this one, itself included, in their order. */
   function seriesFlights(flight) {
     const id = flight.series?.id;
     if (!id) return [];
-    return (freecam?.history || []).filter((one) => one.series?.id === id && one.comparable && Number.isFinite(one.measured?.fps))
-      .sort((x, y) => x.series.index - y.series.index);
+    const history = freecam?.history || [];
+    // Sorted out once for each list. Every row went over all flights for its own series, and the search field draws
+    // all rows again with each letter.
+    if (seriesIn.history !== history) {
+      const byId = new Map();
+      history.forEach((one) => {
+        if (!one.series?.id || !one.comparable || !Number.isFinite(one.measured?.fps)) return;
+        if (byId.has(one.series.id)) byId.get(one.series.id).push(one); else byId.set(one.series.id, [one]);
+      });
+      byId.forEach((flights) => flights.sort((x, y) => x.series.index - y.series.index));
+      seriesIn = { history, byId };
+    }
+    return seriesIn.byId.get(id) || [];
   }
 
   /** How far equal flights lie apart. Nothing with fewer than two. */
@@ -2520,12 +2589,17 @@
       summary.addEventListener("click", () => { const track = summary.parentElement; openTracks.set(track.dataset.track, !track.open); });
     });
     const search = $("#resultsSearch", root);
-    if (search) search.oninput = () => {
+    const searched = () => {
       resultsFilter.text = search.value;
       const at = search.selectionStart;
       rerenderResults("#resultsSearch");
       $("#resultsSearch")?.setSelectionRange(at, at);
     };
+    if (search) {
+      // A word that an input method still puts together ends when its field is drawn anew.
+      search.oninput = (event) => { if (!event.isComposing) searched(); };
+      search.addEventListener("compositionend", searched);
+    }
     const consoleFilter = $("#resultsConsole", root);
     if (consoleFilter) consoleFilter.onchange = () => { resultsFilter.console = consoleFilter.value; rerenderResults("#resultsConsole"); };
     const failedFilter = $("#resultsFailed", root);
@@ -2633,14 +2707,29 @@
     </div>`;
   }
 
-  async function loadFreecam() {
+  /** Whether two answers of Meridian say the same. */
+  function sameAnswer(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length
+      && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameAnswer(a[key], b[key]));
+  }
+
+  /** `onlyNews`: for a view that was drawn a moment ago. It is drawn again only when the flights or routes changed. */
+  async function loadFreecam(onlyNews = false) {
     const bridge = api();
     if (!bridge || typeof bridge.freecam_state !== "function") return;
+    let answer;
     try {
-      freecam = await bridge.freecam_state();
+      answer = await bridge.freecam_state();
     } catch (err) {
-      freecam = { runner: { ok: false, message: String(err) }, history: [] };
+      answer = { runner: { ok: false, message: String(err) }, history: [] };
     }
+    // Opening Benchmarks, Freecam or Results drew the view twice, and the second time closed what was opened
+    // in between.
+    if (onlyNews && freecam && sameAnswer(answer, freecam)) return;
+    freecam = answer;
     if (current === "freecam" || current === "results" || current === "benchmarks") renderView();
   }
 
@@ -2936,9 +3025,10 @@
     });
     on("#routeName", "oninput", (el) => { routeName = el.value; });
     on("#recorderOpen", "onclick", async () => {
+      if (starting) return;
       recorder = { phase: "starting", text: "", error: "", seconds: 0 };
       updateRecorder();
-      const result = await call("start_recorder", freecamForm);
+      const result = await startCall("start_recorder", freecamForm);
       if (!result?.ok) { recorder = { phase: "", text: "", error: result?.message || "The recorder did not start.", seconds: 0 }; updateRecorder(); }
     });
     on("#recorderRecord", "onclick", () => call("tell_recorder", "record"));
@@ -2956,9 +3046,10 @@
     on("#freecamRepeats", "onchange", (el) => { freecamForm.repeats = el.value; });
     on("#freecamIdle", "onchange", (el) => { freecamForm.waitIdle = el.checked; });
     on("#freecamStart", "onclick", async () => {
+      if (starting) return;
       setFreecamRunning(true);
       showFreecamNotice("");
-      const result = await call("start_freecam", freecamForm);
+      const result = await startCall("start_freecam", freecamForm);
       showFreecamNotice(result?.ok ? "" : result?.message);
       if (!result?.ok) setFreecamRunning(false);
     });
@@ -3523,33 +3614,63 @@
     };
   }
 
+  // The lists that scroll on their own inside a view.
+  const INNER_SCROLL = [".builds-list-wrap", ".queue-card .table-wrap"];
+
+  /** The text field that the person types in, or null. Not a checkbox or a slider: they have no caret. */
+  function typedField(root) {
+    const el = document.activeElement;
+    if (!el || !root.contains(el) || !el.matches("input, textarea")) return null;
+    try {
+      if (typeof el.selectionStart !== "number") return null;
+      return { id: el.id, key: el.dataset.settingKey, value: el.value, range: [el.selectionStart, el.selectionEnd, el.selectionDirection] };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Gives the focus and the caret back to the field that `typedField` found, in the view that was drawn anew. */
+  function keepTyping(root, typed) {
+    const again = $$("input, textarea", root).find((el) => (typed.id ? el.id === typed.id : Boolean(typed.key) && el.dataset.settingKey === typed.key));
+    // Not when the new field lost what was typed: the next keys would go into the middle of the older text.
+    if (!again || again.value !== typed.value || (document.activeElement && document.activeElement !== document.body)) return;
+    again.focus({ preventScroll: true });
+    try { again.setSelectionRange(...typed.range); } catch (_) {}
+  }
+
   function renderView() {
     const root = $("#viewRoot");
     if (!root || !state) return;
-    // Results re-renders on every selection, sort and refresh: keep the scroll position there.
-    const keepScroll = ["results", "freecam"].includes(current) && renderedView === current;
-    const scrollTop = keepScroll ? root.scrollTop : 0;
-    const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
+    // Nearly every action, and news from a run, draws the view again. While the view stays the same, so do the
+    // place the person scrolled to and the field they type in. Before, every view but Results and Freecam jumped
+    // to the top, and a search box lost the focus in the middle of a word.
+    const sameView = renderedView === current;
+    const scrollTop = sameView ? root.scrollTop : 0;
+    const rankLeft = sameView ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
+    const innerTops = sameView ? INNER_SCROLL.map((sel) => $(sel, root)?.scrollTop || 0) : [];
+    const typed = sameView ? typedField(root) : null;
     let html = "";
     if (current === "benchmarks") {
       html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks();
-      if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(); }
+      if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(true); }
     }
     else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
     else if (current === "freecam") {
       root.innerHTML = renderFreecam();
       wireFreecam();
-      if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(); }
+      if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(true); }
     }
     else if (current === "results") {
       html = renderResults(); root.innerHTML = html; wireResults();
-      if (renderedView !== "results") { renderedView = "results"; loadFreecam(); }
+      if (renderedView !== "results") { renderedView = "results"; loadFreecam(true); }
     }
     else if (current === "tools") { root.innerHTML = renderTools(); wireTools(); }
     else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
     root.scrollTop = scrollTop;
+    innerTops.forEach((top, at) => { const list = top ? $(INNER_SCROLL[at], root) : null; if (list) list.scrollTop = top; });
     const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
     if (rankWrap) rankWrap.scrollLeft = rankLeft;
+    if (typed) keepTyping(root, typed);
     renderedView = current;
     updateLiveStrip(state.live || {});
   }

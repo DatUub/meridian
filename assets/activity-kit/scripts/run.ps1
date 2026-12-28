@@ -90,11 +90,20 @@ Read-Host '   Press Enter to start (or close this window to cancel)' | Out-Null
 for ($i = 10; $i -gt 0; $i--) { Write-Host "`r   Starting in $i s ...  " -NoNewline; Start-Sleep -Seconds 1 }
 Write-Host ''
 
+$global:LASTEXITCODE = 0
 & (Join-Path $Kit 'Start-Bench.ps1') -Code $code
+$benchExit = $LASTEXITCODE
 
 $zips = Join-Path $Kit 'zips'
 Write-Host ''
-if (Test-Path $stop) {
+if ($benchExit) {
+    # Start-Bench.ps1 ends with another number than 0 when it stopped: a check before the first run that failed, or
+    # a run that measured nothing. This window said "The bench is finished. Send every zip" after that too.
+    Write-Host "   The bench stopped before it was finished (exit code $benchExit). The lines above say why." -ForegroundColor Red
+    Write-Host '   When that is fixed, double-click "2 - Run bench.cmd" again: it goes on with the run that stopped'
+    Write-Host "   (choose C if it asks). Zips of runs that finished before are in $zips."
+    exit $benchExit
+} elseif (Test-Path $stop) {
     Write-Host '   The bench stopped because of the STOP file. Double-click "2 - Run bench.cmd" again later and choose C to continue.' -ForegroundColor Yellow
 } else {
     Write-Host '   The bench is finished.' -ForegroundColor Green

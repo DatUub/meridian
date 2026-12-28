@@ -154,11 +154,13 @@ pub fn family_env_prefixes() -> Vec<&'static str> {
 
 /// Returns the names of family-prefixed variables found in `vars`, matching
 /// prefixes case-insensitively. Non-family variables are left untouched.
-pub fn family_env_names_to_clear(vars: impl IntoIterator<Item = (String, String)>) -> Vec<String> {
+/// The names are kept as the system has them, so one that is not valid
+/// Unicode is still removed by its real name.
+pub fn family_env_names_to_clear<K: AsRef<std::ffi::OsStr>, V>(vars: impl IntoIterator<Item = (K, V)>) -> Vec<K> {
     let prefixes = family_env_prefixes();
     let mut names = Vec::new();
     for (key, _value) in vars {
-        let upper = key.to_ascii_uppercase();
+        let upper = key.as_ref().to_string_lossy().to_ascii_uppercase();
         if prefixes.iter().any(|p| upper.starts_with(p)) {
             names.push(key);
         }
@@ -172,7 +174,8 @@ pub fn family_env_names_to_clear(vars: impl IntoIterator<Item = (String, String)
 /// previous build's family cannot leak into the child process.
 #[allow(dead_code)]
 pub fn clear_family_env_std(cmd: &mut std::process::Command) {
-    for name in family_env_names_to_clear(std::env::vars()) {
+    // Not `std::env::vars`: it panics when any name or value is not valid Unicode.
+    for name in family_env_names_to_clear(std::env::vars_os()) {
         cmd.env_remove(name);
     }
 }
@@ -182,7 +185,9 @@ pub fn clear_family_env_std(cmd: &mut std::process::Command) {
 /// Call this before setting the run's own variables so stale values from a
 /// previous build's family cannot leak into the child process.
 pub fn clear_family_env_tokio(cmd: &mut tokio::process::Command) {
-    for name in family_env_names_to_clear(std::env::vars()) {
+    // Not `std::env::vars`: it panics when any name or value is not valid Unicode, and that ended the
+    // task of a run or flight at its start.
+    for name in family_env_names_to_clear(std::env::vars_os()) {
         cmd.env_remove(name);
     }
 }
@@ -294,6 +299,16 @@ mod tests {
             ]
         );
         assert!(!cleared.iter().any(|n| n == "PATH" || n == "HOME"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_is_not_unicode_is_cleared_by_its_real_name() {
+        use std::os::windows::ffi::OsStringExt;
+        // The prefix, then one half of a surrogate pair.
+        let odd = std::ffi::OsString::from_wide(&"VICTORY_".encode_utf16().chain([0xD800]).collect::<Vec<u16>>());
+        let other = std::ffi::OsString::from_wide(&[0xD800]);
+        assert_eq!(family_env_names_to_clear([(odd.clone(), ""), (other, "")]), [odd]);
     }
 
     #[test]

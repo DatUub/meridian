@@ -422,9 +422,13 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
         Some(Verdict::Hold) => {}
         None => report.holds.push("overall is missing or not PASS, HOLD or REJECT".to_string()),
     }
-    let run_status = text_at(&gate_receipt, &["runStatus"]);
-    if run_status != Some("COMPLETED") {
-        report.holds.push(format!("runStatus is not COMPLETED: {}", run_status.unwrap_or("<missing>")));
+    // As in the receipts that the app writes itself (`Audit::to_json`): a run that says it did not finish is rejected.
+    // No word on it, or UNKNOWN, is no evidence either way.
+    match text_at(&gate_receipt, &["runStatus"]).map(str::trim) {
+        Some("COMPLETED") => {}
+        Some(said) if !["", "UNKNOWN", "COMPLETED"].iter().any(|known| said.eq_ignore_ascii_case(known)) =>
+            report.reasons.push(format!("the run did not finish: runStatus is {said}")),
+        said => report.holds.push(format!("runStatus is not COMPLETED: {}", said.unwrap_or("<missing>"))),
     }
     report.verdict = if !report.reasons.is_empty() { "REJECT" } else if !report.holds.is_empty() { "HOLD" } else { "PASS" };
     report
@@ -2232,6 +2236,20 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         fair["findings"] = json!([native_16("city")]);
         fair["findings"][0]["line"] = json!("native 16-bit asked=true");
         assert_eq!(kit_audit(&dir, &kit_receipt(), &fair).verdict, "REJECT");
+    }
+
+    /// The app rejects its own flights that did not finish. The verifier only held such a kit run.
+    #[test]
+    fn a_kit_run_that_says_it_did_not_finish_is_rejected() {
+        let dir = TestDir::new("kit-unfinished");
+        for (said, verdict) in [("COMPLETED", "PASS"), ("FAILED", "REJECT"), ("CRASHED", "REJECT"), (" stopped ", "REJECT"),
+            ("UNKNOWN", "HOLD"), ("", "HOLD"), ("completed", "HOLD")] {
+            let mut receipt = kit_receipt();
+            receipt["runStatus"] = json!(said);
+            let report = kit_audit(&dir, &receipt, &kit_fair());
+            assert_eq!(report.verdict, verdict, "{said:?}: {}", report.human_summary());
+            if verdict == "REJECT" { assert_eq!(report.reasons, [format!("the run did not finish: runStatus is {}", said.trim())]); }
+        }
     }
 
     #[test]

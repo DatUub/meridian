@@ -1277,14 +1277,17 @@ pub fn note_background(summary: &mut Value, background: Value) {
 
 /// The saved flight in `dir`, up to date, with its folder under "dir" and its ZIP under "zip".
 /// `None` without a readable freecam.json.
-pub fn past_flight(dir: &Path) -> Option<Value> {
+pub fn past_flight(dir: &Path) -> Option<Value> { past_flight_among(dir, None) }
+
+/// `past_flight`. `zips` is the list of the ZIPs beside `dir`, for a caller that has read it already.
+fn past_flight_among(dir: &Path, zips: Option<&[std::ffi::OsString]>) -> Option<Value> {
     let mut value: Value = serde_json::from_str(&fs::read_to_string(dir.join("freecam.json")).ok()?).ok()?;
     if !value.is_object() { return None; }
     refresh_flight(dir, &mut value);
     if value["background"]["busy"] == true { value["busy_programs"] = json!(crate::flight_points::busy_programs(&dir.join("measured"))); }
     let object = value.as_object_mut()?;
     object.insert("dir".to_string(), Value::String(dir.display().to_string()));
-    let zip = crate::flight_zip::path_for(dir).filter(|zip| zip.is_file());
+    let zip = crate::flight_zip::path_among(dir, zips).filter(|zip| zip.is_file());
     object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
     Some(value)
 }
@@ -1296,12 +1299,15 @@ pub fn history(root: &Path) -> Vec<Value> {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
+    // Read once for all flights. Each flight read the folder of the ZIPs anew to find its own, so a list of
+    // some hundred flights looked at some ten thousand names.
+    let zips = crate::flight_zip::listed(root);
     for entry in entries.flatten() {
         let dir = entry.path();
         if !dir.is_dir() {
             continue;
         }
-        let Some(value) = past_flight(&dir) else { continue };
+        let Some(value) = past_flight_among(&dir, Some(&zips)) else { continue };
         let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         let mtime = fs::metadata(dir.join("freecam.json"))
             .and_then(|m| m.modified())
@@ -2688,5 +2694,31 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(entries[1]["build"], json!("old"));
         assert_eq!(entries[1]["dir"], json!(old.display().to_string()));
         assert!(history(&guard.path().join("missing")).is_empty());
+    }
+
+    /// The list reads the folder of the ZIPs once. Each flight still has the ZIP that it has when it is asked for alone.
+    #[test]
+    fn each_flight_of_the_list_has_its_own_zip() {
+        let guard = TempDir::new("history-zips");
+        let root = guard.path();
+        let zips = root.join("zips");
+        fs::create_dir_all(&zips).unwrap();
+        let flights = ["20261225T195847Z-demo-series-x", "20261225T195848Z-demo-series-s", "20261225T195849Z-demo-series-x", "20261225T195850Z-demo-series-s"];
+        for name in flights {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("freecam.json"), r#"{"build":"demo"}"#).unwrap();
+        }
+        // Named as v0.3 did, after another name of the build, and as today. The last flight has none that is whole.
+        let made = ["20261225T195847Z-demo-series-x.zip", "other-name-ss-freecam-20261225T195848Z.zip", "demo-sx-freecam-20261225T195849Z.zip"];
+        for name in made { fs::write(zips.join(name), "PK").unwrap(); }
+        fs::write(zips.join("demo-ss-freecam-20261225T195850Z.zip.part"), "PK").unwrap();
+        let listed = history(root);
+        assert_eq!(listed.len(), 4);
+        for (at, name) in flights.iter().enumerate() {
+            let flight = listed.iter().find(|flight| flight["dir"] == json!(root.join(name).display().to_string())).unwrap();
+            let zip = made.get(at).map_or(Value::Null, |zip| json!(zips.join(zip).display().to_string()));
+            assert_eq!(flight["zip"], zip, "{name}");
+            assert_eq!(Some(flight), past_flight(&root.join(name)).as_ref(), "{name}");
+        }
     }
 }

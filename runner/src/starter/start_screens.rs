@@ -19,8 +19,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GA_ROOT, GetAncestor, GetClientRect, GetForegroundWindow,
-    GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetCursorPos, SetForegroundWindow, ShowWindow,
-    WindowFromPoint,
+    GetWindowThreadProcessId, IsHungAppWindow, IsIconic, SW_RESTORE, SetCursorPos,
+    SetForegroundWindow, ShowWindow, WindowFromPoint,
 };
 
 use super::game::Game;
@@ -81,13 +81,18 @@ pub enum Decision {
     Over,
 }
 
+/// Whether it is time for a key at all.
+fn is_due(at_s: f64, last_s: Option<f64>, first_s: f64, every_s: f64) -> bool {
+    // A clock that is not a number never presses.
+    at_s >= first_s && last_s.is_none_or(|last| at_s - last >= every_s)
+}
+
 /// Press now or not?
 pub fn decide(m: &Moment, first_s: f64, every_s: f64) -> Decision {
     if m.world == World::Runs {
         return Decision::Over;
     }
-    // A clock that is not a number never presses.
-    let due = m.at_s >= first_s && m.last_s.is_none_or(|last| m.at_s - last >= every_s);
+    let due = is_due(m.at_s, m.last_s, first_s, every_s);
     match m.front {
         _ if !due => Decision::Wait("it was not yet time for the next key press"),
         _ if m.world == World::Player => {
@@ -169,7 +174,9 @@ impl Desktop for Windows {
             // bringing the game window to the foreground from a background runner.
             unsafe {
                 let fg = GetForegroundWindow();
-                let fg_tid = if fg.is_null() {
+                // Not to a program that hangs: threads that share their input
+                // wait for each other, and the runner would hang with it.
+                let fg_tid = if fg.is_null() || IsHungAppWindow(fg) != 0 {
                     0
                 } else {
                     GetWindowThreadProcessId(fg, std::ptr::null_mut())
@@ -286,6 +293,11 @@ impl Presses {
         if self.over {
             return None;
         }
+        // Before a key is due the desktop decides nothing, see `decide`. This
+        // look comes ten times a second, and each one went through all windows.
+        if world != World::Runs && !is_due(at_s, self.last_s, first_s, every_s) {
+            return None;
+        }
         // Both are read right here, directly before the key.
         let (modifier, front) = (desktop.modifier(), desktop.front(game));
         let m = Moment { at_s, last_s: self.last_s, world, front, modifier };
@@ -386,6 +398,21 @@ mod tests {
         assert!(matches!(at(early), Decision::Wait(_)));
         let just_now = Moment { last_s: Some(20.0), front: Front::Other, ..DUE };
         assert!(matches!(at(just_now), Decision::Wait(_)));
+    }
+
+    /// `Presses::look` counts on this: it asks the desktop only for a key
+    /// that is due.
+    #[test]
+    fn before_a_key_is_due_the_desktop_decides_nothing() {
+        let not_yet = Decision::Wait("it was not yet time for the next key press");
+        for front in [Front::Game, Front::Own, Front::Other, Front::NoWindow] {
+            for (modifier, world) in [(false, World::None), (true, World::Player)] {
+                let early = Moment { at_s: 24.9, front, modifier, world, ..DUE };
+                assert_eq!(at(early), not_yet);
+                assert_eq!(at(Moment { at_s: f64::NAN, ..early }), not_yet);
+                assert_eq!(at(Moment { at_s: 30.0, last_s: Some(20.0), ..early }), not_yet);
+            }
+        }
     }
 
     #[test]

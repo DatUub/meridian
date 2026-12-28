@@ -117,9 +117,37 @@ pub(crate) struct Flight {
 /// and the logs of which `log` has only the end.
 #[derive(Clone)]
 struct Warm {
-    log: String,
+    /// Shared: every flight of a series takes the warm-up, and a copy of its log is up to 32 MB.
+    log: Arc<String>,
     wiped: Option<bool>,
     cut: Vec<String>,
+}
+
+/// Gives the run slot back when the task of a flight ends before its `release`, as it does when it panics. Before,
+/// `build_active` stayed set then, and every later start was refused until Meridian was started again.
+struct ReleaseOnDrop {
+    job_pid: Arc<Mutex<Option<u32>>>,
+    job_status: Arc<Mutex<Value>>,
+    started_at: Arc<Mutex<Option<Instant>>>,
+    build_active: Arc<Mutex<bool>>,
+    /// Of a flight from the queue, which does not go on then.
+    queue_running: Option<Arc<Mutex<bool>>>,
+    /// True once `release` has run. After that the slot can be the next run's.
+    released: bool,
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        if self.released { return; }
+        // A program that still runs stays in the window, so that Abort can end it. The window forgets it when it is gone.
+        let running = self.job_pid.lock().map(|pid| pid.is_some()).unwrap_or(false);
+        if !running {
+            if let Ok(mut status) = self.job_status.lock() { *status = json!({}); }
+            if let Ok(mut started) = self.started_at.lock() { *started = None; }
+        }
+        if let Some(queue) = &self.queue_running { if let Ok(mut q) = queue.lock() { *q = false; } }
+        if let Ok(mut active) = self.build_active.lock() { *active = false; }
+    }
 }
 
 /// What one flight left behind.
@@ -181,9 +209,16 @@ impl Flight {
         if let Ok(mut active) = self.build_active.lock() { *active = false; }
     }
 
+    /// Does what `release` does when the task that holds it ends without having got there.
+    fn release_on_drop(&self) -> ReleaseOnDrop {
+        ReleaseOnDrop { job_pid: self.job_pid.clone(), job_status: self.job_status.clone(), started_at: self.started_at.clone(),
+            build_active: self.build_active.clone(), queue_running: self.queue_mode.then(|| self.queue_running.clone()), released: false }
+    }
+
     /// Flies the consoles one after the other. `first`: the first one, when the caller has begun it already.
     /// True when all of them finished.
     pub(crate) async fn run(self, runs: &Runs, consoles: Vec<Console>, mut first: Option<Begun>) -> bool {
+        let mut slot = self.release_on_drop();
         let mut all_ok = true;
         let mut reason = String::new();
         let mut zips = Vec::new();
@@ -216,6 +251,7 @@ impl Flight {
             }
         }
         self.release();
+        slot.released = true;
         let aborted = self.aborted();
         let status = if aborted { "cancelled" } else if all_ok { "completed" } else { "error" };
         let detail = if status == "completed" {
@@ -309,7 +345,7 @@ impl Flight {
         let mut warmup = None;
         let mut wiped = None;
         if !self.skip_warmup {
-            let wipe = freecam::clear_cache(&cache, &self.root.join("cache"))?;
+            let wipe = tokio::task::block_in_place(|| freecam::clear_cache(&cache, &self.root.join("cache")))?;
             log(&*self.sink, "stdout", format!("Freecam: cleared this build's freecam shader cache ({} files, {} in use).", wipe.removed, wipe.locked));
             wiped = Some(wipe.locked == 0);
             let mut flown = self.fly(&console, true, flight, &cache, &settings).await?;
@@ -342,7 +378,7 @@ impl Flight {
                 .or_else(|| {
                     let files = freecam::earlier_warmup_log(&self.root, &self.slug, &console, &self.build_exe)?;
                     let text = files.iter().filter_map(|file| audit::read_log_tail(file, LOG_TAIL_BYTES).ok()).collect::<Vec<_>>().join("\n");
-                    (!text.trim().is_empty()).then(|| (text, cut_logs(&files)))
+                    (!text.trim().is_empty()).then(|| (Arc::new(text), cut_logs(&files)))
                 })
                 // Flights from before Meridian chose the console ran as a Series X.
                 .filter(|(text, _)| audit::other_console(text, console.id()).is_none())
@@ -402,7 +438,8 @@ impl Flight {
         command.current_dir(folder)
             .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
         family::clear_family_env_tokio(&mut command);
-        for (name, _) in std::env::vars().filter(|(name, _)| ["BENCH", "VIRAGE_"].iter().any(|p| name.to_ascii_uppercase().starts_with(p))) {
+        // Not `std::env::vars`: it panics when any name or value is not valid Unicode, and that ended the flight's task.
+        for (name, _) in std::env::vars_os().filter(|(name, _)| ["BENCH", "VIRAGE_"].iter().any(|p| name.to_string_lossy().to_ascii_uppercase().starts_with(p))) {
             command.env_remove(name);
         }
         for (name, value) in freecam::environment(&self.switches, &self.prefixes, console, self.fps_cap) {
@@ -427,8 +464,10 @@ impl Flight {
     /// Starts the game for a route that a person records by hand, up to the end of the recorder. What the runner
     /// says goes to the page as `recorder:state`; `orders` are the lines for its stdin.
     async fn record(self, console: Console, orders: tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let mut slot = self.release_on_drop();
         let result = self.run_recorder(console, orders).await;
         self.release();
+        slot.released = true;
         if let Err(message) = &result { log(&*self.sink, "stderr", format!("Route recorder: {}", message)); }
         self.sink.send("recorder:state", json!({"phase": "closed", "ok": result.is_ok(), "error": result.err()}));
     }
@@ -440,7 +479,7 @@ impl Flight {
         let (cache_dir, _, settings) = self.console_files(&console, &folder)?;
         let plan = freecam::Plan { build_exe: self.build_exe.clone(), game_exe: self.game_exe.clone(), console, prefixes: self.prefixes.clone(),
             title_settings: Some(settings), save: self.open_world_save(), cache_dir, runs_dir: folder.clone() };
-        self.backend.prepare(&plan)?;
+        tokio::task::block_in_place(|| self.backend.prepare(&plan))?;
         let mut command = self.command(&console, &plan, &folder);
         command.stdin(std::process::Stdio::piped());
         if let Ok(mut status) = self.job_status.lock() {
@@ -492,7 +531,8 @@ impl Flight {
             console: *console, prefixes: self.prefixes.clone(), title_settings: Some(settings.to_path_buf()), save: self.open_world_save(), cache_dir: cache.to_path_buf(),
             runs_dir: runs_dir.clone(),
         };
-        self.backend.prepare(&plan)?;
+        // It copies the save. In place, and the other tasks of this thread go to another one meanwhile.
+        tokio::task::block_in_place(|| self.backend.prepare(&plan))?;
         let mut command = self.command(console, &plan, flight);
         if self.backend.stop_line().is_some() { command.stdin(std::process::Stdio::piped()); }
         let which = if warmup { "Warm-up" } else { "Measured" };
@@ -589,8 +629,13 @@ impl Flight {
         Ok(flown)
     }
 
-    /// Writes freecam.json (numbers) and gate_receipt.json (log check) into the flight folder.
+    /// `write_results`, from a flight's task: reading the frames and checking the logs can take seconds.
     fn save(&self, console: &Console, flight: &Path, started_utc: &str, warmup: Option<&Flown>, measured: Option<&Flown>, wiped: Option<bool>) {
+        tokio::task::block_in_place(|| self.write_results(console, flight, started_utc, warmup, measured, wiped));
+    }
+
+    /// Writes freecam.json (numbers) and gate_receipt.json (log check) into the flight folder.
+    fn write_results(&self, console: &Console, flight: &Path, started_utc: &str, warmup: Option<&Flown>, measured: Option<&Flown>, wiped: Option<bool>) {
         let meta = freecam::Meta { build: &self.name, console: *console, fps_cap: self.fps_cap, started_utc, tool: self.backend.tool() };
         let warm_report = warmup.and_then(|flown| flown.report.as_ref());
         let report = measured.and_then(|flown| flown.report.as_ref());
@@ -606,7 +651,7 @@ impl Flight {
         // A flight of a series without its own warm-up builds on the one before it.
         let warm = match warmup {
             Some(flown) => {
-                let warm = Some(Warm { log: flown.log.clone(), wiped, cut: flown.cut.clone() });
+                let warm = Some(Warm { log: Arc::new(flown.log.clone()), wiped, cut: flown.cut.clone() });
                 if let Ok(mut kept) = self.warm.lock() { *kept = warm.clone(); }
                 warm
             }
@@ -754,7 +799,7 @@ pub(crate) async fn start_recorder(app: AppHandle, state: State<'_, AppState>, s
     let prepared = tokio::task::spawn_blocking(move || {
         let stamp: String = memguard::utc_now_rfc3339().chars().filter(|c| c.is_ascii_digit()).collect();
         let project = active_project(&read_state()).clone();
-        if !session_user::may_record_frames() { return Err(NO_CAPTURE_RIGHT.into()); }
+        // Without the right to record frame times too: the recorder measures nothing, and the runner does not ask for it.
         let recorder = runner::Runner::to_record(&project, std::env::current_exe().ok().as_deref(), format!("route-{stamp}"))?;
         fs::create_dir_all(routes::own_folder(&project)).map_err(|err| format!("Could not create the folder for routes: {}", err))?;
         prepare(Arc::new(app), parts_for_prepare, slug, fps_cap, true, None, false, None, None, Some(Arc::new(recorder)))
@@ -1090,6 +1135,78 @@ mod tests {
         assert!(flight.job_pid.lock().unwrap().is_none(), "no game runs yet");
         flight.release();
         assert_eq!(*flight.job_status.lock().unwrap(), json!({}));
+    }
+
+    /// A backend that panics when the flight asks it to get ready, before anything is started.
+    struct Breaks(Pretend);
+
+    impl FlightBackend for Breaks {
+        fn program(&self) -> &'static str { self.0.program() }
+        fn tool(&self) -> &freecam::Tool { self.0.tool() }
+        fn command(&self, plan: &freecam::Plan) -> tokio::process::Command { self.0.command(plan) }
+        fn progress(&self, line: &str) -> Option<freecam::Progress> { self.0.progress(line) }
+        fn prepare(&self, _: &freecam::Plan) -> Result<(), String> { panic!("a backend that breaks") }
+        fn live_log(&self, runs_dir: &Path) -> Option<PathBuf> { self.0.live_log(runs_dir) }
+        fn describe(&self, summary: &mut Value) { self.0.describe(summary) }
+        fn explain_exit(&self, exit: i32) -> Option<&'static str> { self.0.explain_exit(exit) }
+        fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String> { self.0.read(runs_dir, exit, exit_note) }
+    }
+
+    /// The task of a flight that panics never gets to `release`. The run slot must be free all the same, or every
+    /// later start is refused until Meridian is started again.
+    #[test]
+    fn a_flight_that_panics_gives_the_run_slot_back() {
+        let dir = build_repairs::ScratchFolder::new("flight-panics").unwrap();
+        // The task outlives this function as far as the compiler knows, like the one of the window.
+        let runs: &'static Runs = Box::leak(Box::new(Runs::new(dir.0.join("runs"))));
+        let mut flight = flight(&dir.0, Arc::default(), Arc::new(Breaks(Pretend { tool: tool(), line: "echo ok" })));
+        flight.lock = runs.acquire().ok();
+        flight.queue_mode = true;
+        let (build_active, queue_running, job_status) = (flight.build_active.clone(), flight.queue_running.clone(), flight.job_status.clone());
+        // As the start of a queued flight leaves them.
+        (*build_active.lock().unwrap(), *queue_running.lock().unwrap()) = (true, true);
+        let ended = tokio::runtime::Runtime::new().unwrap().block_on(async { tokio::spawn(flight.run(runs, vec![Console::S], None)).await });
+        assert!(ended.is_err_and(|err| err.is_panic()), "the backend did not panic");
+        assert!(!*build_active.lock().unwrap(), "the next run can start");
+        assert!(!*queue_running.lock().unwrap(), "the queue does not go on, so it is not running");
+        assert_eq!(*job_status.lock().unwrap(), json!({}), "the window shows no flight");
+    }
+
+    /// A panic while the backend runs leaves its process to Abort: the window still shows it, with its PID.
+    #[test]
+    fn a_slot_given_back_by_a_panic_keeps_a_program_that_still_runs() {
+        let dir = build_repairs::ScratchFolder::new("flight-panics-running").unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        flight.set_live("Series S", false, "Starting");
+        (*flight.build_active.lock().unwrap(), *flight.job_pid.lock().unwrap()) = (true, Some(4242));
+        drop(flight.release_on_drop());
+        assert!(!*flight.build_active.lock().unwrap());
+        assert_eq!((*flight.job_pid.lock().unwrap(), &flight.job_status.lock().unwrap()["running"]), (Some(4242), &json!(true)));
+        // After `release` the slot can be the next run's, so nothing is taken from it.
+        *flight.build_active.lock().unwrap() = true;
+        let mut slot = flight.release_on_drop();
+        slot.released = true;
+        drop(slot);
+        assert!(*flight.build_active.lock().unwrap());
+    }
+
+    /// `std::env::vars` panics on a variable that is not valid Unicode, and a flight reads the environment at its start.
+    #[cfg(windows)]
+    #[test]
+    fn a_variable_that_is_not_unicode_does_not_stop_a_flight() {
+        use std::os::windows::ffi::OsStringExt;
+        let dir = build_repairs::ScratchFolder::new("freecam-odd-variable").unwrap();
+        fs::create_dir_all(&dir.0).unwrap();
+        let flight = flight(&dir.0, Arc::default(), Arc::new(Pretend { tool: tool(), line: "echo ok" }));
+        let plan = freecam::Plan { build_exe: flight.build_exe.clone(), game_exe: flight.game_exe.clone(), console: Console::X, prefixes: vec!["DEMO_".into()],
+            title_settings: None, save: None, cache_dir: dir.0.join("cache"), runs_dir: dir.0.join("runs") };
+        // A name that a flight takes out of the environment, ending in one half of a surrogate pair.
+        let odd = std::ffi::OsString::from_wide(&"BENCH_MERIDIAN_TEST_".encode_utf16().chain([0xD800]).collect::<Vec<u16>>());
+        std::env::set_var(&odd, "1");
+        let command = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| flight.command(&Console::X, &plan, &dir.0)));
+        std::env::remove_var(&odd);
+        let command = command.expect("reading the environment panicked");
+        assert!(command.as_std().get_envs().any(|(name, value)| name == odd && value.is_none()), "it is not handed to the game");
     }
 
     /// A build whose printed output is longer than what is read of it.

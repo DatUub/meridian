@@ -2830,6 +2830,7 @@ dependencies = [
  "meridian",
  "rfd",
  "serde_json",
+ "tauri-winres",
 ]
 
 [[package]]

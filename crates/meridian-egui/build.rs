@@ -46,6 +46,15 @@ fn main() {
         );
     }
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    // What Explorer, the taskbar and the Task Manager show of the program.
+    let icon = root.join("src-tauri/icons/icon.ico");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    tauri_winres::WindowsResource::new()
+        .set_icon(icon.to_str().unwrap())
+        .set("ProductName", "Macabre Bench Tool")
+        .set("FileDescription", "Macabre Bench Tool")
+        .compile()
+        .expect("the program's icon and name");
     let runner = root.join("runner");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let bundle = out

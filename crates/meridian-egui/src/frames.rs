@@ -87,19 +87,32 @@ fn parse_payload(value: &Value) -> FramePayload {
     }
 }
 
-/// Small per-session cache keyed by the flight folder.
+/// Small per-session cache keyed by the flight folder. A failed read only stays while its graph is on the page:
+/// `failed` has the pass that last asked for it, so the next opening reads the file again.
 #[derive(Default)]
 pub struct FrameStore {
     entries: HashMap<String, FramePayload>,
+    failed: HashMap<String, u64>,
 }
 
 impl FrameStore {
-    pub fn get(&mut self, dir: &str) -> &FramePayload {
-        if !self.entries.contains_key(dir) {
-            let value = bridge::flight_frames(dir);
-            self.entries.insert(dir.to_string(), parse_payload(&value));
+    /// `pass` is `Context::cumulative_pass_nr`: an open graph asks in every pass.
+    pub fn get(&mut self, dir: &str, pass: u64) -> &FramePayload {
+        self.get_with(dir, pass, bridge::flight_frames)
+    }
+
+    fn get_with(&mut self, dir: &str, pass: u64, read: impl FnOnce(&str) -> Value) -> &FramePayload {
+        let opened_again = self.failed.get(dir).is_some_and(|last| pass > last + 1);
+        if opened_again || !self.entries.contains_key(dir) {
+            self.entries.insert(dir.to_string(), parse_payload(&read(dir)));
         }
-        self.entries.get(dir).expect("inserted above")
+        let payload = self.entries.get(dir).expect("inserted above");
+        if payload.ok {
+            self.failed.remove(dir);
+        } else {
+            self.failed.insert(dir.to_string(), pass);
+        }
+        payload
     }
 
 }
@@ -366,7 +379,8 @@ pub fn frame_chart_panel(
     });
     ui.add_space(2.0);
 
-    let payloads_owned: Vec<FramePayload> = requests.iter().map(|r| store.get(&r.dir).clone()).collect();
+    let pass = ui.ctx().cumulative_pass_nr();
+    let payloads_owned: Vec<FramePayload> = requests.iter().map(|r| store.get(&r.dir, pass).clone()).collect();
     if let Some(failed) = payloads_owned.iter().enumerate().find(|(_, payload)| !payload.ok) {
         let prefix = if requests.len() > 1 {
             format!("{}: ", requests[failed.0].letter)
@@ -654,4 +668,40 @@ fn limited_panel(ui: &mut Ui, p: &Palette, model: &PlotModel, gpu_from_pct: f64)
     }
     hint.push_str(" For information only, it changes no score.");
     muted(ui, p, &hint, 11.5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_failed_read_is_tried_again_when_the_graph_is_opened_again() {
+        let reads = std::cell::Cell::new(0);
+        let mut store = FrameStore::default();
+        let mut ok_at = |pass: u64, answer: Value| {
+            store.get_with("flight", pass, |_| {
+                reads.set(reads.get() + 1);
+                answer
+            }).ok
+        };
+        let failed = || json!({"ok": false, "message": "locked"});
+        let read = || json!({"ok": true, "zones": []});
+        // Open for three passes, twice in one of them: one read, although the file could be read by now.
+        assert!(!ok_at(7, failed()));
+        assert!(!ok_at(8, read()));
+        assert!(!ok_at(8, read()));
+        assert!(!ok_at(9, read()));
+        assert_eq!(reads.get(), 1);
+        // Closed in pass 10. The next opening fails too, the one after it does not.
+        assert!(!ok_at(11, failed()));
+        assert!(!ok_at(12, read()));
+        assert_eq!(reads.get(), 2);
+        assert!(ok_at(20, read()));
+        assert_eq!(reads.get(), 3);
+        // A graph that was read stays for the session.
+        assert!(ok_at(21, failed()));
+        assert!(ok_at(90, failed()));
+        assert_eq!(reads.get(), 3);
+    }
 }

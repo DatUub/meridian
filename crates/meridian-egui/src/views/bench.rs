@@ -24,6 +24,9 @@ pub(crate) struct BenchUi {
     last_live_line: String,
     last_event_poll: Option<Instant>,
     follow_until: Option<Instant>,
+    /// Aborts pressed outside the Freecam page whose answer has not come yet.
+    abort_answers_due: u32,
+    abort_answer: Option<(String, Tone)>,
     pub(crate) queue_expanded: bool,
     pub(crate) was_running: bool,
 }
@@ -38,13 +41,14 @@ impl BenchUi {
     }
 
     /// Drain backend events at most once a second while a run is active or
-    /// starting. Non-log events are kept for the Freecam view.
-    pub(crate) fn poll_events(&mut self) {
+    /// starting. Non-log events are kept for the Freecam view, see `keep_abort_answers` for `freecam_waits`.
+    pub(crate) fn poll_events(&mut self, freecam_waits: bool) {
         if self.last_event_poll.is_some_and(|at| at.elapsed() < Duration::from_secs(1)) {
             return;
         }
         self.last_event_poll = Some(Instant::now());
-        let poll = bridge::flights::poll();
+        let mut poll = bridge::flights::poll();
+        self.keep_abort_answers(&mut poll, freecam_waits);
         self.ingest_log_events(&poll);
         for event in arr(&poll, "events") {
             if s(event, "event") == "run:log" {
@@ -74,6 +78,41 @@ impl BenchUi {
             };
             self.push_log_line(line);
         }
+    }
+
+    /// Asks what runs to stop. The backend says only later, as an event, what came of it.
+    pub(crate) fn abort(&mut self) -> Result<(), String> {
+        bridge::flights::abort()?;
+        self.abort_answers_due += 1;
+        Ok(())
+    }
+
+    pub(crate) fn waits_for_abort_answer(&self) -> bool {
+        self.abort_answers_due > 0
+    }
+
+    /// Takes the answers to `abort` out of the polled events. `freecam_waits`: Abort was pressed on the Freecam page
+    /// too. That page needs an answer to free its button, so it gets this one as well.
+    pub(crate) fn keep_abort_answers(&mut self, poll: &mut Value, freecam_waits: bool) {
+        let Some(events) = poll["events"].as_array_mut() else { return; };
+        events.retain(|event| {
+            if self.abort_answers_due == 0 || s(event, "event") != "freecam:abort" {
+                return true;
+            }
+            self.abort_answers_due -= 1;
+            let payload = obj(event, "payload");
+            let message = s(payload, "message");
+            if !bool_at(payload, "ok") {
+                self.abort_answer = Some((if message.is_empty() { "Abort failed." } else { message }.to_string(), Tone::Red));
+            } else if !message.is_empty() {
+                self.abort_answer = Some((message.to_string(), Tone::Info));
+            }
+            freecam_waits
+        });
+    }
+
+    pub(crate) fn take_abort_answer(&mut self) -> Option<(String, Tone)> {
+        self.abort_answer.take()
     }
 
     pub(crate) fn take_deferred_events(&mut self) -> Vec<Value> {
@@ -146,7 +185,7 @@ impl MeridianApp {
         let p = self.palette.clone();
         let live_hint = bool_at(obj(&self.snapshot, "live"), "running");
         if self.bench_ui.should_poll(live_hint) {
-            self.bench_ui.poll_events();
+            self.bench_ui.poll_events(self.freecam_ui.aborting);
         }
         let spec = obj(&self.snapshot, "pcSpec").clone();
         let project = obj(&self.snapshot, "project").clone();
@@ -257,19 +296,10 @@ impl MeridianApp {
             .filter(|row| queue_selected.contains(s(row, "id")))
             .map(|row| s(row, "id").to_string())
             .collect();
-        let show_presentmon = !presentmon.is_empty()
-            && queue.iter().any(|row| {
-                if bool_at(row, "paused") {
-                    return false;
-                }
-                let key = s(row, "testKitKey").trim().to_ascii_lowercase();
-                let kit_key = if key.is_empty() {
-                    if s(row, "testKit").trim().to_ascii_lowercase().starts_with("freecam") { "freecam" } else { "activity-kit" }
-                } else {
-                    key.as_str()
-                };
-                kit_key != "freecam"
-            });
+        let show_presentmon = !presentmon.is_empty() && queue.iter().any(needs_presentmon);
+        // Only the selected rows run then, so the others do not matter.
+        let selected_presentmon = !presentmon.is_empty()
+            && queue.iter().any(|row| queue_selected.contains(s(row, "id")) && needs_presentmon(row));
         widgets::card(ui, &p, |ui| {
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
@@ -494,7 +524,7 @@ impl MeridianApp {
                         })
                         .clicked()
                     {
-                        queue_request = Some(("pause", selected_ids.clone()));
+                        queue_request = Some((if pause_text == "Resume" { "resume" } else { "pause" }, selected_ids.clone()));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let run_enabled = !running && !queue.is_empty() && !show_presentmon;
@@ -503,8 +533,8 @@ impl MeridianApp {
                             .on_disabled_hover_text("No run is active in this window.")
                             .clicked()
                         {
-                            ephemeral_notice = Some(match bridge::flights::abort() {
-                                Ok(_) => ("Abort requested.".into(),Tone::Info),
+                            ephemeral_notice = Some(match self.bench_ui.abort() {
+                                Ok(()) => ("Abort requested.".into(),Tone::Info),
                                 Err(message) => (message,Tone::Red),
                             });
                         }
@@ -514,8 +544,8 @@ impl MeridianApp {
                         {
                             run_clicked = Some(Vec::new());
                         }
-                        if widgets::small_button(ui, &p, "Run Selected", ButtonKind::Secondary, !running && any_selected && !show_presentmon)
-                            .on_disabled_hover_text(if show_presentmon { presentmon.as_str() } else { "Select a queue row first." })
+                        if widgets::small_button(ui, &p, "Run Selected", ButtonKind::Secondary, !running && any_selected && !selected_presentmon)
+                            .on_disabled_hover_text(if selected_presentmon { presentmon.as_str() } else { "Select a queue row first." })
                             .clicked()
                         {
                             run_clicked = Some(selected_ids.clone());
@@ -586,6 +616,19 @@ fn queue_row_key(row: &Value, index: usize) -> String {
         format!("{}-{index}", s(row, "slug"))
     } else {
         id.to_string()
+    }
+}
+
+/// Whether this row runs, and with a kit that records with PresentMon. A Freecam flight does not use it.
+fn needs_presentmon(row: &Value) -> bool {
+    if bool_at(row, "paused") {
+        return false;
+    }
+    let key = s(row, "testKitKey").trim().to_ascii_lowercase();
+    if key.is_empty() {
+        !s(row, "testKit").trim().to_ascii_lowercase().starts_with("freecam")
+    } else {
+        key != "freecam"
     }
 }
 
@@ -684,21 +727,23 @@ fn paint_drop_line(
 
 fn queue_done_message(action: &str, count: usize) -> String {
     match action {
-        "pause" => "Queue pause state updated.".to_string(),
+        "pause" => "Selected rows paused.".to_string(),
+        "resume" => "Selected rows resumed.".to_string(),
         "remove" => if count == 1 { "Queue item removed.".to_string() } else { format!("{count} queue items removed.") },
         _ => "Queue updated.".to_string(),
     }
 }
 
 fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
+    let missing = if bool_at(spec, "pending") { "Reading..." } else { "Unavailable" };
     let cpu = {
         let value = first_text(spec, &["CPU Model"]);
-        if value.is_empty() { "Unavailable".to_string() } else { value }
+        if value.is_empty() { missing.to_string() } else { value }
     };
     let gpu = {
         let name = first_text(spec, &["GPU Model"]);
         if name.is_empty() {
-            "Unavailable".to_string()
+            missing.to_string()
         } else {
             let mb = num(spec, "GPU Memory (MB)").unwrap_or(0.0);
             if mb > 0.0 { format!("{name} · {:.0} GB", mb / 1024.0) } else { name }
@@ -706,7 +751,7 @@ fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
     };
     let memory = {
         let gb = num(spec, "System Memory (GB)").unwrap_or(0.0);
-        if gb > 0.0 { format!("{gb:.0} GB") } else { "Unavailable".to_string() }
+        if gb > 0.0 { format!("{gb:.0} GB") } else { missing.to_string() }
     };
     let os = {
         let name = first_text(spec, &["OS Name", "OS Version"]);
@@ -832,10 +877,47 @@ mod live_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::{
-        console_body_height, drag_target, queue_rows_height, selected_pause_label, BenchUi,
+        console_body_height, drag_target, needs_presentmon, queue_rows_height, selected_pause_label, BenchUi,
         LIVE_LOG_LIMIT,
     };
+    use crate::theme::Tone;
     use serde_json::json;
+
+    #[test]
+    fn only_rows_that_run_with_presentmon_need_it() {
+        assert!(!needs_presentmon(&json!({"testKitKey":"freecam", "testKit":"Freecam"})));
+        assert!(!needs_presentmon(&json!({"testKit":"Freecam (Default)"})));
+        assert!(!needs_presentmon(&json!({"testKitKey":"activity-kit", "paused":true})));
+        assert!(needs_presentmon(&json!({"testKitKey":"activity-kit"})));
+        assert!(needs_presentmon(&json!({})));
+    }
+
+    #[test]
+    fn the_answer_to_an_abort_stays_on_the_page_that_asked() {
+        let answers = |ok: bool, message: &str| json!({"events": [
+            {"event": "run:completed", "payload": {}},
+            {"event": "freecam:abort", "payload": {"ok": ok, "message": message}}
+        ]});
+        let left = |poll: &serde_json::Value| poll["events"].as_array().unwrap().len();
+        let mut bench = BenchUi::default();
+
+        // Asked on the Freecam page only.
+        let mut poll = answers(true, "Press Abort again.");
+        bench.keep_abort_answers(&mut poll, true);
+        assert_eq!((left(&poll), bench.take_abort_answer()), (2, None));
+
+        // Asked here: shown here, and not handed on.
+        bench.abort_answers_due = 1;
+        bench.keep_abort_answers(&mut poll, false);
+        assert_eq!((left(&poll), bench.take_abort_answer()), (1, Some(("Press Abort again.".to_string(), Tone::Info))));
+        assert!(!bench.waits_for_abort_answer());
+
+        // Asked on both.
+        bench.abort_answers_due = 1;
+        let mut poll = answers(false, "");
+        bench.keep_abort_answers(&mut poll, true);
+        assert_eq!((left(&poll), bench.take_abort_answer()), (2, Some(("Abort failed.".to_string(), Tone::Red))));
+    }
 
     #[test]
     fn pause_button_label_follows_selected_rows() {

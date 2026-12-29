@@ -264,6 +264,76 @@ pub fn is_finished_flight(flight: &Value) -> bool {
     bool_at(flight, "complete") || bool_at(measured, "contaminated")
 }
 
+fn virage_version(flight: &Value) -> String {
+    let version = first_text(flight, &["virage_version"]);
+    let version = if version.is_empty() { first_text(obj(flight, "tool"), &["version"]) } else { version };
+    if version.is_empty() { "unknown".into() } else { version }
+}
+
+fn cap_text(flight: &Value) -> String {
+    num(flight, "fps_cap").map(|cap| cap.to_string()).unwrap_or_default()
+}
+
+/// What has to be the same before two flights may be compared: `flightGroup` of ui/app.js. The key of the track is its
+/// SHA-256, so a name alone never puts two flights together.
+fn flight_group(flight: &Value) -> [String; 6] {
+    let track = obj(flight, "track_group");
+    let flown_by = if text(flight, "backend").is_empty() {
+        format!("{} {}", virage_version(flight), text(flight, "virage_profile"))
+    } else {
+        String::new()
+    };
+    [text(track, "key"), text(track, "label"), text(flight, "console_label"), cap_text(flight), flown_by, text(flight, "rules")]
+}
+
+/// The same in words for the user: `facts` in `flightEntry` of ui/app.js.
+fn flight_facts(flight: &Value) -> [(&'static str, String); 5] {
+    let rules = text(flight, "rules");
+    let backend = text(flight, "backend");
+    [
+        ("Track", text(obj(flight, "track_group"), "label")),
+        ("Console", first_text(flight, &["console_label", "console"])),
+        ("Frame rate cap", cap_text(flight)),
+        ("Rules", if rules.is_empty() { "before 23 Dec 2026".into() } else { rules }),
+        ("Flight program", if backend.is_empty() { format!("VIrage {}", virage_version(flight)) } else { backend }),
+    ]
+}
+
+/// Why the numbers of two flights may not be compared, one line per reason. Empty when they may be. The rule is the one
+/// of the web page: both are marked as comparable, and both are in the same group.
+pub fn compare_blockers(a: &Value, b: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for (letter, flight) in [("A", a), ("B", b)] {
+        if bool_at(flight, "comparable") {
+            continue;
+        }
+        // Another outcome, such as a busy PC, is not the reason for this mark.
+        let reason = outcome_info(flight)
+            .filter(|(_, code, _)| matches!(code.as_str(), "marked" | "failed"))
+            .map(|(_, _, reason)| reason)
+            .unwrap_or_default();
+        let reason = reason.strip_prefix("Not comparable: ").unwrap_or(&reason);
+        out.push(if reason.is_empty() {
+            format!("{letter} is marked as not comparable.")
+        } else {
+            format!("{letter} is marked as not comparable: {reason}")
+        });
+    }
+    if flight_group(a) != flight_group(b) {
+        let known = out.len();
+        let or_unknown = |value: String| if value.is_empty() { "unknown".to_string() } else { value };
+        for ((name, of_a), (_, of_b)) in flight_facts(a).into_iter().zip(flight_facts(b)) {
+            if of_a != of_b {
+                out.push(format!("{name}: {} and {}", or_unknown(of_a), or_unknown(of_b)));
+            }
+        }
+        if out.len() == known {
+            out.push("The two flights did not fly the same track in the same way.".to_string());
+        }
+    }
+    out
+}
+
 /// A build card is runnable when it has an installed executable and is not blocked.
 pub fn build_has_exe(card: &Value) -> bool {
     bool_at(card, "installed") || s(card, "status") == "LOCAL" || s(card, "status") == "INSTALLED"
@@ -297,5 +367,71 @@ pub fn route_label(route: &Value) -> String {
         s(route, "file").to_string()
     } else {
         name.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn flight() -> Value {
+        json!({"complete": true, "comparable": true, "console": "series-s", "console_label": "Series S", "fps_cap": 240,
+            "rules": "5", "backend": "meridian-runner", "track_group": {"key": "route:aa11", "label": "route city (aa11)"},
+            "measured": {"fps": 60.0}, "outcome": {"code": "ok", "label": "Completed", "reason": ""}})
+    }
+
+    #[test]
+    fn flights_are_compared_only_in_the_same_group() {
+        let a = flight();
+        // The build, its version and its numbers may differ, and 240.0 is the same cap as 240.
+        let mut b = flight();
+        b["build"] = json!("Other");
+        b["fps_cap"] = json!(240.0);
+        b["measured"]["fps"] = json!(30.0);
+        assert!(compare_blockers(&a, &b).is_empty());
+        for (key, value, reason) in [
+            ("console_label", json!("Series X"), "Console: Series S and Series X"),
+            ("fps_cap", json!(60), "Frame rate cap: 240 and 60"),
+            ("rules", json!("4"), "Rules: 5 and 4"),
+            ("rules", Value::Null, "Rules: 5 and before 23 Dec 2026"),
+            ("track_group", json!({"key": "route:bb22", "label": "route pier (bb22)"}), "Track: route city (aa11) and route pier (bb22)"),
+        ] {
+            let mut b = flight();
+            b[key] = value;
+            assert_eq!(compare_blockers(&a, &b), [reason]);
+        }
+        // The same name of another track is another track.
+        let mut b = flight();
+        b["track_group"]["key"] = json!("route:cc33");
+        assert_eq!(compare_blockers(&a, &b).len(), 1);
+    }
+
+    #[test]
+    fn only_virage_flights_are_grouped_by_the_version_of_the_flight_program() {
+        let virage = |version: &str| {
+            let mut flight = flight();
+            flight["backend"] = Value::Null;
+            flight["tool"] = json!({"version": version});
+            flight
+        };
+        assert!(compare_blockers(&virage("0.1.0"), &virage("0.1.0")).is_empty());
+        assert_eq!(compare_blockers(&virage("0.1.0"), &virage("0.2.0")), ["Flight program: VIrage 0.1.0 and VIrage 0.2.0"]);
+        let mut newer_runner = flight();
+        newer_runner["tool"] = json!({"version": "9.9.9"});
+        assert!(compare_blockers(&flight(), &newer_runner).is_empty());
+    }
+
+    #[test]
+    fn a_flight_marked_as_not_comparable_blocks_the_comparison_with_its_reason() {
+        let mut marked = flight();
+        marked["comparable"] = json!(false);
+        marked["outcome"] = json!({"code": "marked", "label": "Completed, not comparable", "reason": "Not comparable: zone 6 does not count."});
+        assert_eq!(compare_blockers(&flight(), &marked), ["B is marked as not comparable: zone 6 does not count."]);
+        marked["outcome"] = json!({"code": "busy", "label": "Completed, PC was busy", "reason": "Other programs loaded the PC."});
+        assert_eq!(compare_blockers(&marked, &flight()), ["A is marked as not comparable."]);
+        // Old flights without the field are not comparable in the web page either.
+        marked["comparable"] = Value::Null;
+        assert_eq!(compare_blockers(&marked, &marked).len(), 2);
     }
 }

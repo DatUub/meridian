@@ -2,8 +2,8 @@
 //! and CPU/GPU-limited share bars.
 use crate::app::{MeridianApp, ResultsState, ResultsTab};
 use crate::data::{
-    arr, badge_tone, bool_at, first_text, flight_id, flight_name, fps_text, is_finished_flight,
-    num, obj, outcome_label, outcome_info, outcome_tone, s, short_date, zone_label,
+    arr, badge_tone, bool_at, compare_blockers, first_text, flight_id, flight_name, fps_text,
+    is_finished_flight, num, obj, outcome_label, outcome_info, outcome_tone, s, short_date, zone_label,
 };
 use crate::frames::{frame_chart_panel, ChartRequest, FrameStore};
 use crate::theme::{mix, with_alpha, Palette, Tone};
@@ -29,9 +29,12 @@ struct ResultsUi {
 impl MeridianApp {
     pub(crate) fn view_results(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
-        let flights: Vec<(String, Value)> = arr(obj(&self.snapshot, "freecam"), "history")
-            .iter()
-            .cloned()
+        // Taken for as long as the page is drawn, not copied in each frame: there can be hundreds.
+        let taken = self.snapshot["freecam"]["history"].as_array_mut().map(std::mem::take);
+        let had_history = taken.is_some();
+        let flights: Vec<(String, Value)> = taken
+            .unwrap_or_default()
+            .into_iter()
             .map(|flight| (flight_id(&flight), flight))
             .collect();
         let runs = sorted_runs(arr(obj(&self.snapshot, "results"), "runs"));
@@ -81,6 +84,9 @@ impl MeridianApp {
             zoom_zone: st.zoom_zone,
         };
         self.frames = frames;
+        if had_history {
+            self.snapshot["freecam"]["history"] = flights.into_iter().map(|(_, flight)| flight).collect();
+        }
     }
 
     fn freecam_results(
@@ -127,7 +133,12 @@ impl MeridianApp {
             Some((a, b))
         });
         if let Some(((id_a, flight_a), (id_b, flight_b))) = pair {
+            let blockers = compare_blockers(flight_a, flight_b);
             widgets::card(ui, p, |ui| {
+                if !blockers.is_empty() {
+                    overlay_refusal(ui, p, &blockers);
+                    return;
+                }
                 overlay_summary(ui, p, flight_a, flight_b);
                 ui.add_space(8.0);
                 widgets::divider(ui, p);
@@ -378,6 +389,15 @@ fn compare_slot(ui: &mut Ui, p: &Palette, letter: &str, color: Color32, flight: 
         None => {
             widgets::muted(ui, p, "Not selected", 12.0);
         }
+    }
+}
+
+/// Why A and B may not be compared, in place of the numbers and the curves: the web page leaves out both.
+fn overlay_refusal(ui: &mut Ui, p: &Palette, reasons: &[String]) {
+    widgets::heading(ui, p, "These two cannot be compared", 14.0);
+    ui.add_space(4.0);
+    for reason in reasons {
+        ui.add(Label::new(RichText::new(reason).size(12.0).color(p.amber)).wrap().selectable(false));
     }
 }
 

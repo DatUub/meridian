@@ -13,7 +13,7 @@ const FORGE_MAX_PAGES: u32 = 80;
 const FORGE_WORKERS: u32 = 6;
 const FORGE_TIMEOUT: &str = "30";
 
-/// What one repo row answers: fetched once per session.
+/// What one repo row answers: fetched once, until the list is loaded again. An answer with a failed request is not in it.
 static DETAILS_CACHE: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn curl_program() -> &'static str {
@@ -81,12 +81,26 @@ fn normalize_url(url: &str) -> String {
     without_www.trim_end_matches('/').trim_end_matches(".git").to_ascii_lowercase()
 }
 
+/// Whether the text names this repository, and not only one whose address begins or ends the same: foo/bar is not
+/// in foo/bar-nvidia. Both are lower case, and `address` comes from `normalize_url`.
+fn names_address(text: &str, address: &str) -> bool {
+    let in_name = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_');
+    text.match_indices(address).any(|(at, _)| {
+        let before = &text[..at];
+        let before = before.strip_suffix("www.").unwrap_or(before);
+        if before.ends_with(|ch: char| in_name(ch) || ch == '.') { return false; }
+        let after = &text[at + address.len()..];
+        let after = after.strip_prefix(".git").unwrap_or(after);
+        // A dot belongs to the name when the name goes on after it, and otherwise ends a sentence.
+        !after.strip_prefix('.').unwrap_or(after).starts_with(in_name)
+    })
+}
+
 fn repo_matches_source(full_name: &str, description: &str, clone_url: &str, source: &str) -> bool {
     let source = normalize_url(source);
     if source.is_empty() { return false; }
     if normalize_url(clone_url) == source { return true; }
-    let description = description.to_ascii_lowercase();
-    if !description.is_empty() && description.contains(source.as_str()) { return true; }
+    if names_address(&description.to_ascii_lowercase(), &source) { return true; }
     let lowered_full = full_name.to_ascii_lowercase();
     let full_suffix = format!("/{lowered_full}");
     if source.ends_with(full_suffix.as_str()) { return true; }
@@ -170,13 +184,15 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
         let mut in_meridian = false;
         let mut installed = false;
         let mut installed_slug = String::new();
+        // All of them: the native window looks which ones are still there after a build was removed.
+        let mut meridian_slugs: Vec<&str> = Vec::new();
         for (slug, source, is_installed) in &local {
             if repo_matches_source(full_name, description, clone_url, source) {
                 in_meridian = true;
-                if *is_installed {
+                meridian_slugs.push(slug);
+                if *is_installed && !installed {
                     installed = true;
                     installed_slug = slug.clone();
-                    break;
                 }
             }
         }
@@ -198,6 +214,7 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
             "installed": installed,
             "installedSlug": installed_slug,
             "inMeridian": in_meridian,
+            "meridianSlugs": meridian_slugs,
             "stars": repo.get("stars_count").and_then(Value::as_u64).unwrap_or(0),
             "updatedAt": repo.get("updated_at").and_then(Value::as_str).unwrap_or(""),
             "language": repo.get("language").and_then(Value::as_str).unwrap_or(""),
@@ -213,41 +230,53 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
     }))
 }
 
-fn forge_repo_details_blocking(full_name: &str) -> Result<Value, String> {
+/// Errors of curl that say something about the repository: it does not have this (404), or its README is over the
+/// size limit (63). All others are a request that failed.
+fn is_an_answer(err: &str) -> bool {
+    err.contains("returned error: 404") || err.contains("curl: (63)")
+}
+
+/// The name of the first release or tag in a list, empty when the repository has none. `Err` for a failed request.
+fn first_name(list: Result<Vec<u8>, String>, key: &str) -> Result<String, String> {
+    let body = match list {
+        Ok(body) => body,
+        Err(err) if is_an_answer(&err) => return Ok(String::new()),
+        Err(err) => return Err(err),
+    };
+    let items: Vec<Value> = serde_json::from_slice(&body).map_err(|err| err.to_string())?;
+    Ok(items.first().and_then(|item| item.get(key)).and_then(Value::as_str).unwrap_or("").trim().to_string())
+}
+
+/// The details of one row, and whether every request was answered: only then they may be kept. `fetch` is `curl_bytes`.
+fn forge_repo_details_blocking(full_name: &str, fetch: impl Fn(&str, &[&str]) -> Result<Vec<u8>, String>) -> (Value, bool) {
+    let mut answered = true;
     let mut version = String::new();
-    let releases_url = format!("{FORGE_API}/repos/{full_name}/releases?limit=1");
-    if let Ok(body) = curl_bytes(&releases_url, &[]) {
-        if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) {
-            if let Some(tag) = items.first().and_then(|item| item.get("tag_name")).and_then(Value::as_str) {
-                version = tag.trim().to_string();
-            }
-        }
-    }
-    if version.is_empty() {
-        let tags_url = format!("{FORGE_API}/repos/{full_name}/tags?limit=1");
-        if let Ok(body) = curl_bytes(&tags_url, &[]) {
-            if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&body) {
-                if let Some(tag) = items.first().and_then(|item| item.get("name")).and_then(Value::as_str) {
-                    version = tag.trim().to_string();
-                }
-            }
+    for (list, key) in [("releases", "tag_name"), ("tags", "name")] {
+        if !version.is_empty() { break; }
+        match first_name(fetch(&format!("{FORGE_API}/repos/{full_name}/{list}?limit=1"), &[]), key) {
+            Ok(name) => version = name,
+            Err(_) => answered = false,
         }
     }
     let mut readme = String::new();
     let readme_url = format!("{FORGE_API}/repos/{full_name}/raw/README.md");
-    if let Ok(bytes) = curl_bytes(&readme_url, &["--max-filesize", "262144"]) {
-        let end = bytes.len().min(131072);
-        readme = String::from_utf8_lossy(&bytes[..end]).into_owned();
+    match fetch(&readme_url, &["--max-filesize", "262144"]) {
+        Ok(bytes) => {
+            let end = bytes.len().min(131072);
+            readme = String::from_utf8_lossy(&bytes[..end]).into_owned();
+        }
+        Err(err) => answered &= is_an_answer(&err),
     }
     let os = if readme.is_empty() { String::new() } else { infer_os(&readme).to_string() };
     let gpus = if readme.is_empty() { Vec::new() } else { infer_gpus(&readme) };
-    Ok(json!({
+    (json!({
         "ok": true,
         "fullName": full_name,
         "version": version,
         "os": os,
         "gpus": gpus,
-    }))
+        "answered": answered,
+    }), answered)
 }
 
 #[tauri::command]
@@ -257,6 +286,10 @@ pub(crate) async fn browse_forge_builds() -> Result<Value, String> {
         .await
         .map_err(|err| format!("Build browser failed: {err}"))?;
     crate::app_diag_log(&format!("browse_forge_builds end ok={}", answer.is_ok()));
+    // Refresh asks for the rows again too. Without a new list the old answers stay.
+    if answer.is_ok() {
+        if let Ok(mut cache) = DETAILS_CACHE.lock() { cache.clear(); }
+    }
     answer
 }
 
@@ -267,10 +300,12 @@ pub(crate) async fn forge_repo_details(full_name: String) -> Result<Value, Strin
         return Ok(hit);
     }
     let lookup = key.clone();
-    let answer = tauri::async_runtime::spawn_blocking(move || forge_repo_details_blocking(&lookup))
+    let (answer, answered) = tauri::async_runtime::spawn_blocking(move || forge_repo_details_blocking(&lookup, curl_bytes))
         .await
-        .map_err(|err| format!("Could not read {key}: {err}"))??;
-    if let Ok(mut cache) = DETAILS_CACHE.lock() { cache.insert(key, answer.clone()); }
+        .map_err(|err| format!("Could not read {key}: {err}"))?;
+    if answered {
+        if let Ok(mut cache) = DETAILS_CACHE.lock() { cache.insert(key, answer.clone()); }
+    }
     Ok(answer)
 }
 
@@ -306,5 +341,46 @@ mod tests {
         assert!(repo_matches_source(full, "", "https://git.gtahub.st/github/lewisdoesstuff--qfv.git", src));
         assert!(repo_matches_source("ClemEsBot1/vodka-continued", "", "https://git.gtahub.st/ClemEsBot1/vodka-continued.git", "https://git.gtahub.st/ClemEsBot1/vodka-continued"));
         assert!(!repo_matches_source("TrustNo1/Darner", "", "https://git.gtahub.st/TrustNo1/Darner.git", "https://github.com/example/other"));
+    }
+
+    #[test]
+    fn forge_matches_a_source_in_the_description_only_as_a_whole_address() {
+        let matches = |description: &str, source: &str| repo_matches_source("Someone/copy", description, "https://git.gtahub.st/Someone/copy.git", source);
+        for source in ["https://github.com/foo/bar", "https://github.com/foo/bar/", "https://github.com/foo/bar.git", "https://GitHub.com/Foo/Bar"] {
+            for same in ["Mirror of https://github.com/foo/bar", "https://GitHub.com/Foo/Bar.git", "https://www.github.com/foo/bar/ for PC", "See github.com/foo/bar.", "(github.com/foo/bar)",
+                "Not github.com/foo/bar-nvidia but github.com/foo/bar"] {
+                assert!(matches(same, source), "{same} {source}");
+            }
+            for other in ["Mirror of https://github.com/foo/bar-nvidia", "https://github.com/foo/bar2.git", "github.com/foo/bar_x", "github.com/foo/bar.x", "github.com/foo/bar.github", "https://gist.github.com/foo/bar",
+                "github.com/foo/ba", ""] {
+                assert!(!matches(other, source), "{other} {source}");
+            }
+        }
+        // The other way round, and in the names of the repositories.
+        assert!(!matches("Mirror of https://github.com/foo/bar", "https://github.com/foo/bar-nvidia"));
+        assert!(!repo_matches_source("foo/bar-nvidia", "", "https://git.gtahub.st/foo/bar-nvidia.git", "https://git.gtahub.st/foo/bar"));
+    }
+
+    #[test]
+    fn forge_details_with_a_failed_request_are_not_kept() {
+        let missing = || Err("curl: (22) The requested URL returned error: 404".to_string());
+        let timeout = || Err("curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received".to_string());
+        let list = |text: &str| Ok(text.as_bytes().to_vec());
+        let read = |releases: Result<Vec<u8>, String>, tags: Result<Vec<u8>, String>, readme: Result<Vec<u8>, String>| {
+            let (details, answered) = forge_repo_details_blocking("foo/bar", |url, _| {
+                if url.contains("/releases?") { releases.clone() } else if url.contains("/tags?") { tags.clone() } else { readme.clone() }
+            });
+            assert_eq!(details["answered"], json!(answered));
+            (details["version"].as_str().unwrap().to_string(), answered)
+        };
+        // A repository without releases, tags or a README is an answer, and so is a README that is too large.
+        assert_eq!(read(list("[]"), list("[]"), missing()), (String::new(), true));
+        assert_eq!(read(missing(), list(r#"[{"name": " v2 "}]"#), list("For AMD")), ("v2".to_string(), true));
+        assert_eq!(read(list(r#"[{"tag_name": "v3"}]"#), timeout(), Err("curl: (63) Maximum file size exceeded".to_string())), ("v3".to_string(), true));
+        assert_eq!(read(timeout(), timeout(), timeout()), (String::new(), false));
+        assert_eq!(read(timeout(), list("[]"), missing()), (String::new(), false));
+        assert_eq!(read(list(r#"[{"tag_name": "v3"}]"#), list("[]"), timeout()), ("v3".to_string(), false));
+        assert_eq!(read(Err("curl: (22) The requested URL returned error: 503".to_string()), list("[]"), missing()), (String::new(), false));
+        assert_eq!(read(list("<html>Sign in</html>"), list("[]"), missing()), (String::new(), false));
     }
 }

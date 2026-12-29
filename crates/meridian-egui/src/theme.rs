@@ -214,7 +214,8 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()), lerp(a.a(), b.a()))
 }
 
-fn over(color: Color32, base: Color32) -> Color32 {
+/// The solid colour that `color` has when it lies on `base`.
+pub fn over(color: Color32, base: Color32) -> Color32 {
     if color.a() == 255 {
         return Color32::from_rgb(color.r(), color.g(), color.b());
     }

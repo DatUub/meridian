@@ -27,11 +27,18 @@ pub struct FreecamUi {
     live: Value,
     running: bool,
     starting: bool,
-    aborting: bool,
+    pub(crate) aborting: bool,
     notice: Option<(String, Tone)>,
     confirm_delete: bool,
     confirm_discard: bool,
     confirm_close: bool,
+}
+
+impl FreecamUi {
+    /// Reads routes and history again when the page is shown next: another kit has its own.
+    pub(crate) fn reload(&mut self) {
+        self.loaded = false;
+    }
 }
 
 impl Default for FreecamUi {
@@ -65,6 +72,7 @@ impl MeridianApp {
         let p = self.palette.clone();
 
         let mut poll = bridge::flights::poll();
+        self.bench_ui.keep_abort_answers(&mut poll, self.freecam_ui.aborting);
         let deferred = self.bench_ui.take_deferred_events();
         if !deferred.is_empty() {
             if let Some(events) = poll["events"].as_array_mut() {
@@ -882,8 +890,13 @@ fn apply_poll(fc: &mut FreecamUi, poll: &Value) -> bool {
             }
             "freecam:abort" => {
                 fc.aborting = false;
-                if !bool_at(payload, "ok") {
-                    let message = s(payload, "message");
+                let message = s(payload, "message");
+                if bool_at(payload, "ok") {
+                    // It says when a second Abort is needed to end the game at once.
+                    if !message.is_empty() {
+                        fc.notice = Some((message.to_string(), Tone::Info));
+                    }
+                } else {
                     fc.notice = Some((
                         if message.is_empty() {
                             "Abort failed.".to_string()
@@ -1020,6 +1033,16 @@ fn recorder_words(recorder: &Value) -> String {
             }
         }
     }
+}
+
+#[test]
+fn the_answer_to_an_abort_is_shown() {
+    let mut fc = FreecamUi { aborting: true, ..Default::default() };
+    let answer = |ok: bool, message: &str| json!({"events": [{"event": "freecam:abort", "payload": {"ok": ok, "message": message}}]});
+    assert!(!apply_poll(&mut fc, &answer(true, "Press Abort again to end it at once.")));
+    assert!(!fc.aborting && fc.notice.as_ref().is_some_and(|(text, _)| text.contains("again")));
+    apply_poll(&mut fc, &answer(false, ""));
+    assert_eq!(fc.notice.unwrap().0, "Abort failed.");
 }
 
 fn ms_text(value: Option<f64>) -> String {

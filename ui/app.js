@@ -613,6 +613,9 @@
     </div>`;
   }
 
+  // After these another game path, kit or right to record counts for the list "Before you run".
+  const CHANGES_READINESS = new Set(["save_settings", "reuse_saved_paths", "add_kit", "remove_kit", "allow_without_admin"]);
+
   async function call(method, ...args) {
     const bridge = api();
     if (!bridge || typeof bridge[method] !== "function") {
@@ -635,6 +638,7 @@
         renderAll();
       }
       if (result && result.message && result.ok !== false) toast(result.message);
+      if (CHANGES_READINESS.has(method)) loadReadiness();
       return result;
     } catch (err) {
       const message = String(err && err.message ? err.message : err);
@@ -1091,7 +1095,7 @@
           <div class="label-col">
             <div class="label">Benchmarks without administrator rights</div>
             <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-              : allowNotice || "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
+              : allowNotice || "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally.")}</div>
           </div>
           ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
         </div>
@@ -1349,7 +1353,7 @@
     const version = forgeVersion(build);
     return version
       ? `<span class="forge-ver mono">${esc(version)}</span>`
-      : `<span class="forge-muted" title="No release or tag on this repository">—</span>`;
+      : `<span class="forge-muted" title="${forge.details[build.fullName].answered ? "No release or tag on this repository" : "The release or tag could not be read. Refresh asks again."}">—</span>`;
   }
 
   function forgeGpuHtml(build, detail) {
@@ -1419,9 +1423,20 @@
     return `<button class="forge-chip${active ? " on" : ""}" ${attr}="${esc(value)}" aria-pressed="${active ? "true" : "false"}">${esc(label)}</button>`;
   }
 
+  /** Whether a row is in Meridian and installed, from the builds that are there now: forge_row_state of the native
+   *  window. The scan only knows the builds of its time, and one of them can be removed before the next Refresh. */
+  function forgeRowState(build) {
+    const address = (url) => String(url || "").trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+    const cloneUrl = address(build.cloneUrl);
+    const known = new Set(Array.isArray(build.meridianSlugs) ? build.meridianSlugs : []);
+    const cards = ((state && state.builds) || []).filter((card) => card && (known.has(card.slug) || (cloneUrl && address(card.source) === cloneUrl)));
+    return { inMeridian: cards.length > 0, installed: cards.some((card) => card.installed) };
+  }
+
   function forgeActionHtml(build) {
-    if (build.inMeridian) {
-      return `<span class="forge-in-meridian" title="${build.installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
+    const { inMeridian, installed } = forgeRowState(build);
+    if (inMeridian) {
+      return `<span class="forge-in-meridian" title="${installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
     }
     const name = esc(build.fullName);
     const version = forgeVersion(build);
@@ -1438,7 +1453,7 @@
     const detail = forge.details[build.fullName];
     const hue = forgeFamilyHue(build.family);
     const initial = esc(String(build.name || "?").trim().charAt(0).toUpperCase() || "?");
-    const installed = Boolean(build.installed);
+    const { installed } = forgeRowState(build);
     const action = forgeActionHtml(build);
     return `<tr data-forge-full="${esc(build.fullName)}">
       <td><div class="forge-build-cell"><span class="forge-avatar" style="--fa-h:${hue}">${initial}</span><div class="forge-build-text"><div class="forge-build-name">${esc(build.name)}</div><div class="forge-build-full" title="${esc(build.fullName + (build.description ? " · " + build.description : ""))}">${esc(build.fullName)}</div></div></div></td>
@@ -1596,7 +1611,7 @@
       }
       bridge.forge_repo_details(key).then((res) => {
         forge.details[key] = (res && res.ok)
-          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [] }
+          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [], answered: res.answered !== false }
           : { version: "", os: "", gpus: [] };
       }).catch(() => {
         forge.details[key] = { version: "", os: "", gpus: [] };
@@ -1613,7 +1628,7 @@
         if (btn.disabled) return;
         const fullName = btn.dataset.forgeAdd;
         const build = forge.builds.find((item) => item.fullName === fullName);
-        if (!build || !build.cloneUrl || build.inMeridian || forge.adding.has(fullName)) return;
+        if (!build || !build.cloneUrl || forgeRowState(build).inMeridian || forge.adding.has(fullName)) return;
         // Read the rendered tag, not a later background lookup. Latest is explicit.
         const tag = btn.dataset.forgeTag || null;
         forge.adding.add(fullName);
@@ -1621,12 +1636,9 @@
         $$("[data-forge-add]", root).filter((item) => item.dataset.forgeAdd === fullName)
           .forEach((item) => { item.disabled = true; });
         try {
-          const result = await call("add_builds", build.cloneUrl, tag);
-          if (result && result.ok) build.inMeridian = true;
+          await call("add_builds", build.cloneUrl, tag);
         } finally {
           forge.adding.delete(fullName);
-          const currentBuild = forge.builds.find((item) => item.fullName === fullName);
-          if (currentBuild && build.inMeridian) currentBuild.inMeridian = true;
           updateForgeRow(fullName);
         }
       };
@@ -3943,8 +3955,8 @@
     }
     const fieldRows = fields.map((f) => `
       <div class="setting-row path-setting-row">
-        <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
-        <input class="setting-input setting-path-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}" spellcheck="false" autocomplete="off" />
+        <div class="label-col"><div class="label"><label for="setting-${esc(f.key)}">${esc(f.label)}</label></div><div class="desc">${esc(f.desc)}</div></div>
+        <input class="setting-input setting-path-input" id="setting-${esc(f.key)}" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}" spellcheck="false" autocomplete="off" />
       </div>`).join("");
     return `<div class="view settings-view">
       <div class="settings-grid">
@@ -3969,7 +3981,7 @@
               <p class="card-sub">Theme, background and display options.</p>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Theme</div></div>
+              <div class="label-col"><div class="label"><label for="settingsTheme">Theme</label></div></div>
               ${selectHtml("settingsTheme",
                 (state.themes && state.themes.length
                   ? state.themes
@@ -3985,14 +3997,14 @@
               </div>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Dim</div></div>
+              <div class="label-col"><div class="label"><label for="bgDimSlider">Dim</label></div></div>
               <div class="range-control">
                 <input type="range" id="bgDimSlider" min="0.15" max="0.90" step="0.01" value="${Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90}" />
                 <span class="value range-value" id="bgDimValue">${(Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90).toFixed(2)}</span>
               </div>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Backdrop Blur</div></div>
+              <div class="label-col"><div class="label"><label for="bgBlurSlider">Backdrop Blur</label></div></div>
               <div class="range-control">
                 <input type="range" id="bgBlurSlider" min="0" max="24" step="1" value="${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}" />
                 <span class="value range-value" id="bgBlurValue">${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}px</span>
@@ -4338,10 +4350,15 @@
     if (sel && match) sel.value = match.id;
   };
 
-  async function loadPcSpec() {
+  function loadReadiness() {
     if (!isTauri()) return;
     tauriInvoke("capture_readiness").then(info => { capture = info || {}; refreshChecklist(); })
       .catch(() => { capture = { mayRecord: false }; refreshChecklist(); });
+  }
+
+  async function loadPcSpec() {
+    if (!isTauri()) return;
+    loadReadiness();
     try { pcSpec = (await tauriInvoke("pc_spec")) || {}; } catch (_) { return; }
     const strip = $(".hardware-strip");
     if (strip) strip.outerHTML = renderHardwareStrip();

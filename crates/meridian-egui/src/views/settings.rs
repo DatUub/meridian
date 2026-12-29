@@ -11,7 +11,41 @@ use serde_json::{json, Value};
 pub(crate) struct SettingsUi {
     original: Value,
     draft: Value,
-    backdrop: Option<(String, f32, Option<egui::TextureHandle>)>,
+    backdrop: Option<Backdrop>,
+}
+
+/// The background image as the settings want it. A worker reads, scales and blurs it: a large one takes seconds.
+struct Backdrop {
+    path: String,
+    blur: f32,
+    texture: Option<egui::TextureHandle>,
+    loading: Option<std::sync::mpsc::Receiver<Option<egui::ColorImage>>>,
+}
+
+impl Backdrop {
+    fn load(ctx: &egui::Context, path: &str, blur: f32) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (file, ctx) = (path.to_string(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(load_backdrop(&file, blur));
+            ctx.request_repaint();
+        });
+        Self { path: path.into(), blur, texture: None, loading: Some(rx) }
+    }
+
+    fn take_loaded(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.loading else { return; };
+        let image = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            answer => answer.ok().flatten(),
+        };
+        self.loading = None;
+        self.texture = image.map(|image| ctx.load_texture("backdrop", image, egui::TextureOptions::LINEAR));
+    }
+
+    fn failed(&self) -> bool {
+        self.loading.is_none() && self.texture.is_none()
+    }
 }
 
 fn values(settings: &Value) -> Value {
@@ -59,7 +93,7 @@ fn path_field_width(content_width: f32, label_width: f32, browse_width: f32, gap
     (content_width - label_width - browse_width - 2.0 * gap).max(160.0)
 }
 
-fn load_backdrop(ctx: &egui::Context, path: &str, blur: f32) -> Option<egui::TextureHandle> {
+fn load_backdrop(path: &str, blur: f32) -> Option<egui::ColorImage> {
     let source = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -72,11 +106,27 @@ fn load_backdrop(ctx: &egui::Context, path: &str, blur: f32) -> Option<egui::Tex
     }
     let pixels = image.to_rgba8();
     let size = [pixels.width() as usize, pixels.height() as usize];
-    Some(ctx.load_texture(
-        "backdrop",
-        egui::ColorImage::from_rgba_unmultiplied(size, &pixels),
-        egui::TextureOptions::LINEAR,
-    ))
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, &pixels))
+}
+
+#[test]
+fn a_background_is_loaded_beside_the_window() {
+    let ctx = egui::Context::default();
+    let wait = |mut backdrop: Backdrop| {
+        assert!(!backdrop.failed(), "not failed while it loads");
+        for _ in 0..1000 {
+            backdrop.take_loaded(&ctx);
+            if backdrop.loading.is_none() { return backdrop; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no answer");
+    };
+    let file = std::env::temp_dir().join(format!("meridian-backdrop-{}.png", std::process::id()));
+    image::RgbaImage::from_pixel(40, 30, image::Rgba([10, 20, 30, 255])).save(&file).unwrap();
+    let loaded = wait(Backdrop::load(&ctx, file.to_str().unwrap(), 1.0));
+    std::fs::remove_file(&file).unwrap();
+    assert!(!loaded.failed() && loaded.texture.is_some());
+    assert!(wait(Backdrop::load(&ctx, file.to_str().unwrap(), 0.0)).failed());
 }
 
 impl MeridianApp {
@@ -92,10 +142,13 @@ impl MeridianApp {
             .unwrap_or_default()
             .clamp(0., 24.) as f32;
         let cache = &mut self.settings_ui.backdrop;
-        if !matches!(cache,Some((file,b,_)) if file == path && *b == blur) {
-            *cache = Some((path.into(), blur, load_backdrop(ui.ctx(), path, blur)));
+        if !matches!(cache, Some(now) if now.path == path && now.blur == blur) {
+            *cache = Some(Backdrop::load(ui.ctx(), path, blur));
         }
-        if let Some((_, _, Some(tex))) = cache {
+        if let Some(now) = cache {
+            now.take_loaded(ui.ctx());
+        }
+        if let Some(Backdrop { texture: Some(tex), .. }) = cache {
             let rect = ui.max_rect();
             let scale = (rect.size() / tex.size_vec2()).max_elem();
             let size = rect.size() / tex.size_vec2() / scale;
@@ -272,7 +325,7 @@ impl MeridianApp {
                         ui.end_row();
                     }
                 });
-            if matches!(state.backdrop, Some((_, _, None))) {
+            if state.backdrop.as_ref().is_some_and(Backdrop::failed) {
                 widgets::muted(
                     ui,
                     p,

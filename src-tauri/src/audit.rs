@@ -443,7 +443,7 @@ struct Res {
     harmless: [Regex; 4],
     other_counters: [Regex; 4],
     video_texture: Regex,
-    series_s_size: [Regex; 3],
+    series_s_size: [Regex; 4],
     skipped_draws: Regex,
     asked_true: Regex,
     console: Regex,
@@ -541,6 +541,7 @@ impl Res {
                 re(r"(?i)\ba depth target's image[^\n]*?\bextent=(1280x720)\b")?,
                 re(r"(?i)\bmax_render=(1280x720) max_upscale=1920x1080\b")?,
                 re(r"(?i)\bthe title's own (?:FidelityFX )?path\b[^\n]*?\brender=(1280x720) (?:output|upscale)=1920x1080\b")?,
+                re(r"(?i)\bupscaler: the title's own renders (1280x720) for 1920x1080\b")?,
             ],
             skipped_draws: re(r"\bvk lists \([^\n]*?\bdispatches=(\d+) draws=(\d+) skipped=\[([\d, ]*)\]")?,
             asked_true: re(r"(?i)asked\W*true")?,
@@ -2538,6 +2539,7 @@ INFO victory_vk::submit: vk submit split outside release_before (10 s totals) de
             "INFO ReVIve::hooks: upscaler: the title's own FidelityFX path (the Series S's): its own render size, kept render=1280x720 output=1920x1080\n",
             "INFO larp_gpu::fsr: FSR: the title's upscaler context made flags=0x29 max_render=1280x720 max_upscale=1920x1080 headers=\"4.1.1\"\n",
             "INFO larp_gpu::fsr: FSR: the title's own path: its first dispatch (its render size and sharpening, as passed on) sharpen=false render=1280x720 upscale=1920x1080\n",
+            "INFO mothercore::hooks: upscaler: the title's own renders 1280x720 for 1920x1080 (scale 0.667)\n",
         ];
         let fired = |console: &'static str, line: &str| {
             let log = format!("{MEASURED_OK}{line}");
@@ -2549,7 +2551,8 @@ INFO victory_vk::submit: vk submit split outside release_before (10 s totals) de
             assert!(!fired("series-s", line), "{line}");
             assert!(fired("series-x", line), "the Series X renders higher: {line}");
         }
-        for line in ["render size set to 1280x720\n", "INFO a depth target's image (r1w) extent=960x540\n", "video-plane-like texture in a slot size=1280x720 render=1280x720\n"] {
+        for line in ["render size set to 1280x720\n", "INFO mothercore::hooks: upscaler: the title's own renders 1280x720 for 2560x1440 (scale 0.500)\n",
+            "INFO mothercore::hooks: upscaler: the title's own renders 960x540 for 1920x1080 (scale 0.500)\n", "INFO a depth target's image (r1w) extent=960x540\n", "video-plane-like texture in a slot size=1280x720 render=1280x720\n"] {
             assert!(fired("series-s", line), "{line}");
         }
     }

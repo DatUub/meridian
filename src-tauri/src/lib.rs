@@ -2077,6 +2077,19 @@ fn add_log_user_script(account_sid: &str) -> String {
     )
 }
 
+/// The exit code of `ask_windows_script` when its prompt was not accepted.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PROMPT_CANCELLED: i32 = 1223;
+
+/// Runs `script` with administrator rights and ends with its exit code.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ask_windows_script(script: &str) -> String {
+    format!(
+        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+        utf16le_base64(script), PROMPT_CANCELLED
+    )
+}
+
 /// Lets the user's account record frame times without administrator rights. Windows asks once, and the
 /// new right counts from the next sign-in.
 #[tauri::command]
@@ -2090,17 +2103,13 @@ async fn allow_without_admin() -> Value {
         let Some(sid) = current_user_account().and_then(|account| session_user::sid_of(&account)) else {
             return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
         };
-        const CANCELLED: i32 = 1223;
-        let outer = format!(
-            "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
-            utf16le_base64(&add_log_user_script(&sid)), CANCELLED
-        );
+        let outer = ask_windows_script(&add_log_user_script(&sid));
         let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
             Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Meridian can run benchmarks without administrator rights."),
             Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Meridian still asks for administrator rights."),
-            Ok(Some(CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
+            Ok(Some(PROMPT_CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
             _ => (false, "Windows could not add your account to the \"Performance Log Users\" group. Nothing was changed."),
         };
         json!({"ok": ok, "message": message})
@@ -2143,7 +2152,9 @@ fn project_builds(project: &Value) -> Vec<Value> {
         let has_exe = !exe_path.is_empty() && Path::new(exe_path).is_file();
         let final_status = if has_exe { status } else { "NOT_BUILT" };
         let final_class = if has_exe { status_class } else { "not-built" };
-        let source = build_source_in(project, &json!({"slug": slug}), slug, || (root.clone(), work.clone()));
+        // The address of an older queue row stands only in the row.
+        let row = queue.iter().find(|row| row["slug"] == slug).unwrap_or(&Value::Null);
+        let source = build_source_in(project, row, slug, || (root.clone(), work.clone()));
         let unsafe_reason = blocked_build_reason(slug, name, &source);
         let blocked = unsafe_reason.is_some();
         let unsafe_reason_text = unsafe_reason.unwrap_or_default();
@@ -2240,7 +2251,9 @@ fn project_builds(project: &Value) -> Vec<Value> {
                             }
                         }
                         if ready {
-                            let name = info.get("display").and_then(|v| v.as_str()).unwrap_or(&slug);
+                            // Edit build saves a new name in the registry. The build info has the name it was made with.
+                            let name = project["build_registry"][slug.as_str()]["name"].as_str().filter(|name| !name.trim().is_empty())
+                                .or_else(|| info.get("display").and_then(|v| v.as_str())).unwrap_or(&slug);
                             let rev = info.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
                             let has_exe = !exe_path.is_empty() && Path::new(&exe_path).is_file();
                             let heap = resolve_build_config(project, &json!({"slug": slug}), &slug).nvidia_heap_mb;
@@ -4489,6 +4502,14 @@ fn remove_catalog_rows(catalog: &Path, is_it: impl Fn(&str) -> bool) -> bool {
     kept != text && fs::write(catalog, kept).is_ok()
 }
 
+/// Pauses these rows, or resumes them when all of them are paused. Turned over one by one, a mixed selection only
+/// swapped its rows.
+fn pause_or_resume(queue: &mut [Value], ids: &[String]) {
+    let mut chosen: Vec<&mut Value> = queue.iter_mut().filter(|row| row["id"].as_str().is_some_and(|id| ids.iter().any(|one| one == id))).collect();
+    let pause = chosen.iter().any(|row| row["paused"] != true);
+    for row in &mut chosen { row["paused"] = json!(pause); }
+}
+
 #[tauri::command]
 fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
     if ids.is_empty() {
@@ -4499,13 +4520,7 @@ fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
     {
         let idx = active_index(&st);
         if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-            for item in queue.iter_mut() {
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if ids.iter().any(|x| x == id) {
-                    let cur = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-                    item["paused"] = json!(!cur);
-                }
-            }
+            pause_or_resume(queue, &ids);
         }
     }
     write_state(&st)?;
@@ -4825,6 +4840,28 @@ fn set_queue_status(item_id: Option<&str>, status: &str, last_result: &str) {
     if changed {
         let _ = write_state(&st);
     }
+}
+
+/// For the start of a window. A Meridian that was ended during a run left its row on "running" or "building" until the
+/// next run of it. With the lock taken, no other Meridian runs one.
+fn settle_interrupted_rows() {
+    let Ok(Some(_lock)) = run_record::lock_for_app() else { return; };
+    let _change = changing_state();
+    let mut state = read_state();
+    if mark_interrupted(&mut state) { let _ = write_state(&state); }
+}
+
+fn mark_interrupted(state: &mut Value) -> bool {
+    let mut changed = false;
+    for project in state["projects"].as_array_mut().into_iter().flatten() {
+        let Some(queue) = project.get_mut("run_queue").and_then(Value::as_array_mut) else { continue; };
+        for row in queue.iter_mut().filter(|row| matches!(row["status"].as_str(), Some("running" | "building"))) {
+            row["status"] = json!("error");
+            row["last_result"] = json!("Meridian was ended before this was done.");
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn prepare_fail(item_id: Option<&str>, msg: String) -> Result<PreparedRun, String> {
@@ -6607,12 +6644,22 @@ async fn process_zip_markers(sink: &dyn flight_backend::EventSink, record: &RunR
     process_zip_marker(sink, record, kit_root, last).await && all
 }
 
+/// How a kit run ended, for a caller with a queue of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunEnd {
+    /// It is complete and left a results ZIP.
+    Complete,
+    Failed,
+    /// An Abort, the disk or memory guard, or a run that goes on in an elevated window: nothing else may start now.
+    EndsQueue,
+}
+
 /// Runs a prepared build to its end, then the rest of the queue in `queue_mode`. `first_record`: the record of the first
-/// run when the caller has made it. True when the last run is complete and left a results ZIP.
-async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> bool {
+/// run when the caller has made it. Returns how the last run ended.
+async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> RunEnd {
     let mut child = first_child;
     let mut prepared = first_prepared;
-    let mut complete;
+    let mut end;
     loop {
         let record = first_record.take()
             .unwrap_or_else(|| begin_record("kit", &prepared.target_slug, &prepared.name, prepared.console));
@@ -6648,7 +6695,8 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         ) {
             heap_retried = true;
             let initial_exit_code = finished.exit_code;
-            let slug = prepared.item_id.clone().unwrap_or_else(|| prepared.target_slug.clone());
+            // Without the window the build is looked up by its slug only, see `kit_item`.
+            let slug = prepared.item_id.clone().filter(|_| ctx.app.is_some()).unwrap_or_else(|| prepared.target_slug.clone());
             ctx.sink.send("run:log", json!({"stream":"stderr","line": format!(
                 "Build run failed (exit {}); retrying once with a 2048 MB NVIDIA shader heap (initial -NvidiaHeapMb 0).",
                 initial_exit_code
@@ -6740,7 +6788,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "error"
         };
         let kit_reason = finished.kit_reason.clone();
-        complete = final_status == "completed" && had_zip;
+        end = if final_status == "completed" && had_zip { RunEnd::Complete }
+            else if aborted || guard_reason.is_some() || handoff_waiting { RunEnd::EndsQueue }
+            else { RunEnd::Failed };
         match final_status {
             "completed" if !had_zip => record.finish(final_status, "The kit ended without a results ZIP."),
             "completed" | "cancelled" => record.finish(final_status, ""),
@@ -6792,7 +6842,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             }
         }
         ctx.sink.send("run:status", finished_event);
-        if !queue_mode || aborted || guard_reason.is_some() || handoff_waiting {
+        if !queue_mode || end == RunEnd::EndsQueue {
             break;
         }
         let still_queue = ctx.queue_running.lock().ok().map(|g| *g).unwrap_or(false);
@@ -6817,7 +6867,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                 match freecam_run::start_selected_flight(app.clone(), &*state, next_item, true, benchmark_console(project)).await {
                     Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         // The flight continues the queue when it ends.
-                        return complete;
+                        return end;
                     }
                     Ok(started) => {
                         let message = started.get("message").and_then(|v| v.as_str()).unwrap_or("Freecam could not start.").to_string();
@@ -6835,17 +6885,17 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     if let Some(refresh) = stale_setup(&next_prepared, None, true) {
                         let state = app.state::<AppState>();
                         // The queue goes on from the run this Build starts.
-                        if start_setup_refresh(app, &state, &next_prepared, refresh).await.is_some() { return complete; }
+                        if start_setup_refresh(app, &state, &next_prepared, refresh).await.is_some() { return end; }
                     }
                     for note in next_prepared.pre_run_notes.iter() {
                         ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
-                    let spawned = spawn_run_under_lock(&ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
+                    let spawned = spawn_run_under_lock(&ctx.abort_flag, &ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
                     match spawned {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
                         Err(message) => {
                             if let Some(id) = next_prepared.item_id.as_deref() {
-                                set_queue_status(Some(id), "error", &message);
+                                set_queue_status(Some(id), not_started_status(&message), &message);
                             }
                             ctx.sink.send("run:log", json!({"stream":"stderr","line": message}));
                         }
@@ -6873,7 +6923,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     if queue_mode {
         if let Ok(mut q) = ctx.queue_running.lock() { *q = false; }
     }
-    complete
+    end
 }
 
 /// Removes the STOP file an earlier run left in the kit, such as the one the disk guard writes: with it the kit
@@ -6906,18 +6956,36 @@ fn may_start(job_pid: Option<u32>, build_active: bool) -> Result<(), &'static st
     }
 }
 
-/// Spawns a kit run while holding `build_active` through the check, spawn and pid store.
-fn spawn_run_under_lock(build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
+/// The message of a run or a Build that an Abort ended before it started.
+const CANCELLED: &str = "Cancelled.";
+
+/// Starts a program and notes it in `place`, where Abort looks for it. None after an Abort. An Abort sets its flag
+/// before it looks: with the place held it is either seen here, or it finds the program.
+fn spawn_unless_aborted(abort_flag: &Mutex<bool>, place: &Mutex<Option<u32>>, command: &mut tokio::process::Command) -> std::io::Result<Option<tokio::process::Child>> {
+    let mut place = place.lock().unwrap_or_else(|broken| broken.into_inner());
+    if abort_flag.lock().map(|flag| *flag).unwrap_or(false) { return Ok(None); }
+    let child = command.spawn()?;
+    *place = child.id();
+    Ok(Some(child))
+}
+
+/// Spawns a kit run while holding `build_active` through the check, spawn and pid store. `CANCELLED` after an Abort:
+/// getting a run ready takes seconds, and an Abort on the way finds no program that it could end.
+fn spawn_run_under_lock(abort_flag: &Mutex<bool>, build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
     let active = build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
     let running = job_pid.lock().ok().and_then(|pid| *pid);
     may_start(running, *active).map_err(|message| message.to_string())?;
-    let child = command.spawn().map_err(|err| format!("Failed to start run: {}", err))?;
-    if let Ok(mut guard) = job_pid.lock() { *guard = child.id(); }
-    Ok(child)
+    spawn_unless_aborted(abort_flag, job_pid, command).map_err(|err| format!("Failed to start run: {}", err))?
+        .ok_or_else(|| CANCELLED.to_string())
+}
+
+/// What the queue says of an item that did not start.
+fn not_started_status(message: &str) -> &'static str {
+    if message == CANCELLED { "cancelled" } else { "error" }
 }
 
 async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
-    spawn_run_inner(app, state, slug, queue_mode, true).await
+    spawn_run_inner(app, state, slug, queue_mode, true, true).await
 }
 
 /// Starts the run once Build has refreshed a stale setup. Boxed so the run and build
@@ -6926,7 +6994,7 @@ fn spawn_run_after_build(app: AppHandle, slug: Option<String>, queue_mode: bool)
     -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         let state = app.state::<AppState>();
-        let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false).await;
+        let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false, false).await;
     })
 }
 
@@ -6945,7 +7013,7 @@ fn spawn_run_queue_after_flight(app: AppHandle)
             };
             let Ok(item) = next else { break };
             if !tried.insert(item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string()) { break; }
-            let started = spawn_run_inner(app.clone(), &state, None, true, true).await;
+            let started = spawn_run_inner(app.clone(), &state, None, true, true, false).await;
             if started.is_ok_and(|answer| answer.get("ok").and_then(|v| v.as_bool()) == Some(true)) { return; }
         }
         if let Ok(mut q) = state.queue_running.lock() { *q = false; };
@@ -6965,15 +7033,19 @@ async fn start_setup_refresh(app: &AppHandle, state: &State<'_, AppState>, prepa
         if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
         return Some(json!({"ok": true, "message": format!("Updating the setup of {} first; the run starts after it.", prepared.name)}));
     }
-    let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
-        "Could not update the setup ({}). Running with the setup it has.",
-        result.get("message").and_then(|v| v.as_str()).unwrap_or("Build did not start"))}));
+    // After an Abort the caller does not start the run either.
+    let message = result.get("message").and_then(|v| v.as_str()).unwrap_or("Build did not start");
+    if message != CANCELLED {
+        let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
+            "Could not update the setup ({}). Running with the setup it has.", message)}));
+    }
     None
 }
 
 /// `refresh_setup`: see `start_setup_refresh`. False for the run that follows such a Build, so a
-/// build never refreshes twice.
-async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool) -> Result<Value, String> {
+/// build never refreshes twice. `by_user`: false for a run that goes on from a Build or a flight. An Abort of that
+/// is meant for this run too, so only a run that the user starts forgets the Abort of before.
+async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool, by_user: bool) -> Result<Value, String> {
     let early_pid = state.job_pid.lock().ok().and_then(|pid| *pid);
     let early_active = state.build_active.lock().map(|active| *active).unwrap_or(false);
     if let Err(message) = may_start(early_pid, early_active) {
@@ -6987,6 +7059,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
             return Ok(json!({"ok": false, "message": message}));
         }
     };
+    if by_user { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let st = read_state();
     let selected = {
         let project = active_project(&st);
@@ -7003,7 +7076,6 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     };
     if kit == "freecam" {
         if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
-        if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
         let console = benchmark_console(active_project(&st));
         match freecam_run::start_selected_flight(app.clone(), &*state, item, queue_mode, console).await {
             Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
@@ -7040,7 +7112,6 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         return Ok(json!({"ok": false, "message": problem}));
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
-    if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
     let mut prepared = match prepare_run_for(slug.clone(), queue_mode) {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -7068,11 +7139,11 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     for note in prepared.pre_run_notes.iter() {
         let _ = app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
     }
-    let child = match spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command) {
+    let child = match spawn_run_under_lock(&state.abort_flag, &state.build_active, &state.job_pid, &mut prepared.command) {
         Ok(child) => child,
         Err(message) => {
             if let Some(id) = prepared.item_id.as_deref() {
-                set_queue_status(Some(id), "error", &message);
+                set_queue_status(Some(id), not_started_status(&message), &message);
             }
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
             let _ = app.emit("run:log", json!({"stream":"stderr","line": message}));
@@ -7163,9 +7234,9 @@ fn unbuilt_queue_slugs(project: &Value) -> Vec<String> {
     let mut slugs: Vec<String> = Vec::new();
     for item in project["run_queue"].as_array().into_iter().flatten() {
         let slug = item["slug"].as_str().unwrap_or("").trim();
-        let source = item["source"].as_str().unwrap_or("").trim();
-        if item["paused"] == true || slug.is_empty() || source.is_empty() { continue; }
-        if resolve_executable_path(project, item, slug).is_empty() && !slugs.iter().any(|known| known.eq_ignore_ascii_case(slug)) {
+        if item["paused"] == true || slug.is_empty() || slugs.iter().any(|known| known.eq_ignore_ascii_case(slug)) { continue; }
+        // The Queue button of an installed build writes no address into the item.
+        if resolve_executable_path(project, item, slug).is_empty() && !build_source_for(project, item, slug).trim().is_empty() {
             slugs.push(slug.to_string());
         }
     }
@@ -7505,6 +7576,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         Ok(held) => held,
         Err(message) => return Ok(json!({"ok": false, "message": message})),
     };
+    // Only a Build that the user starts forgets the Abort of before. The others belong to a run or a queue, and an
+    // Abort of that is meant for them too.
+    if completion.is_none() && refresh.is_none() { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -7637,23 +7711,20 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         let cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
         (cmd, script_path, stage_cleanup, queue_path, setup_cwd, ref_text)
     };
-    // An Abort on the way here found no Build that it could end.
-    let cancelled = completion.is_some() && state.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
-    let child = match if cancelled { Err(std::io::Error::other("cancelled")) } else { cmd.spawn() } {
-        Ok(child) => child,
-        Err(err) => {
+    let child = match spawn_unless_aborted(&state.abort_flag, &state.build_pid, &mut cmd) {
+        Ok(Some(child)) => child,
+        failed => {
             let _ = fs::remove_file(&script_path);
             if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-            return Ok(json!({"ok": false, "message": format!("Could not start build worker: {}", err)}));
+            let message = match failed { Err(err) => format!("Could not start build worker: {}", err), _ => CANCELLED.to_string() };
+            return Ok(json!({"ok": false, "message": message}));
         }
     };
-    if completion.is_none() { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let build_pid = state.build_pid.clone();
     let abort_flag = state.abort_flag.clone();
     let job_status = state.job_status.clone();
     let started_at = state.started_at.clone();
     let pid = child.id();
-    if let Ok(mut guard) = build_pid.lock() { *guard = pid; }
     if let Ok(mut started) = started_at.lock() { *started = Some(Instant::now()); }
     if let Ok(mut status) = job_status.lock() {
         *status = json!({
@@ -7692,11 +7763,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 app_task.send("run:log", json!({"stream":"stderr","line":note}));
                 let _ = fs::remove_file(&queue_path_task);
                 let mut again = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, variable);
-                match again.spawn() {
-                    Ok(child) => {
-                        if let Ok(mut guard) = build_pid.lock() { *guard = child.id(); }
-                        code = monitor_setup_child(app_task.clone(), child).await.0;
-                    }
+                match spawn_unless_aborted(&abort_flag, &build_pid, &mut again) {
+                    Ok(Some(child)) => code = monitor_setup_child(app_task.clone(), child).await.0,
+                    Ok(None) => {}
                     Err(err) => {
                         app_task.send("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
                     }
@@ -8006,6 +8075,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
+            settle_interrupted_rows();
             let _ = seed_theme_files(&themes_dir());
             let themes = load_themes();
             if let Some(color) = startup_window_color(&read_state(), &themes) {
@@ -8515,6 +8585,25 @@ mod tests {
         let project = json!({"root": kit.to_string_lossy(), "build_dir": ""});
         assert_eq!(resolve_executable_path(&project, &json!({}), "a"), work.join("a-run").join("a.exe").to_string_lossy());
         assert!(project_builds(&project).iter().any(|card| card["slug"] == "a" && card["installed"] == true));
+    }
+
+    /// Import Local also puts the build into the queue. It was "Queued" and not installed from then on: the Freecam
+    /// page did not offer it, and the Builds page showed Build in place of Run.
+    #[test]
+    fn an_imported_program_can_run_while_it_is_in_the_queue() {
+        let tmp = TestDir::new("imported-queued");
+        let exe = tmp.path().join("mine.exe");
+        fs::write(&exe, "x").unwrap();
+        let mut project = json!({"root": tmp.path().join("kit"), "build_dir": tmp.path().join("work"),
+            "local_builds": [{"slug": "mine-1", "name": "mine", "exe": exe, "version": "local"}]});
+        project["run_queue"] = json!([new_queue_item(&project, "mine-1", "mine", "local", KIT_KEY, "", &exe.to_string_lossy()),
+            new_queue_item(&project, "other", "Other", "v1", KIT_KEY, "", &exe.to_string_lossy()),
+            new_queue_item(&project, "gone", "Gone", "v1", KIT_KEY, "", &tmp.path().join("gone.exe").to_string_lossy())]);
+        project["run_queue"][1]["source"] = json!("https://example.org/other.git");
+        let cards = project_builds(&project);
+        assert_eq!(cards.iter().map(|card| card["source"].as_str().unwrap()).collect::<Vec<_>>(), ["", "https://example.org/other.git", ""]);
+        let seen: Vec<Value> = cards.iter().map(|card| json!([card["slug"], card["status"], card["installed"], card["local"], card["queued"]])).collect();
+        assert_eq!(seen, [json!(["mine-1", "LOCAL", true, true, true]), json!(["other", "LOCAL", true, true, true]), json!(["gone", "NOT_BUILT", false, false, true])]);
     }
 
     #[test]
@@ -9257,6 +9346,32 @@ mod tests {
             let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets").join(bundled);
             assert!(game_path_problem("", &kit).is_some(), "{bundled}");
         }
+    }
+
+    /// Both scripts of "Allow without admin", with stand-ins for the two commands that would change something. The
+    /// account in it does not exist, so nothing could be added even without them.
+    #[cfg(windows)]
+    #[test]
+    fn allow_without_admin_adds_only_that_account_and_tells_what_windows_did() {
+        const NOBODY: &str = "S-1-5-21-0-0-0-1";
+        let run = |stand_in: &str, script: &str| {
+            let out = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+                .arg(format!("{stand_in}; {script}")).stdin(std::process::Stdio::null()).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let add = add_log_user_script(NOBODY);
+        let adding = |then: &str| run(&format!("function Add-LocalGroupMember {{ [CmdletBinding()] param($SID, $Member) [Console]::Out.Write(\"$SID $Member\"); {then} }}"), &add);
+        let named = format!("{} {NOBODY}", session_user::LOG_USERS_SID);
+        assert_eq!(adding(""), (Some(0), named.clone()));
+        assert_eq!(adding("Write-Error 'there' -ErrorId 'MemberExists'"), (Some(10), named.clone()));
+        assert_eq!(adding("Write-Error 'no' -ErrorId 'AccessDenied'"), (Some(3), named));
+        let ask = ask_windows_script(&add);
+        let asking = |then: &str| run(&format!("function Start-Process {{ [CmdletBinding()] param($FilePath, $Verb, [switch]$Wait, [switch]$PassThru, $WindowStyle, $ArgumentList) [Console]::Out.Write(\"$FilePath $Verb $Wait \" + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))); {then} }}"), &ask);
+        let asked = format!("powershell RunAs True {add}");
+        for code in [0, 3, 10] {
+            assert_eq!(asking(&format!("[pscustomobject]@{{ ExitCode = {code} }}")), (Some(code), asked.clone()));
+        }
+        assert_eq!(asking("throw 'The operation was canceled by the user.'"), (Some(PROMPT_CANCELLED), asked));
     }
 
     #[test]
@@ -11100,6 +11215,46 @@ exit 0
     }
 
     #[test]
+    fn nothing_starts_after_an_abort_and_what_starts_is_where_abort_looks() {
+        let (aborted, active, place) = (Mutex::new(true), Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
+        let mut command = if cfg!(windows) { tokio::process::Command::new("cmd") } else { tokio::process::Command::new("true") };
+        if cfg!(windows) { command.args(["/C", "exit"]); }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // The Abort came while the run was made ready.
+            let refused = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap_err();
+            assert_eq!((refused.as_str(), not_started_status(&refused)), (CANCELLED, "cancelled"));
+            assert_eq!(*place.lock().unwrap(), None);
+            *aborted.lock().unwrap() = false;
+            let mut child = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap();
+            assert!(child.id().is_some() && *place.lock().unwrap() == child.id());
+            let second = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap_err();
+            assert_eq!(not_started_status(&second), "error");
+            child.wait().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_row_that_meridian_did_not_finish_says_so_at_the_next_start() {
+        let row = |id: &str, status: &str| json!({"id": id, "status": status, "last_result": "before"});
+        let mut state = json!({"projects": [{"run_queue": [row("a", "running"), row("b", "completed"), row("c", "waiting")]}, {"name": "empty"}, {"run_queue": [row("d", "building")]}]});
+        assert!(mark_interrupted(&mut state));
+        let seen = |project: usize, at: usize| { let row = &state["projects"][project]["run_queue"][at]; (row["status"].as_str().unwrap(), row["last_result"] == "before") };
+        assert_eq!([seen(0, 0), seen(0, 1), seen(0, 2), seen(2, 0)], [("error", false), ("completed", true), ("waiting", true), ("error", false)]);
+        assert!(state["projects"][1].get("run_queue").is_none());
+        assert!(!mark_interrupted(&mut state));
+    }
+
+    #[test]
+    fn pausing_a_mixed_selection_pauses_all_of_it_first() {
+        let mut queue = vec![json!({"id": "a", "paused": true}), json!({"id": "b"}), json!({"id": "other"})];
+        let states = |queue: &[Value]| queue.iter().map(|row| row["paused"].as_bool()).collect::<Vec<_>>();
+        pause_or_resume(&mut queue, &["a".into(), "b".into()]);
+        assert_eq!(states(&queue), [Some(true), Some(true), None]);
+        pause_or_resume(&mut queue, &["a".into(), "b".into()]);
+        assert_eq!(states(&queue), [Some(false), Some(false), None]);
+    }
+
+    #[test]
     fn a_queue_builds_each_unbuilt_item_once_before_it_runs() {
         let tmp = TestDir::new("unbuilt-queue");
         let exe = tmp.path().join("done.exe");
@@ -11110,9 +11265,10 @@ exit 0
             {"slug": "alpha", "source": "https://example.org/alpha.git"},
             {"slug": "waits", "source": "https://example.org/waits.git", "paused": true},
             {"slug": "local", "source": ""},
+            {"slug": "gone", "source": ""},
             {"slug": "done", "source": "https://example.org/done.git", "exe_path": exe},
-        ]});
-        assert_eq!(unbuilt_queue_slugs(&project), ["beta", "alpha"]);
+        ], "build_registry": {"gone": {"source": "https://example.org/gone.git"}}});
+        assert_eq!(unbuilt_queue_slugs(&project), ["beta", "alpha", "gone"]);
         assert!(unbuilt_queue_slugs(&json!({})).is_empty());
     }
 

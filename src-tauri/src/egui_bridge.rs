@@ -13,8 +13,40 @@ fn snapshot_with_status(status: &str) -> Value {
     let project = active_project(&state);
     let mut data = full_state(project, &state, live_snapshot(), status);
     data["freecam"] = freecam_run::freecam_state_sync();
-    data["pcSpec"] = pc_info::pc_spec_sync();
+    data["pcSpec"] = pc_spec(true).unwrap_or_else(|| json!({"pending": true}));
+    if let Some(message) = state.get(LOAD_ERROR) { data[LOAD_ERROR] = message.clone(); }
     data
+}
+
+/// This PC, once Windows has said what it is. That takes some seconds the first time, so a worker asks for it.
+/// `ask`: start it when there is no answer yet. One that failed is asked for again with the next snapshot.
+fn pc_spec(ask: bool) -> Option<Value> {
+    enum Spec { Unknown, Asked, Known(Value) }
+    static SPEC: Mutex<Spec> = Mutex::new(Spec::Unknown);
+    let hold = || SPEC.lock().unwrap_or_else(|broken| broken.into_inner());
+    let mut spec = hold();
+    match &*spec {
+        Spec::Known(known) => {
+            let known = known.clone();
+            // Nothing in it: shown as it is, and asked for again.
+            if ask && known.as_object().is_none_or(|known| known.is_empty()) { *spec = Spec::Unknown; }
+            Some(known)
+        }
+        Spec::Unknown if ask => {
+            *spec = Spec::Asked;
+            std::thread::spawn(move || {
+                let known = std::panic::catch_unwind(pc_info::pc_spec_sync).unwrap_or_else(|_| json!({}));
+                *hold() = Spec::Known(known);
+            });
+            None
+        }
+        _ => None,
+    }
+}
+
+/// For the tick of a window whose snapshot came before the answer.
+pub fn pc_spec_when_known() -> Option<Value> {
+    pc_spec(false)
 }
 
 /// Read only the active record on each tick, without rebuilding history or probing hardware.
@@ -31,6 +63,11 @@ pub fn live_snapshot() -> Value {
         live["line"] = builds::builds_build_status()["line"].clone();
     }
     live
+}
+
+/// To be called once, before the first snapshot of a window.
+pub fn settle_rows_at_start() {
+    settle_interrupted_rows();
 }
 
 /// Everything the egui views read: project, builds, queue, results, freecam history,
@@ -111,9 +148,8 @@ pub fn queue_action(action: &str, ids: &[String]) -> Result<Value, String> {
         "down" => {
             reorder_queue(ids.to_vec(), 1)?;
         }
-        "pause" => {
-            pause_resume_queue(ids.to_vec())?;
-        }
+        "pause" => set_queue_paused(ids, true)?,
+        "resume" => set_queue_paused(ids, false)?,
         "remove" => {
             for id in ids {
                 remove_queue_item(id.clone())?;
@@ -122,6 +158,42 @@ pub fn queue_action(action: &str, ids: &[String]) -> Result<Value, String> {
         other => return Err(format!("Unknown queue action: {other}")),
     }
     Ok(snapshot())
+}
+
+fn set_queue_paused(ids: &[String], paused: bool) -> Result<(), String> {
+    let _change = changing_state();
+    let mut state = read_state();
+    let index = active_index(&state);
+    mark_paused(&mut state["projects"][index], ids, paused);
+    write_state(&state)
+}
+
+/// Gives these rows the wanted state. Turned over one by one, a mixed selection only swapped its rows.
+fn mark_paused(project: &mut Value, ids: &[String], paused: bool) {
+    for row in project["run_queue"].as_array_mut().into_iter().flatten() {
+        if row["id"].as_str().is_some_and(|id| ids.iter().any(|chosen| chosen == id)) {
+            row["paused"] = json!(paused);
+        }
+    }
+}
+
+#[test]
+fn pausing_a_mixed_selection_gives_all_its_rows_the_same_state() {
+    let mut project = json!({"run_queue": [{"id": "a", "paused": true}, {"id": "b", "paused": false}, {"id": "c"}, {"id": "other"}]});
+    let chosen = ["a".to_string(), "b".to_string(), "c".to_string()];
+    let states = |project: &Value| project["run_queue"].as_array().unwrap().iter().map(|row| row["paused"].as_bool()).collect::<Vec<_>>();
+    mark_paused(&mut project, &chosen, true);
+    assert_eq!(states(&project), [Some(true), Some(true), Some(true), None]);
+    mark_paused(&mut project, &chosen, false);
+    assert_eq!(states(&project), [Some(false), Some(false), Some(false), None]);
+}
+
+/// Lets the user's Windows account record frame times without administrator rights. It returns when the prompt of
+/// Windows is answered, so a worker calls it.
+pub fn allow_recording() -> Result<String, String> {
+    let answer = tauri::async_runtime::block_on(allow_without_admin());
+    let message = answer["message"].as_str().unwrap_or_default().to_string();
+    if answer["ok"] == true { Ok(message) } else { Err(message) }
 }
 
 /// Moves one queue row to its new index after a drag-to-reorder drop.
@@ -215,7 +287,8 @@ mod tests {
     }
 }
 
-/// Keep the stable slug for history and change all references to the executable together.
+/// Keep the stable slug for history and change all references to the executable together. Only another program for a
+/// repository's build gets a slug of its own; `edited` in the answer is the slug that has the changes.
 pub fn edit_build(slug: &str, name: &str, exe: &str) -> Result<Value, String> {
     if flights::queue_active() {
         return Err("Wait for the queue to finish.".into());
@@ -224,14 +297,16 @@ pub fn edit_build(slug: &str, name: &str, exe: &str) -> Result<Value, String> {
     let change = changing_state();
     let mut state = read_state();
     let idx = active_index(&state);
-    edit_build_in(&mut state["projects"][idx], slug, name.trim(), exe.trim())?;
+    let edited = edit_build_in(&mut state["projects"][idx], slug, name.trim(), exe.trim())?;
     write_state(&state)?;
     drop(change);
     drop(_guard);
-    Ok(snapshot())
+    let mut data = snapshot();
+    data["edited"] = json!(edited);
+    Ok(data)
 }
 
-fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Result<(), String> {
+fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Result<String, String> {
     if slug.is_empty() || name.is_empty() {
         return Err("A build name is required.".into());
     }
@@ -252,6 +327,14 @@ fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Resu
     if exe.is_empty() && card["path"] != "not built yet" {
         return Err("Choose a replacement executable.".into());
     }
+    // The card does not know an address that only its queue row has. A local build can have a word there, not an address.
+    let row = project["run_queue"].as_array().into_iter().flatten().find(|row| row["slug"] == slug).cloned()
+        .unwrap_or_else(|| json!({"slug": slug}));
+    let source = build_source_for(project, &row, slug);
+    let from_repository = source.contains("://") || source.trim_start().starts_with("git@");
+    if from_repository && !exe.is_empty() && Path::new(card["path"].as_str().unwrap_or_default()) != file {
+        return use_another_program(project, &card, &source, name, file);
+    }
     for item in project["run_queue"]
         .as_array_mut()
         .into_iter()
@@ -262,6 +345,20 @@ fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Resu
         if !exe.is_empty() && card["path"] != exe {
             item["exe_path"] = json!(exe);
         }
+    }
+    if from_repository {
+        // Only the shown name is new. An entry in `local_builds` pinned the build to the version it has today.
+        for local in project["local_builds"].as_array_mut().into_iter().flatten().filter(|local| local["slug"] == slug) {
+            local["name"] = json!(name);
+        }
+        if !project["build_registry"].is_object() {
+            project["build_registry"] = json!({});
+        }
+        if !project["build_registry"][slug].is_object() {
+            project["build_registry"][slug] = json!({"slug": slug});
+        }
+        project["build_registry"][slug]["name"] = json!(name);
+        return Ok(slug.to_string());
     }
     if project["build_registry"][slug].is_object() {
         project["build_registry"][slug]["name"] = json!(name);
@@ -275,7 +372,7 @@ fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Resu
             .iter()
             .position(|l| l["slug"] == slug)
             .unwrap_or_else(|| {
-                locals.push(json!({"slug":slug, "version":card["revision"]}));
+                locals.push(json!({"slug":slug, "version":"local"}));
                 locals.len() - 1
             });
         let local = &mut locals[index];
@@ -284,7 +381,113 @@ fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Resu
         local["root"] = json!(file.parent());
         local["sha256"] = json!(sha256_file(file));
     }
-    Ok(())
+    Ok(slug.to_string())
+}
+
+/// Flies another program in place of a repository's build. Version, commit and source are found by the slug, and they
+/// say nothing of this program, so it becomes a local build with its own slug, as an imported one is. The queue rows
+/// keep their ids and go over to it. The repository's build, at `source`, stays in the list.
+fn use_another_program(project: &mut Value, card: &Value, source: &str, name: &str, exe: &Path) -> Result<String, String> {
+    let digest = sha256_file(exe);
+    if digest.is_empty() {
+        return Err(format!("Meridian could not read {}, so the build was not changed.", display_path(exe)));
+    }
+    let own = card["slug"].as_str().unwrap_or_default();
+    let slug = format!("{own}-{}", &digest[..digest.len().min(6)]);
+    let row = project["run_queue"].as_array().into_iter().flatten().find(|row| row["slug"] == own).cloned();
+    if let Some(row) = row.filter(|_| project["build_registry"][own]["source"].as_str().is_none_or(|source| source.trim().is_empty())) {
+        // Only its rows knew the address.
+        remember_added_build(project, own, card["name"].as_str().unwrap_or(own), source, row["revision"].as_str().unwrap_or("latest"));
+    }
+    if !project["local_builds"].is_array() {
+        project["local_builds"] = json!([]);
+    }
+    let locals = project["local_builds"].as_array_mut().unwrap();
+    locals.retain(|local| local["slug"] != slug.as_str());
+    locals.push(json!({
+        "slug": slug,
+        "name": name,
+        "exe": exe,
+        "root": exe.parent(),
+        "version": "local",
+        "sha256": digest,
+        "nvidia_heap_mb": card["nvidia_heap_mb"],
+    }));
+    for row in project["run_queue"].as_array_mut().into_iter().flatten().filter(|row| row["slug"] == own) {
+        row["slug"] = json!(slug);
+        row["name"] = json!(name);
+        row["revision"] = json!("local");
+        row["source"] = json!("");
+        row["exe_path"] = json!(exe);
+    }
+    Ok(slug)
+}
+
+#[test]
+fn renaming_a_repository_build_changes_only_its_name() {
+    let dir = build_repairs::ScratchFolder::new("rename-build").unwrap();
+    let exe = dir.0.join("demo.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    let row = json!({"id": "keep", "slug": "demo", "name": "Old", "revision": "latest", "source": "https://example.org/demo.git", "exe_path": exe});
+    let mut project = json!({"build_dir": dir.0, "run_queue": [row]});
+    assert_eq!(edit_build_in(&mut project, "demo", "New", exe.to_str().unwrap()).unwrap(), "demo");
+    let mut renamed = row.clone();
+    renamed["name"] = json!("New");
+    assert_eq!(project["run_queue"], json!([renamed]));
+    assert!(project["local_builds"].is_null(), "no entry that pins a version");
+    assert_eq!(project["build_registry"]["demo"], json!({"slug": "demo", "name": "New"}));
+}
+
+#[test]
+fn another_program_does_not_carry_the_version_of_the_repository() {
+    let dir = build_repairs::ScratchFolder::new("other-program").unwrap();
+    let exe = dir.0.join("mine.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    fs::create_dir_all(dir.0.join("build-info")).unwrap();
+    fs::write(dir.0.join("build-info/demo.json"), r#"{"ready":true,"display":"Demo","version":"v2","commit":"abc1234","source":"https://example.org/demo.git"}"#).unwrap();
+    let mut project = json!({"build_dir": dir.0, "run_queue": [
+        {"id": "keep", "slug": "demo", "name": "Demo", "revision": "v2", "source": "https://example.org/demo.git"},
+        {"id": "other", "slug": "other", "name": "Other"}]});
+    let slug = edit_build_in(&mut project, "demo", "Mine", exe.to_str().unwrap()).unwrap();
+    assert!(slug.starts_with("demo-"), "{slug}");
+    let row = &project["run_queue"][0];
+    assert_eq!((&row["id"], &row["slug"], &row["revision"], &row["exe_path"]), (&json!("keep"), &json!(slug), &json!("local"), &json!(exe)));
+    assert_eq!(project["run_queue"][1]["slug"], "other");
+    let info = flight_zip::build_info_for(&project, &slug, "Mine");
+    assert_eq!((&info["version"], &info["source"]), (&json!("local"), &json!("")));
+    assert_eq!(info["commit"], json!(sha256_file(&exe)));
+    let names = |project: &Value| ["demo", slug.as_str()].map(|slug| project_builds(project).iter().find(|card| card["slug"] == slug).unwrap()["name"].clone());
+    assert_eq!(names(&project), ["Demo", "Mine"]);
+    // Not in the queue any more, the build of the repository has its name from the Build's record until it gets another.
+    edit_build_in(&mut project, "demo", "Demo 2", "").unwrap();
+    assert_eq!(names(&project), ["Demo 2", "Mine"]);
+}
+
+#[test]
+fn a_repository_that_only_the_queue_knew_stays_in_the_list() {
+    let dir = build_repairs::ScratchFolder::new("row-address").unwrap();
+    let exe = dir.0.join("mine.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    let mut project = json!({"build_dir": dir.0, "run_queue": [{"id": "keep", "slug": "demo", "name": "Demo", "revision": "v2", "source": "https://example.org/demo.git"}]});
+    let slug = edit_build_in(&mut project, "demo", "Mine", exe.to_str().unwrap()).unwrap();
+    assert_ne!(slug, "demo");
+    assert_eq!(project["build_registry"]["demo"], json!({"slug": "demo", "name": "Demo", "source": "https://example.org/demo.git", "revision": "v2"}));
+}
+
+#[test]
+fn an_imported_build_keeps_its_slug_with_another_program() {
+    let dir = build_repairs::ScratchFolder::new("imported-build").unwrap();
+    let exe = dir.0.join("mine.exe");
+    fs::write(&exe, b"MZ").unwrap();
+    for source in ["", "LOCAL"] {
+        let mut project = json!({"build_dir": dir.0,
+            "run_queue": [{"id": "keep", "slug": "mine-1", "name": "Mine", "revision": "local", "source": source}],
+            "local_builds": [{"slug": "mine-1", "name": "Mine", "exe": "gone.exe", "version": "local"}]});
+        assert_eq!(edit_build_in(&mut project, "mine-1", "Mine 2", exe.to_str().unwrap()).unwrap(), "mine-1");
+        let local = &project["local_builds"][0];
+        assert_eq!((&local["name"], &local["exe"], &local["version"]), (&json!("Mine 2"), &json!(exe), &json!("local")));
+        assert_eq!(project["run_queue"][0]["exe_path"], json!(exe));
+    }
 }
 
 #[test]

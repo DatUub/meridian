@@ -450,6 +450,10 @@ fn the_event_log_can_be_asked() {
 /// starve each other below 50 % of logical processors.
 static COMPILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// The dummy asks for 65 % of the processors and gets less when other programs
+/// are busy too.
+const BUSY_PC: f64 = 0.15;
+
 #[test]
 fn compiling_shaders_longer_than_the_first_limit_still_reaches_the_world() {
     let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -457,6 +461,7 @@ fn compiling_shaders_longer_than_the_first_limit_still_reaches_the_world() {
     t.times.world_limit_s = 1.8;
     t.times.world_hard_limit_s = 25.0;
     t.times.compile_window_s = 0.3;
+    t.times.compile_share = BUSY_PC;
     t.times.compile_report_s = 0.6;
     let f = t.fly();
     f.ends(0, Status::Ok, "");
@@ -471,6 +476,47 @@ fn compiling_shaders_longer_than_the_first_limit_still_reaches_the_world() {
         "progress: {:?}",
         f.progress
     );
+}
+
+/// A build that holds the title until its pipelines are made can need little of
+/// the processor for it. Only its count tells, and the keys go on.
+#[test]
+fn pipelines_that_get_fewer_are_waited_for_and_a_count_that_stands_still_is_not() {
+    let mut t = Test::new("held-ok", &["held=3200", "enter=2"]);
+    t.times.world_limit_s = 1.8;
+    t.times.world_hard_limit_s = 25.0;
+    let f = t.fly();
+    f.ends(0, Status::Ok, "");
+    f.all_given_back();
+    let told = |p: &Value| p["text"].as_str().is_some_and(|s| s.contains("compiling shaders"));
+    assert!(f.progress.iter().any(|p| p["phase"] == "loading" && told(p)), "{:?}", f.progress);
+    // The count falls until 3.2 s; the keys do not wait for that.
+    let pressed = f.notes.lines().find(|line| line.contains("Enter pressed (1)")).unwrap();
+    let at: f64 = pressed.trim_start_matches('[').split_whitespace().next().unwrap().parse().unwrap();
+    assert!(at < 2.5, "{pressed}");
+
+    let mut t = Test::new("held-stuck", &["held=20000", "stuck=1"]);
+    t.times.world_limit_s = 1.8;
+    t.times.world_hard_limit_s = 25.0;
+    let f = t.fly();
+    f.ends(1, Status::Failed, "of non-compiling time; still missing: a player");
+    f.ends(1, Status::Failed, "the build still has 5000 pipelines to make");
+}
+
+/// A game that hangs after it has compiled does not look as if it still did.
+#[test]
+fn the_end_of_compiling_is_told_too() {
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = Test::new("compile-then-hang", &["busy=1500", "enter=99"]);
+    t.times.world_limit_s = 1.8;
+    t.times.world_hard_limit_s = 25.0;
+    t.times.compile_window_s = 0.3;
+    t.times.compile_share = BUSY_PC;
+    let f = t.fly();
+    f.ends(1, Status::Failed, "of non-compiling time");
+    let texts: Vec<_> = f.progress.iter().filter_map(|p| p["text"].as_str()).collect();
+    let last = texts.iter().rposition(|text| text.starts_with("compiling shaders")).unwrap();
+    assert_eq!(texts[last + 1], "waiting for the game world", "{texts:?}");
 }
 
 #[test]
@@ -490,6 +536,7 @@ fn compiling_past_the_hard_limit_fails_with_the_total_limit() {
     t.times.world_limit_s = 1.8;
     t.times.world_hard_limit_s = 2.6;
     t.times.compile_window_s = 0.3;
+    t.times.compile_share = BUSY_PC;
     let f = t.fly();
     f.ends(1, Status::Failed, "total limit");
     assert_eq!(f.report.game_exit_code, Some(0));
@@ -502,6 +549,7 @@ fn stop_while_compiling_shaders_ends_at_once() {
     t.times.world_limit_s = 1.8;
     t.times.world_hard_limit_s = 20.0;
     t.times.compile_window_s = 0.3;
+    t.times.compile_share = BUSY_PC;
     t.times.compile_report_s = 0.5;
     let from = Instant::now();
     let f = std::thread::scope(|s| {

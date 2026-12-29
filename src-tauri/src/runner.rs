@@ -202,6 +202,8 @@ impl FlightBackend for Runner {
         let said: Value = serde_json::from_str(line.trim()).ok()?;
         let phase = match said["phase"].as_str()? {
             "starting" => "Starting",
+            // This can take many minutes, so it is told apart from a game that hangs.
+            "loading" if said["text"].as_str().is_some_and(|text| text.starts_with("compiling shaders")) => "Compiling shaders",
             "loading" => "Loading",
             "moving" => "Loading the start of the route",
             "route" => "Flying",
@@ -396,6 +398,8 @@ mod tests {
         let read = |line: &str| runner().progress(line).map(|p| (p.phase, p.fraction));
         assert_eq!(read(r#"{"phase":"route","progress":0.5,"text":""}"#), Some(("Flying".into(), 0.5)));
         assert_eq!(read(r#"{"phase":"done","progress":0.0}"#), Some(("Recorded".into(), 1.0)));
+        assert_eq!(read(r#"{"phase":"loading","progress":0.0,"text":"compiling shaders (2 min since start)"}"#), Some(("Compiling shaders".into(), 0.0)));
+        assert_eq!(read(r#"{"phase":"loading","progress":0.0,"text":"waiting for the end of loading; no camera is put"}"#), Some(("Loading".into(), 0.0)));
         assert_eq!(read(r#"{"phase":"new"}"#), None);
         assert_eq!(read("not JSON"), None);
         let zone = runner().progress(r#"{"phase":"route","progress":0.5,"zone":2,"zones":6,"zone_name":"house"}"#).unwrap();

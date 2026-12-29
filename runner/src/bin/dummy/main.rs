@@ -20,6 +20,8 @@
 //! stick= taken= pause= inside= outside= sky=
 //! With `prepare=` and a number of ms it first compiles as XEL does: it counts
 //! up on stderr, and a key is a wrong call. With stuck=1 the count stands still.
+//! With `held=` and a number of ms there is no player for so long, and it counts
+//! down on stderr how many pipelines are left; stuck=1 is for this count too.
 //! image=stamp and image=size change the image's PE header, and image=twice
 //! makes a second header.
 //! With `hidden=` and a number a hidden window of its own takes the focus from
@@ -69,6 +71,8 @@ static ENTERS: AtomicU32 = AtomicU32::new(0);
 static ENTERED_MS: AtomicU32 = AtomicU32::new(0);
 /// True while simulating shader compilation (`busy=<ms>`).
 static COMPILING: AtomicBool = AtomicBool::new(false);
+/// Its pipelines are not made yet, see `held=`.
+static HELD: AtomicBool = AtomicBool::new(false);
 
 type View = ([f32; 3], [f32; 3]);
 
@@ -184,7 +188,7 @@ fn cut_ms() -> u32 {
 }
 
 fn in_start_screens() -> bool {
-    ENTERS.load(SeqCst) < number("enter", 0)
+    HELD.load(SeqCst) || ENTERS.load(SeqCst) < number("enter", 0)
 }
 
 /// The title still loads: the flight, or the black picture after it.
@@ -830,6 +834,7 @@ fn play() {
             });
         }
     }
+    let (held_ms, stuck) = (number("held", 0), option("stuck").is_some());
     let frame_s = 1.0 / f64::from(number("fps", 60));
     let (pause, inside, outside) =
         (number("pause", u32::MAX), number("inside", u32::MAX), number("outside", u32::MAX));
@@ -841,6 +846,11 @@ fn play() {
         let ms = begun.elapsed().as_millis() as u32;
         if busy_ms > 0 && ms >= busy_ms {
             COMPILING.store(false, SeqCst);
+        }
+        HELD.store(ms < held_ms, SeqCst);
+        if ms < held_ms && frame % 6 == 0 {
+            let left = 5000 - if stuck { 0 } else { frame };
+            eprintln!("60.0 fps; dropped per frame: 0 without a host pipeline ({left} being made)");
         }
         let compiling = COMPILING.load(SeqCst);
         word(title::ENGINE_MS).store(ms, SeqCst);

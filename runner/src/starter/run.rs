@@ -51,8 +51,12 @@ pub struct Times {
     pub world_hard_limit_s: f64,
     /// Window over which process CPU usage is measured to detect compilation.
     pub compile_window_s: f64,
+    /// The share of all logical processors above which the game compiles shaders.
+    pub compile_share: f64,
     /// A count that has not risen for so long no longer counts as compiling.
     pub count_still_s: f64,
+    /// The same for a count of pipelines left that has not fallen.
+    pub held_still_s: f64,
     /// How often to emit a `loading` progress line while compiling shaders.
     pub compile_report_s: f64,
     /// The limits for the end of loading (see [`crate::ready`]) and for the
@@ -78,8 +82,11 @@ pub const TIMES: Times = Times {
     world_limit_s: 900.0,
     world_hard_limit_s: 10_800.0,
     compile_window_s: 5.0,
+    compile_share: 0.5,
     // In a run of 20 min with a warm cache the longest pause was 15 s.
     count_still_s: 30.0,
+    // In a start without a cache the longest pause was 95 s.
+    held_still_s: 180.0,
     compile_report_s: 60.0,
     ready_limit_s: 180.0,
     steady_limit_s: 300.0,
@@ -218,6 +225,16 @@ pub(super) struct Run<'a> {
     pub(super) lost_s: Option<f64>,
 }
 
+/// What the build printed since the last call. What was read before an error
+/// is not lost.
+fn news(printed: &mut Option<std::fs::File>) -> Vec<u8> {
+    let mut news = vec![];
+    if let Some(printed) = printed {
+        let _ = printed.read_to_end(&mut news);
+    }
+    news
+}
+
 impl Run<'_> {
     fn at_s(&self) -> f64 {
         self.begun.elapsed().as_secs_f64()
@@ -331,10 +348,13 @@ impl Run<'_> {
         let cpus =
             std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1);
         let mut compiler = look::CompileTracker::new(cpus, t.compile_window_s);
+        compiler.share = t.compile_share;
         // What the build prints there is read as it comes.
         let mut stderr = std::fs::File::open(self.job.out.join(game::STDERR)).ok();
         let mut preparation = look::Preparation::default();
+        let mut held = look::Held::default();
         let (mut looked, mut pressed) = (-1.0, -1.0);
+        let mut told_compiling = false;
         // What has been there at least once.
         let mut seen: Vec<&str> = vec![];
         let mut now = None;
@@ -347,13 +367,24 @@ impl Run<'_> {
                 }
             }
             let rises = image.is_none() && preparation.rises(at_s, t.count_still_s);
+            compiler.held = held.falls(at_s, t.held_still_s);
             compiler.see(at_s, self.game.cpu_seconds().ok(), rises);
             if let Some(mins) = compiler.should_report(at_s, t.compile_report_s) {
                 self.enter("loading", &format!("compiling shaders ({mins} min since start)"));
+                told_compiling = true;
+            } else if told_compiling && !compiler.waits() {
+                // Else a game that hangs after it looks as if it still compiled.
+                self.enter("loading", "waiting for the game world");
+                told_compiling = false;
             }
             // The module list is not read more often than needed.
-            if image.is_none() && at_s - looked >= 0.5 {
+            let looks = at_s - looked >= 0.5;
+            if looks {
                 looked = at_s;
+            }
+            if looks && image.is_some() {
+                held.see(at_s, &news(&mut stderr));
+            } else if looks {
                 // Only the tests' game prints where its image is. A build can
                 // print many megabytes while it loads, twice a second.
                 let printed = match self.job.target.image {
@@ -362,12 +393,9 @@ impl Run<'_> {
                 };
                 image = look::find_game(&mut self.game, self.job.target.image, &printed)
                     .map_err(Stop::Failed)?;
-                let mut news = vec![];
-                if let Some(stderr) = &mut stderr {
-                    // What was read before an error stays in `news`.
-                    let _ = stderr.read_to_end(&mut news);
-                }
+                let news = news(&mut stderr);
                 preparation.see(at_s, &news);
+                held.see(at_s, &news);
                 // As long as the count rises, the title is not started.
                 if image.is_none()
                     && self.job.target.image == Image::Module
@@ -429,10 +457,10 @@ impl Run<'_> {
                      memory with its PE header){}",
                     preparation.text()
                 ),
-                Some(_) => steady.missing(now, t.world_steady_s),
+                Some(_) => steady.missing(now, t.world_steady_s) + &held.text(),
             };
             if at_s >= t.world_hard_limit_s {
-                let compiling = if compiler.is_compiling() { " (compiling shaders)" } else { "" };
+                let compiling = if compiler.waits() { " (compiling shaders)" } else { "" };
                 return Err(Stop::Failed(format!(
                     "the game world was not reached within the {} s total limit{compiling}; \
                      still missing: {}. {}",

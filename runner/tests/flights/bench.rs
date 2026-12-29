@@ -22,12 +22,14 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
 use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_KEYDOWN};
 
 pub const SHORT: Times = Times {
-    press_s: (0.5, 0.4),
+    press_s: (1.0, 0.4),
     world_steady_s: 0.5,
     world_limit_s: 20.0,
     world_hard_limit_s: 30.0,
     compile_window_s: 0.4,
+    compile_share: 0.5,
     count_still_s: 1.0,
+    held_still_s: 1.0,
     compile_report_s: 0.8,
     ready_limit_s: 20.0,
     steady_limit_s: 20.0,
@@ -95,8 +97,18 @@ impl Desktop for Fake {
     }
 }
 
+/// The dummy. Windows looks through a program that was just built when it first
+/// starts, and that takes longer than `SHORT` waits before the first key. So it
+/// starts once before the first test.
 pub fn dummy() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_dummy"))
+    static WARM: std::sync::Once = std::sync::Once::new();
+    let exe = Path::new(env!("CARGO_BIN_EXE_dummy"));
+    WARM.call_once(|| {
+        let null = std::process::Stdio::null;
+        let once = std::process::Command::new(exe).arg("life=0").stdout(null()).stderr(null()).status();
+        assert_eq!(once.unwrap().code(), Some(9));
+    });
+    exe
 }
 
 /// The DLL that this `cargo test` has built.

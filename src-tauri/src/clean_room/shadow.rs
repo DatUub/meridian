@@ -315,11 +315,16 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
         hook_named: false,
     });
     let frames = inspect_frames_csv(frames_csv, frames_were_shown);
-    let clean_hold = !view.completed || view.watchdog || matches!(baseline, BaselineVerdict::Hold)
+    use super::gates::GateVerdict;
+    let g2 = super::rt::evaluate(&warm, &measured);
+    let g3 = super::sync::evaluate(&measured, view.completed, view.frames);
+    let g4 = super::mesh::evaluate(&warm, &measured);
+    let gates = [g2, g3, g4];
+    let clean_hold = gates.contains(&GateVerdict::Hold) || !view.completed || view.watchdog || matches!(baseline, BaselineVerdict::Hold)
         || !frames.anomalies.is_empty()
         || matches!(crash.class, CrashClass::HarnessOrIo);
     let g1b_failed = shader_replaced(view.measured_log) || shader_replaced(view.cold_log);
-    let clean_fail = g1b_failed || matches!(baseline, BaselineVerdict::Fail)
+    let clean_fail = g1b_failed || gates.contains(&GateVerdict::Fail) || matches!(baseline, BaselineVerdict::Fail)
         || (!matches!(crash.class, CrashClass::None | CrashClass::HarnessStop) && !matches!(crash.class, CrashClass::HarnessOrIo));
     let clean_overall = if clean_fail {
         "FAIL"
@@ -331,7 +336,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
     privacy_safe(&format!(
         "clean-room-shadow audit:\n  \
          legacy: overall={} findings={} manual_review={} crash={} frames={} completed={}\n  \
-         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={}\n  {telemetry}\n  \
+         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={} g2={} g3={} g4={}\n  {telemetry}\n  \
          diff: overall_agree={} crash_agree={}\n",
         view.overall,
         view.finding_count,
@@ -347,6 +352,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
         frames.anomalies.len(),
         if parsed.is_some() { "present" } else { "absent" },
         if g1b_failed { "fail" } else { "no_evidence" },
+        g2.label(), g3.label(), g4.label(),
         view.overall.eq_ignore_ascii_case(clean_overall)
             || (view.overall.eq_ignore_ascii_case("REJECT") && clean_fail)
             || (view.overall.eq_ignore_ascii_case("HOLD") && clean_hold && !clean_fail),

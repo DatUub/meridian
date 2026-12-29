@@ -13,6 +13,10 @@ mod capture;
 mod crash;
 mod preflight;
 mod receipt;
+mod gates;
+mod mesh;
+mod rt;
+mod sync;
 mod shadow;
 
 pub(crate) use shadow::{

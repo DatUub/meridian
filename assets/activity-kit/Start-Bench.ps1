@@ -398,8 +398,9 @@ try {
         if ($runExit) { "$($next.Name) stopped before it measured anything (exit $runExit), so it is not marked as done."; exit $runExit }
         Add-Content "$resultsDir\done.txt" $next.Name
         $sessionDone += $next.Name
-        & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log" -Append
-        $zipPath = Join-Path $dir "zips\$($next.Name).zip"
+        $packOut = & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log" -Append
+        $zipPath = @($packOut | ForEach-Object { "$_" } | Where-Object { $_ -like 'PACK_ZIP=*' } | Select-Object -Last 1) -replace '^PACK_ZIP=', ''
+        if (-not $zipPath) { $zipPath = Join-Path $dir "zips\$($next.Name).zip" }
         if (Test-Path -LiteralPath $zipPath) { Write-Output ("FAIRBENCH_ZIP=" + $zipPath) }
     }
 } catch {

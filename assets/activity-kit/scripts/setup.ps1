@@ -236,10 +236,14 @@ function Get-Source($b) {
     # Git address: the page address with .git (some git hosts refuse it without).
     $gitUrl = if ($b.Url -match '\.git$') { $b.Url } else { "$($b.Url).git" }
     if (-not $ref) {
-        $rc = Invoke-Quiet $git @('ls-remote', '--tags', '--refs', '--sort=-v:refname', $gitUrl) $glog
+        # Unpinned + Latest: newest stable tag. versionsort.suffix=- keeps a prerelease from
+        # ranking above its own stable tag; the suffix filter then drops alpha/beta/rc/pre/dev.
+        $rc = Invoke-Quiet $git @('-c', 'versionsort.suffix=-', 'ls-remote', '--tags', '--refs', '--sort=-v:refname', $gitUrl) $glog
         if ($rc -ne 0) { throw "its git page could not be reached ($($b.Url))." }
-        $first = Get-Content $glog | Select-Object -First 1
-        $ref = if ($first -match 'refs/tags/(.+)$') { $Matches[1] } else { 'HEAD' }
+        $tags = @(Get-Content $glog | ForEach-Object { if ($_ -match 'refs/tags/(.+)$') { $Matches[1] } })
+        $stable = @($tags | Where-Object { $_ -notmatch '(?i)-(alpha|beta|rc|pre|dev)([.-]?\d+)*$' })
+        $pick = if ($stable.Count -gt 0) { $stable[0] } elseif ($tags.Count -gt 0) { $tags[0] } else { $null }
+        $ref = if ($pick) { $pick } else { 'HEAD' }
     }
     $marker = Join-Path $src '.git\bench-ref'
     if ($ref -ne 'HEAD' -and (Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq "$($b.Url) $ref")) {

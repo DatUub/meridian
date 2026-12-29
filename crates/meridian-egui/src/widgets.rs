@@ -210,6 +210,16 @@ pub fn stack<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
     .inner
 }
 
+/// Text over one or more lines, `width` wide, beside something else in a row. `Ui::add_sized` justifies its text:
+/// each line but the last was spread over the whole width, letter by letter.
+pub fn wrapped_text(ui: &mut Ui, width: f32, text: RichText) -> Response {
+    ui.allocate_ui_with_layout(Vec2::new(width, 18.0), Layout::left_to_right(Align::Center), |ui| {
+        ui.set_min_width(width);
+        ui.add(Label::new(text).wrap().selectable(false))
+    })
+    .inner
+}
+
 /// A notice banner with a dismiss link. Returns true when the dismiss link was clicked.
 pub fn notice_banner(ui: &mut Ui, p: &Palette, text: &str, tone: Tone) -> bool {
     let (fill, line, fg) = p.tone(tone);
@@ -225,10 +235,7 @@ pub fn notice_banner(ui: &mut Ui, p: &Palette, text: &str, tone: Tone) -> bool {
             ui.set_min_width(width);
             ui.horizontal(|ui| {
                 let wrap_width = (ui.available_width() - COMPACT_ACTION_WIDTH - ui.spacing().item_spacing.x).max(120.0);
-                ui.add_sized(
-                    Vec2::new(wrap_width, 18.0),
-                    Label::new(RichText::new(text).size(12.5).color(fg)).wrap().selectable(false),
-                );
+                wrapped_text(ui, wrap_width, RichText::new(text).size(12.5).color(fg));
                 if ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     link_button(ui, p, "Dismiss", true).clicked()
                 }).inner {
@@ -375,6 +382,26 @@ mod tests {
                 }
             });
         });
+    }
+
+    #[test]
+    fn a_notice_of_several_lines_is_not_spread() {
+        let ctx = Context::default();
+        let p = Palette::soft_dark();
+        crate::theme::setup_fonts(&ctx);
+        crate::theme::apply_style(&ctx, &p);
+        let text = format!("Freecam flight complete. Results ZIP: C:\\{}.zip", "a-long-folder-name\\".repeat(12));
+        let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(700.0, 300.0)));
+        let output = ctx.run(RawInput { screen_rect, ..Default::default() }, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| notice_banner(ui, &p, &text, Tone::Green));
+        });
+        let drawn = output.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.clone()),
+            _ => None,
+        });
+        let drawn = drawn.expect("the notice is drawn");
+        assert!(drawn.rows.len() > 1);
+        assert!(!drawn.job.justify);
     }
 
     #[test]

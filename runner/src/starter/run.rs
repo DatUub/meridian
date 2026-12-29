@@ -551,7 +551,12 @@ impl Run<'_> {
         let answer = self.game.call_dll("stop", &dll, stop, &[], STOP_ANSWER);
         let bits = self.good(answer)?;
         if bits != 0 {
-            return self.good(Err(self.fault_text(bits, self.job.task.light())));
+            let mut why = self.fault_text(bits, self.job.task.light());
+            // What ended the flight before that is told nowhere else.
+            if let Err(Stop::Failed(first)) = begun {
+                why += &format!("; before that: {first}");
+            }
+            return self.good(Err(why));
         }
         begun?;
         let restored = look::entries(&self.game, &image);
@@ -656,8 +661,10 @@ impl Run<'_> {
         let mut captures = false;
         let mut route_from: Option<Instant> = None;
         let mut told = 0.0;
+        let mut scripts = look::Scripts::default();
         loop {
             self.tick()?;
+            self.watch_scripts(&mut scripts, shared, from);
             if shared.faults.load(SeqCst) != 0 {
                 return Ok(());
             }
@@ -693,12 +700,16 @@ impl Run<'_> {
             }
             if route_from.is_none() && from.elapsed().as_secs_f64() > t.steady_limit_s + between {
                 return Err(Stop::Failed(format!(
-                    "the frames at the start of the route were not steady within {} s",
-                    t.steady_limit_s
+                    "the frames at the start of the route were not steady within {} s{}",
+                    t.steady_limit_s,
+                    scripts.text(from.elapsed().as_secs_f64())
                 )));
             }
             if from.elapsed().as_secs_f64() > limit {
-                return Err(Stop::Failed(format!("the flight was not over within {limit:.0} s")));
+                return Err(Stop::Failed(format!(
+                    "the flight was not over within {limit:.0} s{}",
+                    scripts.text(from.elapsed().as_secs_f64())
+                )));
             }
         }
         self.flown = 1.0;
@@ -828,8 +839,10 @@ impl Run<'_> {
         let from = Instant::now();
         let mut route_from: Option<Instant> = None;
         let mut told = 0.0;
+        let mut scripts = look::Scripts::default();
         loop {
             self.tick()?;
+            self.watch_scripts(&mut scripts, shared, from);
             if shared.faults.load(SeqCst) != 0 || shared.zone_faults.load(SeqCst) != 0 {
                 return Ok(());
             }
@@ -867,17 +880,30 @@ impl Run<'_> {
             }
             if route_from.is_none() && from.elapsed().as_secs_f64() > pre_limit {
                 return Err(Stop::Failed(format!(
-                    "the frames at the start of the route were not steady within {} s",
-                    t.steady_limit_s
+                    "the frames at the start of the route were not steady within {} s{}",
+                    t.steady_limit_s,
+                    scripts.text(from.elapsed().as_secs_f64())
                 )));
             }
             if from.elapsed().as_secs_f64() > limit {
-                return Err(Stop::Failed(format!("the flight was not over within {limit:.0} s")));
+                return Err(Stop::Failed(format!(
+                    "the flight was not over within {limit:.0} s{}",
+                    scripts.text(from.elapsed().as_secs_f64())
+                )));
             }
         }
         self.flown = 1.0;
         self.enter("route", "the route is flown");
         self.idle(0.5)
+    }
+
+    /// Tells the caller when the game stops running its scripts, and when it
+    /// goes on. Meanwhile our camera stands still too.
+    fn watch_scripts(&self, scripts: &mut look::Scripts, shared: &Shared, from: Instant) {
+        let news = scripts.see(from.elapsed().as_secs_f64(), shared.frames.load(SeqCst));
+        if let Some(news) = news {
+            self.enter(self.phase.get(), &news);
+        }
     }
 
     pub(super) fn end_capture(&mut self) -> Result<(), String> {

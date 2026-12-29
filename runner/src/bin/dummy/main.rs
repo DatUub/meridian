@@ -18,6 +18,8 @@
 //! enter=0 window=0 (ms before there is a window), and with a number of
 //! camera puts (or of engine frames for `outside`) after which it happens:
 //! stick= taken= pause= inside= outside= sky=
+//! With `resume=` and a number of ms the scripts that `pause` has stopped go on
+//! after so long.
 //! With `prepare=` and a number of ms it first compiles as XEL does: it counts
 //! up on stderr, and a key is a wrong call. With stuck=1 the count stands still.
 //! With `held=` and a number of ms there is no player for so long, and it counts
@@ -838,6 +840,7 @@ fn play() {
     let frame_s = 1.0 / f64::from(number("fps", 60));
     let (pause, inside, outside) =
         (number("pause", u32::MAX), number("inside", u32::MAX), number("outside", u32::MAX));
+    let (resume_ms, mut paused_ms) = (number("resume", u32::MAX), None);
     let mut flying = number("fly", 0) > 0;
     let mut gone = false;
     CAMERA.lock().unwrap().history.push(game_view(0));
@@ -878,7 +881,7 @@ fn play() {
             // SAFETY: none. This is the crash that the test asks for.
             unsafe { (std::hint::black_box(0) as *mut u32).write_volatile(0) };
         }
-        if PUTS.load(SeqCst) < pause {
+        if PUTS.load(SeqCst) < pause || ms - *paused_ms.get_or_insert(ms) >= resume_ms {
             // Per-frame density multipliers reset to natural (1.0) each frame.
             SCENE_STATE.lock().unwrap().traffic_this_frame = [1.0; 5];
             word(title::SCRIPTS_RUN).store(1, SeqCst);

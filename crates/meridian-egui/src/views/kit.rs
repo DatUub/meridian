@@ -190,12 +190,8 @@ impl MeridianApp {
                         let tone = if active.key == "freecam" { Tone::Info } else { Tone::Accent };
                         widgets::status_badge(ui, &p, &active.name, tone, false);
                         let width = (ui.available_width() - 4.0).max(120.0);
-                        ui.add_sized(
-                            Vec2::new(width, 18.0),
-                            Label::new(RichText::new(kit_description(&active.key)).size(12.0).color(p.muted))
-                                .wrap()
-                                .selectable(false),
-                        );
+                        let description = RichText::new(kit_description(&active.key)).size(12.0).color(p.muted);
+                        widgets::wrapped_text(ui, width, description);
                     });
                     if active.key != "freecam" {
                         ui.add_space(3.0);

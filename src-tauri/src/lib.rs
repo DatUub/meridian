@@ -56,7 +56,7 @@ mod updater;
 mod verify;
 
 pub use cli::cli_main;
-pub use integrity::audit_cli_main;
+pub use clean_room::audit_cli_main;
 use console::PRESENTMON_SHA256;
 use run_record::{RunLock, RunRecord, Runs};
 

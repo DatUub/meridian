@@ -18,11 +18,16 @@ mod mesh;
 mod rt;
 mod sync;
 mod shadow;
+mod topology;
+mod cli;
 
 pub(crate) use shadow::{
     maybe_shadow_audit, maybe_shadow_crash, maybe_shadow_preflight, read_frames_csv_beside as shadow_frames_csv,
     shadow_enabled, LegacyAuditView, LegacyFindingView,
 };
+pub use cli::audit_cli_main;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod cli_tests;

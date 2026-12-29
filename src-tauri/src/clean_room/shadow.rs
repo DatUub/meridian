@@ -4,23 +4,21 @@
 //! result and writes a privacy-safe side-by-side report to stderr. Legacy
 //! findings, receipts, `frames.csv`, and verdicts stay authoritative.
 
-use super::capability::{CapabilityProbe, UnlinkedLiveProbe};
+use super::capability::{CapabilityProbe, ShadowLiveProbe};
 use super::capture::inspect_frames_csv;
 use super::crash::{classify_run, scrub_pii, CrashClass, RunObservation};
 use super::preflight::{
     inspect_image_header, run_preflight_with_probe, Finding, FindingLevel, IoBudget, PreflightReport,
-    ProcessNode, TestProfile, TitleIdentity,
+    TestProfile, TitleIdentity,
 };
-use super::receipt::{check_kv_baseline, parse_kv_receipt, BaselineVerdict};
+use super::receipt::{check_kv_baseline, complete_receipt_from_logs, BaselineVerdict};
+use super::topology::{observe_flight_topology, observe_shadow_topology};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
 pub const SHADOW_ENV: &str = "MERIDIAN_CLEAN_ROOM_SHADOW";
-
-const STARTER_PID: u32 = 1;
-const TITLE_PID: u32 = 2;
 
 #[derive(Debug, Clone, Copy)]
 pub struct LegacyFindingView<'a> {
@@ -59,7 +57,7 @@ pub fn maybe_shadow_preflight(
     if !shadow_enabled() {
         return;
     }
-    let report = run_shadow_preflight(build_exe, game_exe, &UnlinkedLiveProbe);
+    let report = run_shadow_preflight(build_exe, game_exe, &ShadowLiveProbe);
     emit_stderr(&format_preflight_diff(legacy, &report));
 }
 
@@ -89,7 +87,9 @@ pub fn maybe_shadow_audit(view: &LegacyAuditView<'_>, flight: &Path) {
         return;
     }
     let frames_csv = read_frames_csv_beside(flight);
-    emit_stderr(&format_audit_diff(view, frames_csv.as_deref()));
+    let mut text = format_audit_diff(view, frames_csv.as_deref());
+    text.push_str(&flight_topology_line(flight));
+    emit_stderr(&text);
 }
 
 pub fn run_shadow_preflight(
@@ -102,28 +102,13 @@ pub fn run_shadow_preflight(
     let _starter_header = title_from_exe(build_exe, &budget, &mut extra);
     let game_title = title_from_exe(game_exe, &budget, &mut extra);
     let same_file = files_match(build_exe, game_exe);
-    let mut tree = vec![ProcessNode {
-        pid: STARTER_PID,
-        parent_pid: 0,
-        image_path: "starter".into(),
-        title: if same_file { game_title.clone() } else { None },
-        exit_code: None,
-    }];
-    if game_exe.is_file() && !same_file {
-        tree.push(ProcessNode {
-            pid: TITLE_PID,
-            parent_pid: STARTER_PID,
-            image_path: "title".into(),
-            title: game_title,
-            exit_code: None,
-        });
-    }
+    let topology = observe_shadow_topology(build_exe, game_exe, game_title, same_file, &budget);
     let env: Vec<(String, String)> = std::env::vars_os()
         .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
         .collect();
     let mut report = run_preflight_with_probe(
-        STARTER_PID,
-        &tree,
+        topology.started_pid,
+        &topology.tree,
         &env,
         &shadow_profile(""),
         None,
@@ -131,6 +116,7 @@ pub fn run_shadow_preflight(
         false,
         &budget,
     );
+    report.topology = topology.source;
     report.findings.splice(0..0, extra);
     report
 }
@@ -165,10 +151,15 @@ pub fn format_preflight_diff(
         .map(|snapshot| format!("{:?}", snapshot.provenance.source))
         .unwrap_or_else(|| "none".into());
     privacy_safe(&format!(
-        "clean-room-shadow preflight: topology=inferred\n  \
+        "clean-room-shadow preflight: topology={} game_pid={}\n  \
          legacy: block={legacy_block} codes={}\n  \
          clean_room: block={clean_block} holds={holds} warns={warns} codes={} capability={provenance}\n  \
          diff: outcome_agree={} legacy_only={} clean_room_only={}\n",
+        report.topology.label(),
+        report
+            .game_pid
+            .map(|pid| pid.to_string())
+            .unwrap_or_else(|| "none".into()),
         join_codes(&legacy_codes),
         join_codes(&clean_codes),
         legacy_block == clean_block,
@@ -295,12 +286,8 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
     let warm = ansi.replace_all(view.cold_log, "");
     let measured = ansi.replace_all(view.measured_log, "");
     let view = LegacyAuditView { cold_log: &warm, measured_log: &measured, ..*view };
-    let receipt_line = receipt_line_from_log(view.measured_log)
-        .or_else(|| receipt_line_from_log(view.cold_log));
-    let parsed = receipt_line.and_then(parse_kv_receipt).filter(|r| {
-        r.internal.as_deref().is_some_and(|v| !v.is_empty())
-            && r.output.as_deref().is_some_and(|v| !v.is_empty())
-    });
+    // Complete receipts need both internal and output. Output-only telemetry stays absent.
+    let parsed = complete_receipt_from_logs(view.measured_log, view.cold_log);
     let telemetry = telemetry_summary(view.cold_log, view.measured_log, parsed.is_none());
     let baseline = check_kv_baseline(view.console, parsed.as_ref());
     let frames_were_shown = view.frames > 0 || view.completed;
@@ -486,13 +473,6 @@ fn files_match(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn receipt_line_from_log(log: &str) -> Option<&str> {
-    log.lines().rev().find(|line| {
-        let lower = line.to_ascii_lowercase();
-        lower.contains("internal=") && lower.contains("output=")
-    })
-}
-
 fn crash_class_name(class: CrashClass) -> &'static str {
     match class {
         CrashClass::None => "none",
@@ -578,6 +558,22 @@ fn redact_unix_paths(text: &str) -> String {
         }
     }
     out
+}
+
+fn flight_topology_line(flight: &Path) -> String {
+    let budget = IoBudget::default();
+    match observe_flight_topology(flight, None, &budget) {
+        Some(observed) => privacy_safe(&format!(
+            "clean-room-shadow topology: topology={} started_pid={} game_pid={}\n",
+            observed.source.label(),
+            observed.started_pid,
+            observed
+                .game_pid
+                .map(|pid| pid.to_string())
+                .unwrap_or_else(|| "none".into()),
+        )),
+        None => "clean-room-shadow topology: topology=inferred\n".into(),
+    }
 }
 
 fn emit_stderr(text: &str) {

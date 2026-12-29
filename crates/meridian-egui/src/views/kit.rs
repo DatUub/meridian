@@ -142,7 +142,18 @@ impl MeridianApp {
         if kit_options.is_empty() {
             kit_options = vec!["Freecam (Default)".to_string(), "Activity Kit".to_string()];
         }
+        if !kit_options.iter().any(|option| crate::vr::is_vr_kit_option(option)) {
+            kit_options.push("VR (OpenXR)".to_string());
+        }
         let active = active_kit(snapshot);
+        let vr_selected = self.vr.preset_selected;
+        let shown_kit_label = if vr_selected {
+            "VR (OpenXR)".to_string()
+        } else if active.label.is_empty() {
+            "Freecam (Default)".to_string()
+        } else {
+            active.label.clone()
+        };
         let runs_without_admin = bool_at(snapshot, "runsWithoutAdmin");
         let live_running = bool_at(obj(snapshot, "live"), "running");
 
@@ -168,17 +179,26 @@ impl MeridianApp {
                     ui.spacing_mut().item_spacing.y = 4.0;
                     widgets::section_label(ui, &p, "ACTIVE KIT");
                     egui::ComboBox::from_id_salt("kit_active_select")
-                        .selected_text(if active.label.is_empty() { "Freecam (Default)" } else { &active.label })
+                        .selected_text(&shown_kit_label)
                         .width(270.0)
                         .show_ui(ui, |ui| {
                             for option in &kit_options {
-                                let selected = active.label == *option;
+                                let is_vr = crate::vr::is_vr_kit_option(option);
+                                let selected = if is_vr { vr_selected } else { !vr_selected && active.label == *option };
                                 let mut row = ui.selectable_label(selected, option).on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if option.to_ascii_lowercase().contains("activity") {
                                     row = row.on_hover_text("Scripted input can get stuck on scenery or in a scene. Watch the first run of a build.");
+                                } else if is_vr {
+                                    row = row.on_hover_text("Opt-in VR prototype with its own vr-openxr-v1 output. Leaves the active flat-screen kit and Run Queue unchanged.");
                                 }
                                 if row.clicked() && !selected {
-                                    selected_kit = Some(option.clone());
+                                    if is_vr {
+                                        self.vr.preset_selected = true;
+                                        self.set_notice("VR (OpenXR) prototype preset selected. Active flat-screen kit and Run Queue are unchanged.", Tone::Info);
+                                    } else {
+                                        self.vr.preset_selected = false;
+                                        selected_kit = Some(option.clone());
+                                    }
                                 }
                             }
                         }).response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -187,13 +207,18 @@ impl MeridianApp {
                 ui.vertical(|ui| {
                     ui.add_space(19.0);
                     ui.horizontal_wrapped(|ui| {
-                        let tone = if active.key == "freecam" { Tone::Info } else { Tone::Accent };
-                        widgets::status_badge(ui, &p, &active.name, tone, false);
+                        let tone = if vr_selected || active.key == "freecam" { Tone::Info } else { Tone::Accent };
+                        let badge = if vr_selected { "VR (OpenXR) prototype" } else { active.name.as_str() };
+                        widgets::status_badge(ui, &p, badge, tone, false);
                         let width = (ui.available_width() - 4.0).max(120.0);
-                        let description = RichText::new(kit_description(&active.key)).size(12.0).color(p.muted);
-                        widgets::wrapped_text(ui, width, description);
+                        let description = if vr_selected {
+                            "Opt-in vr-openxr-v1 stereo preset. Keep the flat-screen active kit unchanged."
+                        } else {
+                            kit_description(&active.key)
+                        };
+                        widgets::wrapped_text(ui, width, RichText::new(description).size(12.0).color(p.muted));
                     });
-                    if active.key != "freecam" {
+                    if !vr_selected && active.key != "freecam" {
                         ui.add_space(3.0);
                         ui.add(
                             Label::new(
@@ -256,6 +281,11 @@ impl MeridianApp {
                 });
             }
         });
+
+        if self.vr.preset_selected {
+            ui.add_space(10.0);
+            self.vr_kit_card(ui);
+        }
 
         ui.add_space(10.0);
         widgets::card(ui, &p, |ui| {

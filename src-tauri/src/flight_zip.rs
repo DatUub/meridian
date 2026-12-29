@@ -126,7 +126,137 @@ pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str, flow
             info.insert("slug".to_string(), json!(name));
         }
     }
+    align_for_upload(&mut info, slug);
     info
+}
+
+/// activity.wtf build ids, keyed by the site's repo path. Offline: no request to the site.
+const SITE_BUILDS: &[(&str, &str)] = &[
+    ("github.com/sanzaru-js/bedrock", "bedrock"),
+    ("github.com/lewisdoesstuff/qfv", "qfv"),
+    ("github.com/2archiver/shiraz", "shiraz"),
+    ("git.gtahub.st/larp-more-better/larp-more-better", "larp-more-better"),
+    ("git.gtahub.st/clemesbot1/vodka-continued", "vodka-continued"),
+    ("github.com/nebulabeta/nebulalauncher", "nebula"),
+    ("git.gtahub.st/canigia/vicebar", "vicebar"),
+    ("github.com/dagorhir-larpiest/dagorhir", "dagorhir"),
+    ("github.com/faelsemw/rafx-nvidia", "rafx"),
+    ("github.com/cixxwastaken/larp-rtx", "larp-rtx"),
+    ("github.com/motherforge/mothercore", "mothercore"),
+    ("github.com/shadder6/shadder", "shadder"),
+    ("github.com/funkyraptorzz/funk-larp", "funk"),
+    ("github.com/recompdev/tequila", "tequila"),
+    ("git.gtahub.st/github/recompdev--tequila", "tequila"),
+    ("github.com/hellzyeahh/pegasusvi", "pegasus"),
+    ("github.com/ka1qux/clancy-larp", "clancy-larp"),
+    ("github.com/gamingwithhomie/larp", "larpcity"),
+    ("oceanport.site/spayco/oceandrive", "oceandrive"),
+    ("github.com/kaix777/kaixabank", "kaixabank"),
+    ("github.com/lobomfz/victory-xmem", "victory-xmem"),
+    ("git.gtahub.st/proneon/vertex", "vertex"),
+    ("github.com/scikuvrc/project-luna", "luna"),
+    ("github.com/vi-gilante/vigilante", "vigilante"),
+    ("github.com/bvtterfvcker/vicious-cycle", "vicious"),
+    ("git.gtahub.st/internalexe/coroq", "coroq"),
+    ("github.com/mahanytt/victory-ma", "victory-ma"),
+    ("github.com/redlightdown/vividia", "vividia"),
+    ("github.com/androtim/minixs", "minixs"),
+    ("github.com/larpalpatin/larpception", "larpception"),
+    ("git.gtahub.st/trustno1/darner", "darner"),
+    ("github.com/reterrydavis/revictory", "revictory"),
+    ("github.com/ricerboy/dropitlikeitshot", "dilih"),
+    ("github.com/fxceless/victory-fork", "hyphen"),
+    ("github.com/dasidk/bandaid", "bandaid"),
+    ("git.gtahub.st/mreikka/jaxe", "jaxe"),
+    ("github.com/masterprogramx/valkyrie", "valkyrie"),
+    ("git.leonida.now/leonida/mandy", "mandy"),
+    ("github.com/tshadofr/leila", "leila"),
+    ("github.com/lmaoroflexe/victory-lowmem", "victory-lowmem"),
+    ("gitgud.io/jrjy3/revive", "revive"),
+    ("github.com/oberon-gg/miranda", "miranda"),
+    ("github.com/fauxn9/project-echidna", "project-echidna"),
+    ("github.com/readmet3xt-lab/foxhound", "foxhound"),
+    ("github.com/imtaneax/victory-rtx3050-4gb", "victory-rtx3050-4gb"),
+];
+
+const SITE_ALIASES: &[(&str, &str)] = &[
+    ("rafx-nvidia", "rafx"),
+    ("recompdev--tequila", "tequila"),
+    ("funk-larp", "funk"),
+    ("nebulalauncher", "nebula"),
+    ("pegasusvi", "pegasus"),
+    ("vicious-cycle", "vicious"),
+    ("dropitlikeitshot", "dilih"),
+    ("victory-fork", "hyphen"),
+    ("project-luna", "luna"),
+    ("project-echidna", "project-echidna"),
+];
+
+fn repo_key(source: &str) -> String {
+    let trimmed = source.trim().trim_end_matches('/').trim_end_matches(".git");
+    let without = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(trimmed);
+    without.trim_start_matches("www.").to_ascii_lowercase()
+}
+
+fn strip_hash_suffix(name: &str) -> &str {
+    name.rsplit_once('-').filter(|(_, mark)| mark.len() == 6 && mark.chars().all(|c| c.is_ascii_hexdigit())).map(|(base, _)| base).unwrap_or(name)
+}
+
+fn site_id_from_label(label: &str) -> Option<&'static str> {
+    let key = strip_hash_suffix(label.trim()).to_ascii_lowercase();
+    if key.is_empty() { return None; }
+    SITE_BUILDS.iter().find(|(_, id)| *id == key).map(|(_, id)| *id)
+        .or_else(|| SITE_ALIASES.iter().find(|(alias, _)| *alias == key).map(|(_, id)| *id))
+        .or_else(|| key.rsplit_once("--").and_then(|(_, tail)| SITE_BUILDS.iter().find(|(_, id)| *id == tail).map(|(_, id)| *id)))
+}
+
+fn site_id_of(info: &Value, slug: &str) -> String {
+    let source = repo_key(text(info, "source"));
+    if let Some((_, id)) = SITE_BUILDS.iter().find(|(repo, _)| source == *repo || source.ends_with(&format!("/{repo}"))) {
+        return (*id).to_string();
+    }
+    if let Some(tail) = source.rsplit('/').next().filter(|tail| !tail.is_empty()) {
+        if let Some(id) = site_id_from_label(tail) { return id.to_string(); }
+    }
+    for label in [text(info, "site_id"), text(info, "name"), text(info, "display"), text(info, "slug"), slug] {
+        if let Some(id) = site_id_from_label(label) { return id.to_string(); }
+    }
+    let fallback = strip_hash_suffix(if slug.is_empty() { text(info, "name") } else { slug });
+    if fallback.is_empty() { "unknown".to_string() } else { fallback.to_ascii_lowercase() }
+}
+
+fn clean_version(version: &str) -> String {
+    let mut value = version.trim();
+    for prefix in ["refs/tags/", "refs-tags-", "refs/heads/", "refs-heads-"] {
+        if let Some(rest) = value.strip_prefix(prefix) { value = rest; }
+    }
+    value.trim().to_string()
+}
+
+fn upload_stem(site_id: &str, version: &str) -> String {
+    let version = clean_version(version);
+    let hex = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_hexdigit());
+    let real = !version.is_empty()
+        && !matches!(version.to_ascii_lowercase().as_str(), "latest" | "main" | "master" | "local" | "head")
+        && !(version.len() >= 7 && hex(&version));
+    if !real { return site_id.to_string(); }
+    let clean: String = version.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' }).collect();
+    let clean = clean.trim_matches('-');
+    if clean.is_empty() || clean.eq_ignore_ascii_case(site_id) { site_id.to_string() }
+    else if clean.to_ascii_lowercase().starts_with(&format!("{}-", site_id.to_ascii_lowercase())) { clean.to_string() }
+    else { format!("{site_id}-{clean}") }
+}
+
+fn align_for_upload(info: &mut Value, slug: &str) {
+    let site = site_id_of(info, slug);
+    let version = clean_version(text(info, "version"));
+    if let Some(obj) = info.as_object_mut() {
+        if obj.get("slug").and_then(Value::as_str).unwrap_or("").trim().is_empty() && !slug.is_empty() {
+            obj.insert("slug".to_string(), json!(slug));
+        }
+        obj.insert("site_id".to_string(), json!(site));
+        if !version.is_empty() { obj.insert("version".to_string(), json!(version)); }
+    }
 }
 
 /// The release that `BUILD.txt` names, in the folder of the build's program or the one above. The file counts only when it
@@ -226,31 +356,15 @@ fn named_like_its_release(target: PathBuf, slug: &str, build_info: &Value) -> Pa
     let Some(rest) = file.strip_prefix(slug).filter(|r| r.starts_with('-') && !slug.is_empty()) else {
         return target;
     };
-    let hex = |w: &str| !w.is_empty() && w.chars().all(|c| c.is_ascii_hexdigit());
-    let info_slug = text(build_info, "slug");
-    let raw_base = if !info_slug.is_empty() { info_slug } else { slug };
-    let base = raw_base.rsplit_once('-').filter(|(_, m)| m.len() == 6 && hex(m)).map_or(raw_base, |(b, _)| b);
+    let site = {
+        let recorded = text(build_info, "site_id");
+        if recorded.is_empty() { site_id_of(build_info, slug) } else { recorded.to_string() }
+    };
     let version = first_text(&[
         build_info.get("version").and_then(Value::as_str),
         build_info.get("ref").and_then(Value::as_str),
     ]);
-    let is_real_version = !version.is_empty()
-        && !matches!(version.to_ascii_lowercase().as_str(), "latest" | "main" | "master" | "local" | "head")
-        && !(version.len() >= 7 && hex(version));
-    let desired = if is_real_version {
-        let clean: String = version
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
-            .collect();
-        let clean = clean.trim_matches('-');
-        if !clean.is_empty() {
-            format!("{base}-{clean}")
-        } else {
-            text(build_info, "slug").to_string()
-        }
-    } else {
-        text(build_info, "slug").to_string()
-    };
+    let desired = upload_stem(&site, version);
     if !desired.is_empty() && desired != slug {
         target.with_file_name(format!("{desired}{rest}"))
     } else {
@@ -273,8 +387,9 @@ fn log_for_bots(stdout: &str, pc_info: &Value) -> String {
 /// the program (six digits of its SHA-256) makes way for the release's commit, or for nothing when that is unknown.
 /// A build that the user added by hand has no slug in `build_info`: `flown` is the one that its flight has.
 fn slug_for_bots(build_info: &Value, flown: &str) -> String {
+    let site = text(build_info, "site_id");
     let (slug, commit) = (text(build_info, "slug"), text(build_info, "commit"));
-    let slug = if slug.is_empty() { flown } else { slug };
+    let slug = if !site.is_empty() { site } else if slug.is_empty() { flown } else { slug };
     let hex = |word: &str| word.chars().all(|c| c.is_ascii_hexdigit());
     let name = slug.rsplit_once('-').filter(|(_, mark)| mark.len() == 6 && hex(mark)).map_or(slug, |(name, _)| name);
     if commit.len() == 40 && hex(commit) { format!("{name}-{}", &commit[..6]) } else { name.to_string() }
@@ -555,6 +670,23 @@ mod tests {
         let by_hand = json!({"name": "ReVIve", "commit": "4283796460331425ed7b4b6444fb616d304b6090"});
         assert_eq!(slug_for_bots(&by_hand, "revive-503430"), "revive-428379");
         assert_eq!(slug_for_bots(&json!({}), "revive-503430"), "revive");
+        assert_eq!(slug_for_bots(&json!({"site_id": "tequila", "slug": "recompdev--tequila-4b5f03", "commit": ""}), ""), "tequila");
+    }
+
+    #[test]
+    fn upload_names_use_the_activity_site_id_and_a_clean_version() {
+        assert_eq!(clean_version("refs/tags/v0.8.1"), "v0.8.1");
+        assert_eq!(clean_version("refs-tags-v0.8.1"), "v0.8.1");
+        let tequila = json!({"name": "recompdev--tequila-4b5f03", "display": "recompdev--tequila", "source": "https://git.gtahub.st/github/recompdev--tequila.git", "version": "refs/tags/v0.8.1"});
+        let rafx = json!({"name": "rafx-nvidia-41e7af", "display": "Rafx-Nvidia", "source": "https://github.com/FaelSemW/Rafx-Nvidia", "version": "v1.2.6"});
+        let vodka = json!({"name": "vodka-continued-b6c869", "display": "vodka-continued", "source": "https://git.gtahub.st/ClemEsBot1/vodka-continued", "version": "vodka-continued-1.1.4"});
+        assert_eq!(site_id_of(&tequila, "recompdev--tequila-4b5f03"), "tequila");
+        assert_eq!(site_id_of(&rafx, "rafx-nvidia-41e7af"), "rafx");
+        assert_eq!(site_id_of(&vodka, "vodka-continued-b6c869"), "vodka-continued");
+        assert_eq!(upload_stem("tequila", "refs/tags/v0.8.1"), "tequila-v0.8.1");
+        assert_eq!(upload_stem("rafx", "v1.2.6"), "rafx-v1.2.6");
+        assert_eq!(upload_stem("vodka-continued", "vodka-continued-1.1.4"), "vodka-continued-1.1.4");
+        assert_eq!(site_id_of(&json!({"name": "mine", "source": ""}), "mine-ababab"), "mine");
     }
 
     #[test]
@@ -594,6 +726,8 @@ mod tests {
         assert_eq!(local["name"], json!("mothercore"));
         assert_eq!(local["display"], json!("mothercore"));
         assert_eq!(local["version"], json!("local"));
+        assert_eq!(local["site_id"], json!("mothercore"));
+        assert_eq!(local["slug"], json!("mothercore-753bc6"));
         assert_eq!(local["commit"], json!("753bc6eceda821d259360e9b75a618af3f36b62e7f5d211ab47383bc61fb2d26"));
         assert_eq!(local["sha256"], json!("753bc6eceda821d259360e9b75a618af3f36b62e7f5d211ab47383bc61fb2d26"));
         assert_eq!(local["runExe"], json!("mothercore.exe"));

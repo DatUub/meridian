@@ -5,3 +5,4 @@ pub(crate) mod stubs;
 pub(crate) mod builds;
 pub(crate) mod freecam;
 pub(crate) mod settings;
+pub(crate) mod vr;

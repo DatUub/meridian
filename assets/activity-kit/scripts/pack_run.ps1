@@ -16,7 +16,6 @@ $resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { "$o
 $run = Join-Path $resultsRoot $Name
 if (-not (Test-Path $run)) { "pack: no $run"; return }
 $zips = "$o\zips"; New-Item -ItemType Directory -Force $zips | Out-Null
-$zip = "$zips\$Name.zip"
 $limit = $LimitMB * 1MB
 
 # Result archives must never contain local account names or machine paths. Scrub text files and
@@ -32,6 +31,74 @@ function Add-PackScrubPath([string]$Path, [string]$Token) {
         }
     }
 }
+function Get-CleanVersion([string]$Version) {
+    $value = if ($Version) { $Version.Trim() } else { '' }
+    foreach ($prefix in @('refs/tags/', 'refs-tags-', 'refs/heads/', 'refs-heads-')) {
+        if ($value.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { $value = $value.Substring($prefix.Length) }
+    }
+    $value.Trim()
+}
+function Get-ActivitySiteId($Info, [string]$Fallback) {
+    $aliases = @{
+        'rafx-nvidia' = 'rafx'; 'recompdev--tequila' = 'tequila'; 'funk-larp' = 'funk'
+        'nebulalauncher' = 'nebula'; 'pegasusvi' = 'pegasus'; 'vicious-cycle' = 'vicious'
+        'dropitlikeitshot' = 'dilih'; 'victory-fork' = 'hyphen'; 'project-luna' = 'luna'
+    }
+    $ids = @(
+        'bedrock','qfv','shiraz','larp-more-better','vodka-continued','nebula','vicebar','dagorhir','rafx','larp-rtx',
+        'mothercore','shadder','funk','tequila','pegasus','clancy-larp','larpcity','oceandrive','kaixabank','victory-xmem',
+        'vertex','luna','vigilante','vicious','coroq','victory-ma','vividia','minixs','larpception','darner','revictory',
+        'dilih','hyphen','bandaid','jaxe','valkyrie','mandy','leila','victory-lowmem','revive','miranda','project-echidna',
+        'foxhound','victory-rtx3050-4gb'
+    )
+    $repos = @{
+        'github.com/recompdev/tequila' = 'tequila'; 'git.gtahub.st/github/recompdev--tequila' = 'tequila'
+        'github.com/faelsemw/rafx-nvidia' = 'rafx'; 'git.gtahub.st/clemesbot1/vodka-continued' = 'vodka-continued'
+        'github.com/lewisdoesstuff/qfv' = 'qfv'; 'github.com/2archiver/shiraz' = 'shiraz'
+        'github.com/cixxwastaken/larp-rtx' = 'larp-rtx'; 'github.com/motherforge/mothercore' = 'mothercore'
+    }
+    $label = {
+        param($raw)
+        if (-not $raw) { return $null }
+        $key = ([string]$raw).Trim().ToLowerInvariant()
+        if ($key -match '^(.*)-[0-9a-f]{6}$') { $key = $Matches[1] }
+        if ($ids -contains $key) { return $key }
+        if ($aliases.ContainsKey($key)) { return $aliases[$key] }
+        if ($key -match '--(.+)$' -and ($ids -contains $Matches[1])) { return $Matches[1] }
+        $null
+    }
+    $source = if ($Info -and $Info.source) { ([string]$Info.source).Trim().TrimEnd('/').ToLowerInvariant() -replace '\.git$', '' -replace '^https?://(www\.)?', '' } else { '' }
+    if ($source -and $repos.ContainsKey($source)) { return $repos[$source] }
+    if ($source) {
+        $tail = ($source -split '/')[-1]
+        $found = & $label $tail
+        if ($found) { return $found }
+    }
+    foreach ($field in @('site_id', 'name', 'display', 'slug')) {
+        $found = & $label $(if ($Info) { $Info.$field } else { $null })
+        if ($found) { return $found }
+    }
+    $found = & $label $Fallback
+    if ($found) { return $found }
+    if ($Fallback -match '^(.*)-[0-9a-f]{6}$') { return $Matches[1].ToLowerInvariant() }
+    if ($Fallback) { return $Fallback.ToLowerInvariant() }
+    'unknown'
+}
+$buildKey = $Name -replace '-(ss|sx)(-[^-]+)?$', ''
+$console = if ($Name -match '-sx(-|$)') { 'sx' } else { 'ss' }
+$runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] } else { '' }
+$biFile = Join-Path $BuildsDir "build-info\$buildKey.json"
+$siteId = $buildKey
+$siteVersion = ''
+if (Test-Path -LiteralPath $biFile) {
+    $biInfo = Get-Content -LiteralPath $biFile -Raw | ConvertFrom-Json
+    $siteId = Get-ActivitySiteId $biInfo $buildKey
+    $siteVersion = Get-CleanVersion ([string]$biInfo.version)
+}
+$zipStem = if ($siteVersion -and $siteVersion -notmatch '^(latest|main|master|local|head)$' -and $siteVersion -notmatch '^[0-9a-fA-F]{7,}$') {
+    if ($siteVersion -eq $siteId -or $siteVersion.StartsWith("$siteId-", [StringComparison]::OrdinalIgnoreCase)) { $siteVersion } else { "$siteId-$siteVersion" }
+} else { $siteId }
+$zip = "$zips\$zipStem-$console$runTail.zip"
 Add-PackScrubPath $env:LOCALAPPDATA '<LOCALAPPDATA>'
 Add-PackScrubPath $env:APPDATA '<APPDATA>'
 Add-PackScrubPath $env:TEMP '<TEMP>'
@@ -149,7 +216,13 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap, [bool]$agai
         if (Test-Path "$resultsRoot\run-info.json") { Write-PackScrubbed "$resultsRoot\run-info.json" "$tmp\run-info.json" }
         # Which build this was: its source, version and commit, and how the kit ran it (Setup writes it).
         $bi = Join-Path $BuildsDir ("build-info\" + ($Name -replace '-(ss|sx)(-[^-]+)?$', '') + ".json")
-        if (Test-Path $bi) { Write-PackScrubbed $bi "$tmp\build-info.json" }
+        if (Test-Path $bi) {
+            Write-PackScrubbed $bi "$tmp\build-info.json"
+            $packed = Get-Content -LiteralPath "$tmp\build-info.json" -Raw | ConvertFrom-Json
+            $packed | Add-Member -NotePropertyName site_id -NotePropertyValue $siteId -Force
+            if ($siteVersion) { $packed.version = $siteVersion }
+            ($packed | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath "$tmp\build-info.json" -Encoding utf8
+        }
     }
     if ($gameLogs.Count -and -not $again) {
         New-Item -ItemType Directory -Force "$tmp\game-logs" | Out-Null
@@ -199,3 +272,4 @@ if ($size -gt $limit) {
         "Reduce the run's screenshot count/size or the game logs, then pack again.")
 }
 "pack: $zip {0:N1} MB ({1} files, {2} game logs) [$usedLabel]" -f ($size / 1MB), $lv.Files.Count, $gameLogs.Count
+"PACK_ZIP=$zip"

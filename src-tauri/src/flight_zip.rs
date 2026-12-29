@@ -75,7 +75,10 @@ fn metadata_for(flight: &Path, project: &Value) -> Metadata {
     let slug = text(&summary, "slug");
     let build_name = text(&summary, "build");
     let pc_info = serde_json::to_value(crate::pc_info::PcInfo::collect(project)).unwrap_or_else(|_| json!({}));
-    Metadata { build_info: build_info_for(project, slug, build_name), pc_info }
+    // The runner takes it of the file that it is about to start.
+    let result = read_json(&flight.join("measured/run/result.json")).unwrap_or(Value::Null);
+    let flown = result.pointer("/build/sha256").and_then(Value::as_str).filter(|sha256| sha256.len() == 64);
+    Metadata { build_info: build_info_for(project, slug, build_name, flown), pc_info }
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -102,11 +105,19 @@ fn find_by_slug<'a>(project: &'a Value, key: &str, slug: &str) -> Option<&'a Val
 /// The build's `build-info.json`: from the kit's `work\build-info\<slug>.json`, else made from the
 /// project's local build record or registry/queue entry so the metadata is always present. A build that was added as a
 /// program only has no source there: then its own `BUILD.txt` says which release it is.
-pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> Value {
+///
+/// `flown` is the SHA-256 of the program that flew. Meridian keeps the one of the time when a program was added, and a
+/// program that was built anew in its place since then flew as the old one.
+pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str, flown: Option<&str>) -> Value {
     let mut info = known_build_info(project, slug, build_name);
+    let added = text(&info, "sha256").to_string();
+    if let Some(flown) = flown.filter(|flown| !added.is_empty() && !added.eq_ignore_ascii_case(flown)) {
+        if text(&info, "commit") == added { info["commit"] = json!(flown); }
+        info["sha256"] = json!(flown);
+    }
     if text(&info, "source").is_empty() {
         let exe = find_by_slug(project, "local_builds", slug).map(|local| text(local, "exe")).filter(|exe| !exe.is_empty());
-        if let (Some(release), Some(info)) = (exe.and_then(|exe| release_of(Path::new(exe))), info.as_object_mut()) {
+        if let (Some(release), Some(info)) = (exe.and_then(|exe| release_of(Path::new(exe), flown)), info.as_object_mut()) {
             // Such as `larp-rtx-6a9850`, as the Activity Kit names the build. The site knows builds by the first part.
             let mark = slug.rsplit_once('-').map_or("", |(_, mark)| mark);
             let name = format!("{}-{mark}", release["display"].as_str().unwrap_or("")).trim_matches('-').to_string();
@@ -119,10 +130,11 @@ pub(crate) fn build_info_for(project: &Value, slug: &str, build_name: &str) -> V
 }
 
 /// The release that `BUILD.txt` names, in the folder of the build's program or the one above. The file counts only when it
-/// has the SHA-256 of exactly this program, so it cannot be of another version.
-fn release_of(exe: &Path) -> Option<serde_json::Map<String, Value>> {
+/// has the SHA-256 of exactly this program, so it cannot be of another version. `flown` is as in `build_info_for`: the
+/// file at `exe` can be a newer one by now.
+fn release_of(exe: &Path, flown: Option<&str>) -> Option<serde_json::Map<String, Value>> {
     let note = exe.ancestors().skip(1).take(2).find_map(|dir| fs::read_to_string(dir.join("BUILD.txt")).ok())?;
-    let sha256 = crate::sha256_file(exe);
+    let sha256 = flown.map_or_else(|| crate::sha256_file(exe), str::to_string);
     if sha256.len() != 64 || !note.to_ascii_lowercase().contains(&sha256.to_ascii_lowercase()) { return None; }
     let source = regex::Regex::new(r"https://github\.com/[A-Za-z0-9_.-]+/([A-Za-z0-9_-]+)").ok()?.captures(&note)?;
     let line = |key: &str| note.lines().find_map(|line| line.trim().strip_prefix(key)).map(str::trim).filter(|value| !value.is_empty());
@@ -502,7 +514,7 @@ mod tests {
         fs::write(bin.join("larp.exe"), "MZ program").unwrap();
         let project = json!({"build_dir": dir.0.to_string_lossy(), "local_builds": [{"slug": "larp-1a2b3c", "name": "larp", "exe": bin.join("larp.exe").to_string_lossy(), "version": "local"}]});
         fs::write(dir.0.join("build-info/larp-1a2b3c.json"), r#"{"name":"larp-1a2b3c","display":"larp","commit":"local"}"#).unwrap();
-        let info = || build_info_for(&project, "larp-1a2b3c", "larp");
+        let info = || build_info_for(&project, "larp-1a2b3c", "larp", None);
         assert_eq!((&info()["display"], info().get("source")), (&json!("larp"), None));
 
         let note = |sha: &str| fs::write(dir.0.join("Larp/BUILD.txt"), format!("LarpRTX - Windows\nNot official: https://github.com/someone/larp-rtx (a fork).\nTag: v0.4.2\nCommit: c5d6ac5563a8796e2e99729f030262d3ca98a40c\nlarp.exe SHA-256: {sha}\n")).unwrap();
@@ -513,6 +525,8 @@ mod tests {
         for (key, value) in [("name", "larp-rtx-1a2b3c"), ("slug", "larp-rtx-1a2b3c"), ("display", "larp-rtx"), ("source", "https://github.com/someone/larp-rtx"), ("version", "v0.4.2"), ("commit", "c5d6ac5563a8796e2e99729f030262d3ca98a40c"), ("sha256", sha.as_str())] {
             assert_eq!(info()[key], json!(value), "{key}");
         }
+        let newer = "cd".repeat(32);
+        assert_eq!(build_info_for(&project, "larp-1a2b3c", "larp", Some(&newer)).get("source"), None, "another program flew");
 
         let flight = dir.0.join("20261225T195847Z-larp-1a2b3c-series-s");
         fs::create_dir_all(&flight).unwrap();
@@ -573,10 +587,10 @@ mod tests {
         });
         fs::write(dir.0.join("build-info").join("dagorhir.json"),
             r#"{"name":"dagorhir","display":"Dagorhir","version":"v0.4.1","commit":"0c936088","ready":true}"#).unwrap();
-        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir")["display"], json!("Dagorhir"));
-        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir")["version"], json!("v0.4.1"));
+        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir", Some(&"cd".repeat(32)))["display"], json!("Dagorhir"));
+        assert_eq!(build_info_for(&project, "dagorhir", "Dagorhir", None)["version"], json!("v0.4.1"));
 
-        let local = build_info_for(&project, "mothercore-753bc6", "mothercore");
+        let local = build_info_for(&project, "mothercore-753bc6", "mothercore", None);
         assert_eq!(local["name"], json!("mothercore"));
         assert_eq!(local["display"], json!("mothercore"));
         assert_eq!(local["version"], json!("local"));
@@ -585,5 +599,28 @@ mod tests {
         assert_eq!(local["runExe"], json!("mothercore.exe"));
         assert_eq!(local["local"], json!(true));
         assert_eq!(local["ready"], json!(true));
+    }
+
+    #[test]
+    fn a_program_built_anew_in_its_place_is_named_by_what_flew() {
+        let dir = crate::build_repairs::ScratchFolder::new("flightrebuilt").unwrap();
+        let (added, flown) = ("ab".repeat(32), "cd".repeat(32));
+        let project = json!({"build_dir": dir.0, "local_builds": [
+            {"slug": "mine-ababab", "name": "mine", "exe": dir.0.join("mine.exe"), "version": "local", "sha256": added}]});
+        let flight = dir.0.join("20261229T005011Z-mine-ababab-series-s");
+        let run = flight.join("measured/run");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(flight.join("freecam.json"), r#"{"slug":"mine-ababab","build":"mine","status":"complete"}"#).unwrap();
+        let ids = |info: &Value| [text(info, "sha256").to_string(), text(info, "commit").to_string()];
+        let zipped = || {
+            let (zip, _) = write(&flight, &project).unwrap();
+            let mut raw = String::new();
+            zip::ZipArchive::new(File::open(zip).unwrap()).unwrap().by_name("build-info.json").unwrap().read_to_string(&mut raw).unwrap();
+            ids(&serde_json::from_str(&raw).unwrap())
+        };
+        // A flight that failed before the runner looked at the program.
+        assert_eq!(zipped(), [added.clone(), added.clone()]);
+        fs::write(run.join("result.json"), json!({"schema": 1, "status": "ok", "build": {"sha256": flown}}).to_string()).unwrap();
+        assert_eq!(zipped(), [flown.clone(), flown.clone()]);
     }
 }

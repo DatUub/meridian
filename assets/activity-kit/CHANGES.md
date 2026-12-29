@@ -6,6 +6,35 @@
 - Prepare shaders with the pass environment, including the console, ray tracing switches and restored defaults.
 - Retry black output unchanged. Confirm that the original settings fail and changing only the suspect switch works.
 
+## 27 Dec 2026: Ctrl+C ends the bench of the Python kit
+
+- In the Python kit (`universal/`), Ctrl+C closed the game, but the bench went on. It took the stopped pass for one
+  that failed: it ran the pass again, looked for the switch to blame with more passes, or started the next pass, and
+  each of them needed its own Ctrl+C. Now the first Ctrl+C ends the bench with exit code 130. The run that was
+  stopped gets no ZIP and is not written to `results/done.txt`, so the next start runs it again.
+- With the plain profile (`run-fairkit`), the run that was stopped keeps its results and its ZIP as before, and the
+  runs after it no longer start.
+
+## 27 Dec 2026: game paths with other letters, and a bench window that ends
+
+- Setup saved `config.ps1` as UTF-8 without a byte order mark, and Windows PowerShell reads such a script in the code
+  page of the PC. A game path with a letter outside ASCII (an umlaut, an accent, Cyrillic) came back as other letters,
+  so the bench said "Game not found" although Setup had found the game. Setup now saves the file with the mark when
+  it has such a letter. If you have this problem, run Setup again: it asks for the game once more and saves the path
+  right. A file with ASCII only stays as it was.
+- Without administrator rights, "2 - Run bench.cmd" starts the bench in a hidden elevated window and shows its log.
+  When something closed that window, or Windows ended it, the first window waited for ever. It now ends with a STOP
+  message and exit code 1.
+
+## 27 Dec 2026: a rerun no longer carries the results of an earlier run
+
+- The results folder of a build is used again when the build is run again, and by the PowerShell kit for its second
+  try with a larger shader heap. When the new run stopped early, the results, logs and pictures of the passes that it
+  did not reach stayed from the earlier run, and `fair.json`, `site.json` and the ZIP carried them as this run's. Both
+  kits now remove what an earlier run wrote there when a run starts. The copies of the saves (`data_*`) stay, and the
+  ZIP of the earlier run is not touched. What cannot be removed, such as the log of a game that is still open, stays
+  in the folder and the ZIP, and the kit names it in its output.
+
 ## 26 Dec 2026: QFV starts again (temporary)
 
 - QFV v0.4.0 never finished the first frame of the world with `ASYNC_PIPELINES=0` and ended itself after 30 s. Both kits

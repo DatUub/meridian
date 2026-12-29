@@ -1,5 +1,5 @@
 //! Application shell: window state, sidebar, top bar and view dispatch.
-use crate::data::{active_kit, arr, build_has_exe, flight_id, is_finished_flight, num, obj, s};
+use crate::data::{active_kit, arr, bool_at, build_has_exe, flight_id, is_finished_flight, num, obj, s};
 use crate::frames::FrameStore;
 use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, ButtonKind, NavIcon};
@@ -120,13 +120,70 @@ pub(crate) struct QueueDrag {
     pub slot: usize,
 }
 
+/// What the NVIDIA driver holds for the chosen build. It takes a quarter of a second to say so, so a worker asks.
+#[derive(Default)]
+pub(crate) struct HeapReading {
+    slug: Option<String>,
+    value: Value,
+    asked: bool,
+    answer: Option<std::sync::mpsc::Receiver<Value>>,
+}
+
+impl HeapReading {
+    /// Asks the driver again. The reading of before stays until its answer.
+    pub(crate) fn forget(&mut self) {
+        self.asked = false;
+    }
+
+    pub(crate) fn of(&mut self, slug: Option<&str>, ctx: &Context) -> &Value {
+        self.of_with(slug, ctx, bridge::builds::builds_heap_state)
+    }
+
+    fn of_with(&mut self, slug: Option<&str>, ctx: &Context, read: impl FnOnce(&str) -> Value + Send + 'static) -> &Value {
+        if self.slug.as_deref() != slug {
+            *self = Self { slug: slug.map(str::to_owned), ..Default::default() };
+        }
+        match self.answer.as_ref().map(|answer| answer.try_recv()) {
+            Some(Ok(value)) => {
+                self.value = value;
+                self.answer = None;
+            }
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => self.answer = None,
+            _ => {}
+        }
+        if let Some(slug) = self.slug.clone().filter(|_| !self.asked && self.answer.is_none()) {
+            self.asked = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.answer = Some(rx);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read(&slug));
+                ctx.request_repaint();
+            });
+        }
+        &self.value
+    }
+}
+
+/// The window was to be closed while it runs something, and the user is asked what to do.
+#[derive(Default)]
+struct Closing {
+    /// "Stop it and close" was pressed: the window closes as soon as nothing runs.
+    stopping: bool,
+    /// Why the last Abort did not work.
+    failure: Option<String>,
+}
+
 pub struct MeridianApp {
     kit_tab: KitTab,
     pub(crate) show_mcp: bool,
     pub(crate) cache_ui: crate::views::kit::CacheUi,
+    pub(crate) allow_ui: crate::views::kit::AllowUi,
     pub(crate) view: View,
     pub(crate) snapshot: Value,
     next_live_poll: Instant,
+    was_running: bool,
+    closing: Option<Closing>,
     pub(crate) builds_ui: crate::views::builds::BuildsUi,
     pub(crate) freecam_ui: crate::views::freecam::FreecamUi,
     pub(crate) settings_ui: crate::views::settings::SettingsUi,
@@ -135,8 +192,7 @@ pub struct MeridianApp {
     pub(crate) palette: Palette,
     pub(crate) notice: Option<Notice>,
     pub(crate) selected_build: Option<String>,
-    pub(crate) sidebar_heap_slug: Option<String>,
-    pub(crate) sidebar_heap: Value,
+    pub(crate) heap: HeapReading,
     pub(crate) queue_drag: Option<QueueDrag>,
     pub(crate) queue_selected: HashSet<String>,
     pub(crate) open_errors: HashSet<String>,
@@ -152,6 +208,7 @@ pub struct MeridianApp {
 impl MeridianApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
+        bridge::settle_rows_at_start();
         Self::from_snapshot(&cc.egui_ctx, bridge::snapshot())
     }
 
@@ -159,11 +216,15 @@ impl MeridianApp {
         let palette = Palette::from_snapshot(&snapshot);
         theme::apply_style(ctx, &palette);
         let freecam = active_kit(&snapshot).key == "freecam";
+        let was_running = snapshot["live"]["running"] == true;
         let mut app = Self {
             view: View::Benchmarks,
             kit_tab: KitTab::Overview,
             show_mcp: false,
             cache_ui: Default::default(),
+            allow_ui: Default::default(),
+            was_running,
+            closing: None,
             snapshot,
             builds_ui: Default::default(),
             freecam_ui: Default::default(),
@@ -173,8 +234,7 @@ impl MeridianApp {
             palette,
             notice: None,
             selected_build: None,
-            sidebar_heap_slug: None,
-            sidebar_heap: Value::Null,
+            heap: HeapReading::default(),
             queue_drag: None,
             queue_selected: HashSet::new(),
             open_errors: HashSet::new(),
@@ -187,11 +247,20 @@ impl MeridianApp {
             frames: FrameStore::default(),
         };
         app.sync_defaults();
+        app.notice = app.load_error();
         app
     }
 
     pub(crate) fn set_notice(&mut self, text: impl Into<String>, tone: Tone) {
         self.notice = Some(Notice { text: text.into(), tone });
+    }
+
+    /// Why Meridian could not read its saved settings. Empty ones stand in for them and nothing is saved until it can,
+    /// so each page says it again. Settings that were damaged are said too, until something is saved.
+    fn load_error(&self) -> Option<Notice> {
+        [("load_error", Tone::Red), ("settings_lost", Tone::Amber)].into_iter()
+            .map(|(key, tone)| Notice { text: s(&self.snapshot, key).to_string(), tone })
+            .find(|notice| !notice.text.is_empty())
     }
 
     pub(crate) fn refresh_snapshot(&mut self, ctx: &Context) {
@@ -202,9 +271,12 @@ impl MeridianApp {
             self.palette = palette;
         }
         self.snapshot = snapshot;
-        self.sidebar_heap_slug = None;
+        self.heap.forget();
         self.sync_defaults();
         self.set_notice("State refreshed from the shared Meridian store.", Tone::Info);
+        if let Some(error) = self.load_error() {
+            self.notice = Some(error);
+        }
     }
 
     pub(crate) fn active_kit_key(&self) -> String {
@@ -217,7 +289,7 @@ impl MeridianApp {
                 if widgets::segment_button(ui, &self.palette, title, None, self.kit_tab == tab, true).clicked() {
                     self.kit_tab = tab;
                     self.confirm_remove_kit = false;
-                    self.notice = None;
+                    self.notice = self.load_error();
                 }
             }
         });
@@ -232,7 +304,7 @@ impl MeridianApp {
 
     pub(crate) fn navigate(&mut self, view: View) {
         if self.view != view {
-            self.notice = None;
+            self.notice = self.load_error();
             self.confirm_remove_kit = false;
             self.queue_drag = None;
             if view != View::Kit {
@@ -304,7 +376,8 @@ impl MeridianApp {
     fn sync_compare_defaults(&mut self) {
         if self.results.compare_a.is_none() {
             let flights = arr(obj(&self.snapshot, "freecam"), "history");
-            let first = flights.iter().find(|flight| is_finished_flight(flight));
+            // As in the web page, one that may be compared.
+            let first = flights.iter().find(|flight| is_finished_flight(flight) && bool_at(flight, "comparable"));
             self.results.compare_a = first.map(flight_id);
         }
     }
@@ -393,15 +466,7 @@ impl MeridianApp {
             .as_deref()
             .and_then(|slug| builds.iter().find(|card| s(card, "slug") == slug))
             .cloned();
-        if self.sidebar_heap_slug != selected_slug {
-            self.sidebar_heap_slug = selected_slug;
-            let heap = self
-                .sidebar_heap_slug
-                .as_deref()
-                .map(bridge::builds::builds_heap_state)
-                .unwrap_or(Value::Null);
-            self.sidebar_heap = heap;
-        }
+        let heap = self.heap.of(selected_slug.as_deref(), ui.ctx()).clone();
 
         let p = &self.palette;
         let project = obj(&self.snapshot, "project");
@@ -439,7 +504,7 @@ impl MeridianApp {
         } else {
             ("Queue".to_string(), "Empty".to_string(), Tone::Neutral, None)
         };
-        let (heap_value, heap_tone, heap_tooltip) = heap_check(selected_card.as_ref(), &self.sidebar_heap);
+        let (heap_value, heap_tone, heap_tooltip) = heap_check(selected_card.as_ref(), &heap);
         let heap_row = ("Heap".to_string(), heap_value, heap_tone, Some(heap_tooltip));
         let rows: [(String, String, Tone, Option<String>); 5] =
             [game_row, build_row, capture_row, queue_row, heap_row];
@@ -518,23 +583,109 @@ impl MeridianApp {
         }
         ui.add_space(10.0);
     }
+
+    /// Takes the new live status and says whether a run ended since the last one. The Freecam page writes each status it
+    /// polls into the snapshot, so what ran before has its own field.
+    fn take_live(&mut self, live: Value) -> bool {
+        let running = live["running"] == true;
+        self.snapshot["live"] = live;
+        std::mem::replace(&mut self.was_running, running) && !running
+    }
+
+    /// Shows what the backend answered to an Abort of the Benchmarks page or of the question below, on any page.
+    fn show_abort_answer(&mut self) {
+        // The Freecam page polls by itself.
+        let freecam_open = self.view == View::Kit && self.kit_tab == KitTab::Freecam;
+        if self.bench_ui.waits_for_abort_answer() && !freecam_open {
+            self.bench_ui.poll_events(self.freecam_ui.aborting);
+        }
+        let Some((message, tone)) = self.bench_ui.take_abort_answer() else { return; };
+        if let Some(closing) = &mut self.closing {
+            closing.failure = (tone == Tone::Red).then_some(message);
+        } else {
+            self.set_notice(message, tone);
+        }
+    }
+
+    /// A run, a recording or a Build ends with the window, so closing it asks first.
+    fn ask_before_close(&mut self, ctx: &Context, busy: impl FnOnce() -> bool) {
+        let requested = ctx.input(|i| i.viewport().close_requested());
+        if !requested && self.closing.is_none() {
+            return;
+        }
+        if !busy() {
+            // When it ended by itself, before an answer, the window stays: nothing is lost with one more click.
+            if self.closing.take().is_some_and(|closing| closing.stopping) && !requested {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        }
+        if requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            // Closed from the taskbar, the question would stay out of sight.
+            if ctx.input(|i| i.viewport().minimized) == Some(true) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            }
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let closing = self.closing.get_or_insert_with(Closing::default);
+        let p = &self.palette;
+        let what = running_words(obj(&self.snapshot, "live"), &bridge::builds::builds_build_status());
+        let (mut keep, mut stop) = (false, false);
+        egui::Modal::new(egui::Id::new("ask_before_close")).frame(Frame::NONE).show(ctx, |ui| {
+            ui.set_width(440.0);
+            widgets::card(ui, p, |ui| {
+                let line = |ui: &mut Ui, text: &str, color: egui::Color32| {
+                    ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap().selectable(false));
+                };
+                widgets::heading(ui, p, "Close Meridian?", 15.0);
+                ui.add_space(4.0);
+                line(ui, &what, p.text);
+                line(ui, if closing.stopping {
+                    "Meridian stops it and closes when it has ended. Press \"Stop it and close\" again to end it at once."
+                } else {
+                    "It ends when the window closes."
+                }, p.muted);
+                if let Some(failure) = &closing.failure {
+                    line(ui, failure, p.red);
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    stop = widgets::small_button(ui, p, "Stop it and close", ButtonKind::Danger, true).clicked();
+                    // After an Abort it does not go on, but the window can stay.
+                    let label = if closing.stopping { "Keep the window open" } else { "Keep running" };
+                    keep = widgets::small_button(ui, p, label, ButtonKind::Secondary, true).clicked();
+                });
+            });
+        });
+        if stop {
+            closing.stopping = true;
+            closing.failure = self.bench_ui.abort().err();
+        } else if keep {
+            self.closing = None;
+        }
+    }
 }
 
 impl eframe::App for MeridianApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if Instant::now() >= self.next_live_poll {
-            let was_running = self.snapshot["live"]["running"] == true;
-            self.snapshot["live"] = bridge::live_snapshot();
-            if was_running && self.snapshot["live"]["running"] != true {
+            if self.take_live(bridge::live_snapshot()) {
                 self.snapshot = bridge::snapshot();
-                self.sidebar_heap_slug = None;
+                self.heap.forget();
                 self.sync_defaults();
             } else if self.snapshot["live"]["running"] == true {
                 self.snapshot["queue"] = bridge::current_queue();
             }
             self.next_live_poll = Instant::now() + Duration::from_secs(1);
         }
+        if bool_at(&self.snapshot["pcSpec"], "pending") {
+            if let Some(spec) = bridge::pc_spec_when_known() {
+                self.snapshot["pcSpec"] = spec;
+            }
+        }
         ctx.request_repaint_after(self.next_live_poll.saturating_duration_since(Instant::now()));
+        self.show_abort_answer();
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.refresh_snapshot(ctx);
         }
@@ -580,6 +731,22 @@ impl eframe::App for MeridianApp {
         if refresh {
             self.refresh_snapshot(ctx);
         }
+        self.ask_before_close(ctx, bridge::flights::busy);
+    }
+}
+
+/// What this window runs, for the question before it closes.
+fn running_words(live: &Value, build: &Value) -> String {
+    if build["running"] == true {
+        return format!("The Build of {} is running.", s(build, "name"));
+    }
+    let label = s(live, "label");
+    match s(live, "state") {
+        "RECORDER" => "The route recorder is open. A recording that is not saved is lost.".to_string(),
+        "PREPARING" => "The run queue is running.".to_string(),
+        // The status is of another Meridian, or it is not there yet.
+        _ if live["running"] != true || live["elsewhere"] == true || label.is_empty() => "A run is starting or ending.".to_string(),
+        _ => format!("{label} is running."),
     }
 }
 
@@ -730,6 +897,144 @@ fn sidebar_nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active
         if active { p.text } else if hovered { p.text } else { p.muted },
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+#[test]
+fn closing_the_window_asks_first_while_something_runs() {
+    use egui::{ViewportCommand, ViewportEvent, ViewportId};
+    let ctx = Context::default();
+    theme::setup_fonts(&ctx);
+    let mut app = MeridianApp::from_snapshot(&ctx, serde_json::json!({"live":{"running":true,"state":"FREECAM","label":"Freecam Series S"}}));
+    let frame = |app: &mut MeridianApp, close: bool, busy: bool| {
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 860.))),
+            ..Default::default()
+        };
+        if close {
+            input.viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        }
+        let output = ctx.run(input, |ctx| app.ask_before_close(ctx, || busy));
+        let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+        (commands.contains(&ViewportCommand::CancelClose), commands.contains(&ViewportCommand::Close))
+    };
+    assert_eq!(frame(&mut app, true, false), (false, false), "nothing runs, so the window just closes");
+    assert!(app.closing.is_none());
+
+    assert_eq!(frame(&mut app, true, true), (true, false));
+    assert!(app.closing.is_some());
+    assert_eq!(frame(&mut app, false, false), (false, false), "it ended before an answer");
+    assert!(app.closing.is_none());
+
+    frame(&mut app, true, true);
+    app.closing.as_mut().unwrap().stopping = true;
+    assert_eq!(frame(&mut app, false, true), (false, false), "it still ends");
+    assert_eq!(frame(&mut app, false, false), (false, true));
+    assert!(app.closing.is_none());
+}
+
+#[test]
+fn the_question_before_closing_names_what_runs() {
+    use serde_json::json;
+    let words = |live: Value| running_words(&live, &json!({"running":false,"name":"Old"}));
+    assert_eq!(running_words(&Value::Null, &json!({"running":true,"name":"Demo"})), "The Build of Demo is running.");
+    assert_eq!(words(json!({"running":true,"state":"FREECAM","label":"Freecam Series S"})), "Freecam Series S is running.");
+    assert_eq!(words(json!({"running":true,"state":"PREPARING","label":""})), "The run queue is running.");
+    assert!(words(json!({"running":true,"state":"RECORDER","label":"Route recorder"})).contains("not saved"));
+    assert_eq!(words(json!({"running":true,"elsewhere":true,"label":"Freecam"})), "A run is starting or ending.");
+}
+
+#[test]
+fn each_entry_of_the_sidebar_opens_its_page() {
+    use egui::{Event, Modifiers, PointerButton};
+    let ctx = Context::default();
+    theme::setup_fonts(&ctx);
+    let mut app = MeridianApp::from_snapshot(&ctx, serde_json::json!({}));
+    let mut frame = |events: Vec<Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 860.))),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.show_sidebar(ctx));
+        app.view
+    };
+    frame(Vec::new());
+    let entries = [(153., View::Builds), (186., View::Kit), (219., View::Results), (252., View::Tools), (285., View::Settings), (120., View::Benchmarks)];
+    for quick in [false, true] {
+        for (y, view) in entries {
+            let pos = Pos2::new(112., y);
+            let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            let click = [Event::PointerMoved(pos), button(true), button(false)];
+            // A quick tap has all three between two frames.
+            let after = if quick { frame(click.to_vec()) } else { click.map(|event| frame(vec![event]))[2] };
+            assert!(after == view, "the entry at {y}, quick: {quick}");
+        }
+    }
+}
+
+#[test]
+fn drawing_a_page_leaves_the_state_as_it_was() {
+    use serde_json::json;
+    let ctx = Context::default();
+    theme::setup_fonts(&ctx);
+    let flight = |at: u32| json!({"dir": format!("C:/flights/{at}"), "build": "Demo", "complete": true, "comparable": true, "measured": {"fps": 60.0}});
+    for state in [json!({}), json!({"freecam": {"history": [flight(1), flight(2)]}, "builds": [{"slug": "demo", "name": "Demo"}]})] {
+        let mut app = MeridianApp::from_snapshot(&ctx, state.clone());
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| { app.view_results(ui); app.view_builds(ui); });
+            });
+        }
+        for key in ["freecam", "builds"] {
+            let empty = |value: &Value| value.is_null() || *value == json!({"history": null});
+            assert!(app.snapshot[key] == state[key] || empty(&app.snapshot[key]) && empty(&state[key]), "{key}: {}", app.snapshot[key]);
+        }
+    }
+}
+
+#[test]
+fn the_heap_of_the_driver_is_read_beside_the_window() {
+    use serde_json::json;
+    let ctx = Context::default();
+    let mut heap = HeapReading::default();
+    let wait = |heap: &mut HeapReading, slug: &str, wanted: &Value| {
+        for _ in 0..500 {
+            if heap.of_with(Some(slug), &ctx, |_| panic!("asked already")) == wanted { return; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("no answer");
+    };
+    assert!(heap.of_with(None, &ctx, |_| panic!("no build")).is_null());
+    assert!(heap.of_with(Some("a"), &ctx, |slug| json!(slug)).is_null(), "it does not wait");
+    wait(&mut heap, "a", &json!("a"));
+    heap.forget();
+    assert_eq!(heap.of_with(Some("a"), &ctx, |_| json!("new")), &json!("a"), "the old one until the answer");
+    wait(&mut heap, "a", &json!("new"));
+    assert!(heap.of_with(Some("b"), &ctx, |slug| json!(slug)).is_null(), "never that of another build");
+    wait(&mut heap, "b", &json!("b"));
+}
+
+#[test]
+fn a_run_that_ends_on_the_freecam_page_is_noticed() {
+    use serde_json::json;
+    let mut app = MeridianApp::from_snapshot(&Context::default(), json!({"live":{"running":false}}));
+    assert!(!app.take_live(json!({"running":true})));
+    app.snapshot["live"] = json!({"running":false}); // as the Freecam page does
+    assert!(app.take_live(json!({"running":false})));
+    assert!(!app.take_live(json!({"running":false})));
+}
+
+#[test]
+fn settings_that_cannot_be_read_are_said_on_every_page() {
+    let mut app = MeridianApp::from_snapshot(&Context::default(), serde_json::json!({"load_error":"Access is denied."}));
+    for view in [View::Builds, View::Kit] {
+        let notice = app.notice.take().unwrap();
+        assert_eq!((notice.text.as_str(), notice.tone), ("Access is denied.", Tone::Red));
+        app.navigate(view);
+    }
+    assert!(app.notice.is_some());
+    let lost = MeridianApp::from_snapshot(&Context::default(), serde_json::json!({"settings_lost":"Started with empty ones."})).notice.unwrap();
+    assert_eq!((lost.text.as_str(), lost.tone), ("Started with empty ones.", Tone::Amber));
 }
 
 #[test]

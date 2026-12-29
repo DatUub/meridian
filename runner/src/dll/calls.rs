@@ -110,6 +110,7 @@ pub struct SceneNatives {
     pub no_wanted: Option<Result<NoWantedCmds, ()>>,
     pub traffic: Option<Result<TrafficCmds, ()>>,
     pub probe: Option<Result<ProbeCmds, ()>>,
+    pub explosion: Option<Result<usize, ()>>,
 }
 
 impl SceneNatives {
@@ -147,6 +148,20 @@ impl SceneNatives {
             let found = unsafe { scan::resolve_in_image(base, &want) };
             let rvas: Option<Vec<usize>> = found.into_iter().collect();
             rvas.and_then(|v| v.try_into().ok()).map(|rvas| TrafficCmds { rvas }).ok_or(())
+        });
+        res.ok()
+    }
+
+    /// Resolves the command for `explosions` uniquely in `base`, caching the
+    /// result.
+    ///
+    /// # Safety
+    /// `base` is the checked PE image of the title.
+    pub unsafe fn explosion(&mut self, base: usize) -> Option<usize> {
+        let res = *self.explosion.get_or_insert_with(|| {
+            // SAFETY: checked PE image.
+            let found = unsafe { scan::resolve_in_image(base, &[title::ADD_EXPLOSION.number]) };
+            found.first().copied().flatten().ok_or(())
         });
         res.ok()
     }
@@ -437,6 +452,12 @@ impl Title {
     }
 
     /// At once, and the title keeps it.
+    /// Sets off an explosion at `pos`, found by `SceneNatives::explosion`.
+    pub unsafe fn add_explosion(self, rva: usize, pos: [f32; 3], kind: u32) {
+        // SAFETY: as `call_rva`.
+        unsafe { self.call_rva(rva, &explosion_cells(pos, kind)) };
+    }
+
     pub unsafe fn set_weather(self, hash: u32) {
         // SAFETY: as `call`.
         unsafe { self.call(&title::SET_WEATHER, &weather_cells(hash)) };
@@ -449,9 +470,106 @@ impl Title {
         unsafe { self.call(&title::SET_FOCUS, &[a, b, c, d]) };
     }
 }
+/// The cells of an explosion, in VIper's order: seen, heard and with its full
+/// damage. The camera is not shaken: a shake would move the picture away from
+/// the route, and the judge takes that for a camera that is not ours.
+pub fn explosion_cells(pos: [f32; 3], kind: u32) -> [u64; 8] {
+    let [a, b] = cells(pos);
+    let (damage, heard, unseen, shake) = (u64::from(1.0f32.to_bits()), 1, 0, 0);
+    [a, b, u64::from(kind), 0, damage, heard, unseen, shake]
+}
+
+/// A title for the tests of this folder: an image of the real size, of which
+/// only the commands and a few words are there. The scripts run, there is a
+/// player object, and every command answers with zeroes, but for the player.
+#[cfg(test)]
+pub mod fake {
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc,
+    };
+
+    use super::{Args, Title};
+    use crate::title;
+
+    /// Both cells of the player's entity; 0 is no player.
+    pub static PLAYER: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system-unwind" fn nothing(_: *mut Args) {}
+
+    unsafe extern "system-unwind" fn player(a: *mut Args) {
+        let p = PLAYER.load(SeqCst);
+        // SAFETY: the cells that `call_rva` hands over.
+        unsafe {
+            (*a).ret.write(p);
+            (*a).ret.add(1).write(p);
+        }
+    }
+
+    /// Makes room for `size` bytes at `rva`; a second time changes nothing.
+    unsafe fn commit(base: usize, rva: usize, size: usize) -> *mut u8 {
+        let at = base + rva;
+        let from = at & !0xfff;
+        // SAFETY: inside the reserved block.
+        let page = unsafe {
+            VirtualAlloc(from as *const _, at + size - from, MEM_COMMIT, PAGE_EXECUTE_READWRITE)
+        };
+        assert!(!page.is_null());
+        at as *mut u8
+    }
+
+    /// The same image for every test.
+    pub fn title() -> Title {
+        static BASE: OnceLock<usize> = OnceLock::new();
+        let lay_out = || {
+            // SAFETY: a new block, written only where it was committed.
+            unsafe {
+                let size = title::IMAGE_SIZE as usize;
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_READWRITE);
+                assert!(!base.is_null());
+                let base = base as usize;
+                let commands = title::USED.iter().map(|c| c.rva);
+                // The camera's lock and maker too: no camera is made.
+                let others = [title::LOCK_TAKE, title::LOCK_GIVE, title::NEW_CAMERA];
+                for rva in commands.chain(others) {
+                    let to: unsafe extern "system-unwind" fn(*mut Args) =
+                        if rva == title::PLAYER_PED_ID.rva { player } else { nothing };
+                    // `mov rax, to; jmp rax`
+                    let mut code = vec![0x48, 0xb8];
+                    code.extend((to as usize).to_le_bytes());
+                    code.extend([0xff, 0xe0]);
+                    let at = commit(base, rva, code.len());
+                    at.copy_from_nonoverlapping(code.as_ptr(), code.len());
+                }
+                for rva in [title::SCRIPTS_RUN, title::PLAYER_OBJECT] {
+                    commit(base, rva, 8).cast::<u64>().write(1);
+                }
+                // The clock and the engine's frame, all 0.
+                commit(base, title::HOUR, 8);
+                commit(base, title::ENGINE_MS, 8);
+                base
+            }
+        };
+        Title { base: *BASE.get_or_init(lay_out) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_explosion_has_the_cells_of_the_title() {
+        let c = explosion_cells([1.0, 2.0, 3.0], 7);
+        let bits = |f: f32| u64::from(f.to_bits());
+        assert_eq!(c.len(), title::ADD_EXPLOSION.argc);
+        assert_eq!((c[0], c[1]), (bits(1.0) | bits(2.0) << 32, bits(3.0)));
+        // The kind, VIper's 0, the damage, heard, not unseen, no shake.
+        assert_eq!(c[2..], [7, 0, bits(1.0), 1, 0, bits(0.0)]);
+    }
 
     #[test]
     fn a_put_has_the_cells_of_the_title() {

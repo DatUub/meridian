@@ -29,6 +29,24 @@ pub struct Rows {
     pub without_time: usize,
 }
 
+impl Rows {
+    /// A line for the report when rows of the game have `NA` in place of a
+    /// number. The flight is judged as before: a row without a time is left
+    /// out, and a frame without `MsGPUBusy` counts. `meridian-audit` asks for
+    /// all three numbers in every row, so the same capture fails its gates G3
+    /// and G5.
+    pub fn na_note(&self) -> Option<String> {
+        let no_gpu = self.rows.iter().filter(|r| r.gpu_ms.is_none()).count();
+        (no_gpu + self.without_time > 0).then(|| {
+            format!(
+                "capture: {no_gpu} frames have NA for MsGPUBusy and {} rows have no time; \
+                 meridian-audit fails G3 and G5 for such a capture",
+                self.without_time
+            )
+        })
+    }
+}
+
 /// Reads the rows of process `pid`.
 pub fn read(csv: &str, pid: u32) -> Result<Rows, String> {
     let csv = csv.strip_prefix('\u{feff}').unwrap_or(csv);
@@ -231,6 +249,28 @@ mod tests {
         let first = &r.rows[0];
         assert_eq!((first.start, first.ms, first.gpu_ms), (6_116_775_381_852, 16.5, Some(3.5)));
         assert_eq!((r.rows[1].swap_chain.as_str(), r.rows[1].gpu_ms), ("0xB", None));
+    }
+
+    #[test]
+    fn rows_that_the_verifier_refuses_are_named() {
+        let whole = Rows { rows: vec![row(1, 16.0), row(2, 16.0)], ..Rows::default() };
+        assert_eq!(whole.na_note(), None);
+        // `NA` for MsGPUBusy keeps the frame, `NA` for a time leaves the row
+        // out: meridian-audit fails on both.
+        let csv = format!(
+            "{HEAD}\n\
+             a,1,0xA,Other,16.0,5,NA\n\
+             a,1,0xA,Other,NA,6,NA\n\
+             a,1,0xA,Other,16.0,NA,1.0\n\
+             a,1,0xA,Other,16.0,8,1.0\n"
+        );
+        let r = read(&csv, 1).unwrap();
+        assert_eq!((r.rows.len(), r.without_time), (2, 2));
+        let note = r.na_note().unwrap();
+        assert!(note.contains("1 frames have NA for MsGPUBusy and 2 rows have no time"), "{note}");
+        assert!(note.contains("meridian-audit fails G3 and G5"), "{note}");
+        let no_time = Rows { without_time: 3, ..Rows::default() };
+        assert!(no_time.na_note().unwrap().contains("0 frames have NA for MsGPUBusy and 3 rows"));
     }
 
     #[test]

@@ -14,6 +14,9 @@ param(
     [string]$SwitchesPath = '',               # preflight check/restore target (defaults to fair\switches.json); test hook
     [string]$PresentMonPath = ''              # PresentMon override, validated by the Intel check; test hook
 )
+# A program that reads this output through a pipe gets the paths of the ZIPs from it. Windows PowerShell writes a
+# pipe in the PC's OEM code page, which turns the letters of a folder name that it does not have into "?".
+if ([Console]::IsOutputRedirected) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {} }
 $dir = $PSScriptRoot
 
 # Checks fair\switches.json: non-empty (48 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
@@ -148,9 +151,11 @@ exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
     Write-Host 'Frame times need administrator rights: asking Windows to relaunch elevated (accept the UAC prompt)...' -ForegroundColor Yellow
+    $elevated = $null
     try {
         # Hidden: the elevated run writes everything to $elevLog, which this window and Dora's live console follow.
-        Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -ErrorAction Stop | Out-Null
+        # -PassThru: this window has to see when that run is gone.
+        $elevated = Start-Process -FilePath $psExe -Verb RunAs -WindowStyle Hidden -WorkingDirectory $dir -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-EncodedCommand', $encoded) -PassThru -ErrorAction Stop
     } catch {
         Write-Host ''
         Write-Host 'STOP: elevation was declined or could not start.' -ForegroundColor Red
@@ -161,9 +166,16 @@ exit `$rc
     $offset = 0L
     $isUnicode = $false
     $detected = $false
+    $stuck = 0
     while ($true) {
+        # First whether the elevated run is gone, then its completion marker, which it writes before it ends. A run
+        # that is gone without a marker was closed or ended by Windows: nothing more comes from it, and this
+        # window would wait for ever.
+        $gone = $false
+        if ($elevated) { try { $gone = $elevated.HasExited } catch { } }
         $logExists = Test-Path -LiteralPath $elevLog
         $doneExists = Test-Path -LiteralPath $donePath
+        $before = $offset
         if ($logExists) {
             $fs = $null
             try {
@@ -202,10 +214,13 @@ exit `$rc
                 if ($fs) { $fs.Dispose() }
             }
         }
-        if ($doneExists) {
+        if ($doneExists -or $gone) {
             if (-not $logExists) { break }
             $len = (Get-Item -LiteralPath $elevLog -ErrorAction SilentlyContinue).Length
             if ($null -eq $len -or $len -le $offset) { break }
+            # Nothing writes to the log any more: an end that cannot be read in ten tries is not waited for.
+            if ($offset -eq $before) { $stuck++ } else { $stuck = 0 }
+            if ($stuck -ge 10) { break }
         }
         Start-Sleep -Milliseconds 300
     }
@@ -214,6 +229,8 @@ exit `$rc
     if (Test-Path -LiteralPath $donePath) {
         try { $elevRc = [int]((Get-Content -LiteralPath $donePath -Raw -ErrorAction Stop).Trim()) } catch { $elevRc = 1 }
         Remove-Item -LiteralPath $donePath -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Host 'STOP: the elevated run is gone and left no result: something closed it, or Windows ended it. Close the game if it is still open, then start the bench again.' -ForegroundColor Red
     }
     exit $elevRc
 }
@@ -374,8 +391,11 @@ try {
         if ($f.Count -gt 6 -and $f[6]) { $a.DataEnv = $f[6] }
         $a.Rt = if ($f.Count -gt 7 -and $f[7]) { $f[7] } else { 'none' }
         & "$dir\scripts\run_bench.ps1" @a *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log"
+        $runExit = $LASTEXITCODE   # run_bench.ps1 ends with "exit 0"; another number is a run that stopped before
         # switches.json must be pristine before this run is packed (Find-Culprit is in-memory only; this catches leaks).
         Restore-Switches
+        # A run that stopped before it measured anything is not done: the next start of the bench runs it again.
+        if ($runExit) { "$($next.Name) stopped before it measured anything (exit $runExit), so it is not marked as done."; exit $runExit }
         Add-Content "$resultsDir\done.txt" $next.Name
         $sessionDone += $next.Name
         & "$dir\scripts\pack_run.ps1" -Name $next.Name *>&1 | Tee-Object -FilePath "$resultsDir\$($next.Name).log" -Append
@@ -393,6 +413,9 @@ try {
     Clear-OrphanBenchEtwSessions | Out-Null
     if (Test-Path "$dir\memguard.alive") { New-Item -ItemType File -Force "$dir\memguard.quit" | Out-Null }   # the memory watchdog ends
 }
+# The bench came to its end. scripts\run.ps1 reads this number: without it, it would be the exit code of the last
+# program that the bench started, and a bench that came to its end could not be told from one that stopped.
+$global:LASTEXITCODE = 0
 "$(Get-Date -Format HH:mm:ss) bench finished. Send the zips in $dir\zips (README.md, 'Step 4')."
 
 }

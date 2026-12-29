@@ -6,6 +6,7 @@ use crate::flight::{Phase, Plan, TRIES, TRY_M, try_number};
 use crate::log::{Frame, Log, TrackLog, Write};
 use crate::ready::{Gate, Waiting};
 use crate::route::{ClockChange, Pose, clock_at, distance, turn_between};
+use crate::shared::ExplosionParam;
 use crate::title::weather_text;
 
 pub const MAX_POS_M: f64 = 0.10;
@@ -15,6 +16,12 @@ pub const MAX_LAG: u32 = 3;
 pub const MIN_SAMPLES: f64 = 5.0 / 6.0;
 pub const MAX_GAP_S: f64 = 5.0;
 pub const MAX_CLOCK_S: f64 = 0.005;
+/// Windows can hold a program for some ms between its look at the clock and its
+/// put. One such frame in every started [`PAUSE_IN_FRAMES`] of the route is a
+/// note as long as it is not later than this. More of them, or a later one,
+/// fail as before.
+pub const MAX_PAUSE_S: f64 = 0.020;
+pub const PAUSE_IN_FRAMES: usize = 1000;
 pub const LONG_FRAME_S: f64 = 0.100;
 /// The return must have been watched for this part of the time asked for: two
 /// of the usual three seconds.
@@ -44,6 +51,8 @@ pub struct Asked {
     pub clock_changes: Vec<ClockChange>,
     /// Player place to teleport to before taking the camera (zones only).
     pub place: Option<[f64; 3]>,
+    /// The explosions of the zone's scene, in the order of their times.
+    pub explosions: Vec<ExplosionParam>,
 }
 
 /// What a log shows. A pass has no `failed` lines.
@@ -165,7 +174,33 @@ fn judge_body(v: &mut Verdict, log: &Log, asked: &Asked) {
     }
     samples(v, log, asked.plan.path.seconds());
     sky(v, log, asked);
+    explosions(v, log, asked);
     given_back(v, log);
+}
+
+/// An explosion that comes this long after its time is named.
+const EXPLOSION_LATE_S: f64 = 1.0;
+
+/// Every explosion of the scene was set off, in its order, at its place and
+/// not before its time. Without them the frames are those of a quieter scene
+/// than the one asked for. One that came late is only named: a long frame
+/// holds it back, and that frame is in the measurement.
+fn explosions(v: &mut Verdict, log: &Log, asked: &Asked) {
+    let (want, got) = (&asked.explosions, &log.explosions);
+    v.check(got.len() == want.len(), || {
+        format!("{} explosions were set off, the scene has {}", got.len(), want.len())
+    });
+    let other = |(w, g): &(&ExplosionParam, &ExplosionParam)| {
+        (w.pos, w.kind) != (g.pos, g.kind) || g.t.is_nan() || g.t < w.t
+    };
+    if let Some(i) = want.iter().zip(got).position(|pair| other(&pair)) {
+        v.failed.push(format!("explosion {} in the log is not the one of the scene", i + 1));
+        return;
+    }
+    let late = want.iter().zip(got).map(|(w, g)| g.t - w.t).fold(0.0, f64::max);
+    if late > EXPLOSION_LATE_S {
+        v.notes.push(format!("an explosion came {late:.2} s after its time"));
+    }
 }
 
 /// Judges the log of a recording: everything was given back. The samples were
@@ -351,6 +386,8 @@ fn follow(v: &mut Verdict, log: &Log, plan: &Plan, k: u32) {
     let mut roll = Worst::default();
     let (mut stamp, mut age) = (Worst::default(), Worst::default());
     let (mut judged, mut bad_puts, mut unmatched, mut holes) = (0, 0, 0, 0);
+    // Frames of the route, and those of them that are over the clock's limit.
+    let (mut on_route, mut late) = (0usize, 0usize);
     // The first `ready` frames are at least k engine frames old.
     let mut ready = 0;
     for (i, f) in frames.iter().enumerate() {
@@ -365,10 +402,14 @@ fn follow(v: &mut Verdict, log: &Log, plan: &Plan, k: u32) {
             continue;
         };
         bad_puts += usize::from(!put_as_planned(plan, &own));
+        let mut off = 0f64;
         if own.phase == Phase::Route {
+            on_route += 1;
             // The stamped time against the real clock when it was written.
             let real = seconds(log, start_of(log, own.phase), own.done);
-            stamp.see((real - own.t).abs(), frame, at_s);
+            off = (real - own.t).abs();
+            stamp.see(off, frame, at_s);
+            late += usize::from(off > MAX_CLOCK_S);
         }
 
         // The write that this frame should show: frame N - k, or the last one
@@ -403,7 +444,10 @@ fn follow(v: &mut Verdict, log: &Log, plan: &Plan, k: u32) {
                 seconds(log, frames[b].read, f.read) - part * between
             });
             let old = seconds(log, start_of(log, w.phase), f.read) - w.t;
-            age.see((old - long).max(-old), frame, at_s);
+            let older = (old - long).max(-old);
+            age.see(older, frame, at_s);
+            // A frame that is late in both ways is one late frame.
+            late += usize::from(older > MAX_CLOCK_S && off <= MAX_CLOCK_S);
         }
     }
 
@@ -425,13 +469,22 @@ fn follow(v: &mut Verdict, log: &Log, plan: &Plan, k: u32) {
         let worst = worst.text(unit);
         v.notes.push(format!("{name}: worst frame error {worst}, worst clock error {clock}"));
     }
-    v.check(stamp.value <= MAX_CLOCK_S, || {
+    let spare = on_route.div_ceil(PAUSE_IN_FRAMES);
+    let limit = if late <= spare { MAX_PAUSE_S } else { MAX_CLOCK_S };
+    v.check(stamp.value <= limit, || {
         format!("the stamped time is off the real clock by {}", stamp.text("s"))
     });
-    v.check(age.value <= MAX_CLOCK_S, || {
+    v.check(age.value <= limit, || {
         format!("a shown pose is older than the last {} frames by {}", k + 1, age.text("s"))
     });
     v.notes.push(format!("stamped time against the real clock: worst {}", stamp.text("s")));
+    if late > 0 {
+        v.notes.push(format!(
+            "{late} of {on_route} route frames were late by more than {} ms; {spare} may be, by up to {} ms",
+            MAX_CLOCK_S * 1000.0,
+            MAX_PAUSE_S * 1000.0
+        ));
+    }
     v.notes.push(format!("roll (no limit): worst {}", roll.text("degrees")));
     v.notes.push(format!(
         "{judged} frames judged with k = {k}; {holes} times an engine frame passed without us"

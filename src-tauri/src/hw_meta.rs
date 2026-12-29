@@ -210,6 +210,13 @@ pub fn parse_computer_system_json(json: &str) -> (Option<String>, Option<String>
     (manufacturer, model)
 }
 
+/// A script for Windows PowerShell with a first line that makes it write UTF-8. To a pipe it writes in the code page
+/// of the PC otherwise: a letter outside that code page came back as a question mark and one inside it as bytes that
+/// are no UTF-8, so a name of Windows or of the PC with such letters was lost.
+pub(crate) fn utf8_script(script: &str) -> String {
+    format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; {script}")
+}
+
 pub(crate) fn hidden_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command
@@ -259,7 +266,9 @@ pub(crate) fn run_with_timeout_for(mut command: Command, timeout: Duration) -> O
 }
 
 fn probe_gpu(meta: &mut HwMeta) {
-    let path = match nvidia_smi_path() {
+    // On Linux the tool has no ".exe" and is found through PATH, as for the parts of the PC.
+    let found = if cfg!(target_os = "linux") { Some(PathBuf::from("nvidia-smi")) } else { nvidia_smi_path() };
+    let path = match found {
         Some(path) => path,
         None => return,
     };
@@ -280,13 +289,24 @@ fn probe_gpu(meta: &mut HwMeta) {
     }
 }
 
+/// The maker and the model of the PC, as the Linux kernel has them from the firmware in files that every user may
+/// read. The memory modules are told to root only, so they stay unknown there.
+fn dmi_system(folder: &Path) -> (Option<String>, Option<String>) {
+    let field = |name: &str| std::fs::read_to_string(folder.join(name)).ok().and_then(|text| clean_system_field(&text));
+    (field("sys_vendor"), field("product_name"))
+}
+
 fn probe_system(meta: &mut HwMeta) {
+    if cfg!(target_os = "linux") {
+        (meta.system_manufacturer, meta.system_model) = dmi_system(Path::new("/sys/class/dmi/id"));
+        return;
+    }
     let mut command = hidden_command(Path::new("powershell.exe"));
     command
         .arg("-NoProfile")
         .arg("-NonInteractive")
         .arg("-Command")
-        .arg(WMI_COMMAND);
+        .arg(utf8_script(WMI_COMMAND));
     let output = match run_with_timeout(command) {
         Some(output) => output,
         None => return,
@@ -390,6 +410,20 @@ pub fn power_label(meta: &HwMeta) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pc_is_named_from_the_files_of_the_linux_kernel() {
+        let folder = env::temp_dir().join(format!("meridian-dmi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(dmi_system(&folder), (None, None), "a PC without these files has no name");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("sys_vendor"), "Micro-Star International Co., Ltd.\n").unwrap();
+        std::fs::write(folder.join("product_name"), "To Be Filled By O.E.M.\n").unwrap();
+        assert_eq!(dmi_system(&folder), (Some("Micro-Star International Co., Ltd.".to_string()), None));
+        std::fs::write(folder.join("product_name"), "MS-7E12\n").unwrap();
+        assert_eq!(dmi_system(&folder).1.as_deref(), Some("MS-7E12"));
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 
     #[test]
     fn parses_normal_csv_line() {
@@ -527,6 +561,16 @@ mod tests {
         let mixed = r#"{"Memory":[{"Manufacturer":"Unknown","Capacity":8589934592,"ConfiguredClockSpeed":3600},{"Capacity":17179869184,"ConfiguredClockSpeed":3200}]}"#;
         assert_eq!(parse_memory_json(mixed), (Some(3200), Some("1 x 8 GB; 1 x 16 GB".into())));
         for none in ["", "[]", r#"{"Memory":null}"#, r#"{"Memory":[]}"#] { assert_eq!(parse_memory_json(none), (None, None), "{none}"); }
+    }
+
+    /// The real Windows PowerShell, started the way the probes start it.
+    #[cfg(windows)]
+    #[test]
+    fn powershell_gives_letters_outside_the_code_page_of_the_pc() {
+        let mut command = hidden_command(Path::new("powershell.exe"));
+        command.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(utf8_script("[string][char]0x416 + [string][char]0x4E2D"));
+        let output = run_with_timeout_for(command, Duration::from_secs(60)).expect("Windows PowerShell answers");
+        assert_eq!(output.trim(), "\u{416}\u{4e2d}");
     }
 
     /// Asks this PC. Run by hand: cargo test this_pc -- --ignored --nocapture

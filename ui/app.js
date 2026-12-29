@@ -32,6 +32,7 @@
   let settingsDraft = {};
   let toastTimer = null;
   let liveLogLines = [];
+  let liveLogFrame = 0; // the frame that will show the new lines, when one is asked for
   let benchNotice = "";
   let tauriEventsWired = false;
   let freecam = null; // last freecam_state answer
@@ -61,13 +62,19 @@
     if (liveLogLines.length > 500) liveLogLines.splice(0, liveLogLines.length - 500);
     reportLog.push(liveLogLines[liveLogLines.length - 1]);
     if (reportLog.length > 5000) reportLog.splice(0, reportLog.length - 5000);
+    // A build prints thousands of lines fast, and each one wrote all 500 lines into the page and measured them.
+    // The page now takes them once per frame.
+    if (!liveLogFrame) liveLogFrame = requestAnimationFrame(showLiveLog);
+  }
+
+  function showLiveLog() {
+    liveLogFrame = 0;
     const el = $("#liveConsole");
-    if (el) {
-      $("#benchChecklist")?.remove();
-      el.classList.remove("hidden");
-      el.textContent = liveLogLines.join("\n");
-      el.scrollTop = el.scrollHeight;
-    }
+    if (!el) return;
+    $("#benchChecklist")?.remove();
+    el.classList.remove("hidden");
+    el.textContent = liveLogLines.join("\n");
+    el.scrollTop = el.scrollHeight;
   }
 
   function wireTauriEvents() {
@@ -250,6 +257,15 @@
   }
 
   let appliedThemeVars = [];
+  let shownBackground = null; // the image that the background layer shows now
+  let bootThemeText = ""; // what the start of the page reads from the storage
+
+  // Every answer with the state applies the theme again, and nearly always nothing changed. A CSS variable on
+  // <html> is written only when it differs from what is there, so the page is not styled again for nothing.
+  function setRootVar(key, value) {
+    const style = document.documentElement.style;
+    if (style.getPropertyValue(key) !== value) style.setProperty(key, value);
+  }
 
   function applyBackgroundAppearance(selectedTheme) {
     const settings = (state && state.settings) || {};
@@ -257,35 +273,51 @@
     const rawBlur = Number(settings.background_blur);
     const dim = Number.isFinite(rawDim) ? rawDim : 0.90;
     const blur = Number.isFinite(rawBlur) ? rawBlur : 0;
-    document.documentElement.style.setProperty("--bg-dim", String(dim));
-    document.documentElement.style.setProperty("--bg-blur", `${blur}px`);
+    setRootVar("--bg-dim", String(dim));
+    setRootVar("--bg-blur", `${blur}px`);
     const layer = $("#bg-layer");
     if (!layer) return;
     const override = settings.background_image_data || settings.background_image || "";
     const themeImage = (selectedTheme && selectedTheme.backgroundImageData) ? selectedTheme.backgroundImageData : "";
     const image = override || themeImage;
+    // The image comes with every answer as a data URL of some megabytes. Nothing else writes it to the layer.
+    if (image === shownBackground) return;
     layer.style.backgroundImage = image ? `url("${String(image).replace(/"/g, "%22")}")` : "none";
+    shownBackground = image;
   }
 
   function applyTheme(themeOrName) {
     const themes = (state && Array.isArray(state.themes)) ? state.themes : [];
     const selected = (typeof themeOrName === "object" && themeOrName) ? themeOrName
       : themes.find((t) => t.id === themeOrName || t.name === themeOrName);
-    appliedThemeVars.forEach((key) => document.documentElement.style.removeProperty(key));
-    appliedThemeVars = [];
+    const wanted = new Map();
+    if (selected && selected.vars && typeof selected.vars === "object") {
+      Object.entries(selected.vars).forEach(([key, value]) => {
+        if (/^--[A-Za-z0-9_-]+$/.test(key)) wanted.set(key, String(value));
+      });
+    }
+    const style = document.documentElement.style;
+    const before = new Set(appliedThemeVars);
+    appliedThemeVars.forEach((key) => { if (!wanted.has(key)) style.removeProperty(key); });
+    wanted.forEach((value, key) => {
+      if (style.getPropertyValue(key) === value) return;
+      // Taken out first, as before: a value that CSS refuses then leaves no older one behind.
+      if (before.has(key)) style.removeProperty(key);
+      style.setProperty(key, value);
+    });
+    appliedThemeVars = [...wanted.keys()];
     const mode = selected && selected.mode === "light" ? "light" : "dark";
     document.documentElement.dataset.mode = mode;
     try {
       const bgBase = selected && selected.vars && typeof selected.vars["--bg-base"] === "string"
         ? selected.vars["--bg-base"] : "";
-      window.localStorage.setItem("meridian_boot_theme", JSON.stringify({ mode, bgBase }));
+      const boot = JSON.stringify({ mode, bgBase });
+      if (boot !== bootThemeText) {
+        window.localStorage.setItem("meridian_boot_theme", boot);
+        bootThemeText = boot;
+      }
     } catch (_) {}
     if (selected && selected.vars && typeof selected.vars === "object") {
-      Object.entries(selected.vars).forEach(([key, value]) => {
-        if (!/^--[A-Za-z0-9_-]+$/.test(key)) return;
-        document.documentElement.style.setProperty(key, String(value));
-        appliedThemeVars.push(key);
-      });
       document.body.dataset.theme = selected.name || selected.id || "Dora";
       document.body.dataset.themeId = selected.id || "";
       applyBackgroundAppearance(selected);
@@ -581,6 +613,9 @@
     </div>`;
   }
 
+  // After these another game path, kit or right to record counts for the list "Before you run".
+  const CHANGES_READINESS = new Set(["save_settings", "reuse_saved_paths", "add_kit", "remove_kit", "allow_without_admin"]);
+
   async function call(method, ...args) {
     const bridge = api();
     if (!bridge || typeof bridge[method] !== "function") {
@@ -603,12 +638,27 @@
         renderAll();
       }
       if (result && result.message && result.ok !== false) toast(result.message);
+      if (CHANGES_READINESS.has(method)) loadReadiness();
       return result;
     } catch (err) {
       const message = String(err && err.message ? err.message : err);
       toast(message);
       if (PERM_BLOCK_RE.test(message)) showBenchNotice(message);
       return null;
+    }
+  }
+
+  let starting = false; // a Run or a Build was asked for and Meridian has not answered yet
+
+  // call() for what starts a run or a build. Their buttons do nothing while `starting` is set: a second click
+  // before the answer was refused by Meridian, and that refusal stayed in the yellow banner over a run that had
+  // started.
+  async function startCall(method, ...args) {
+    starting = true;
+    try {
+      return await call(method, ...args);
+    } finally {
+      starting = false;
     }
   }
 
@@ -960,10 +1010,11 @@
         toast(msg);
         return;
       }
+      if (starting) return;
       selectedBuildSlug = slug;
       showBenchNotice("");
       pushLiveLog(`Building build: ${slug}`);
-      call("build_build", slug);
+      startCall("build_build", slug);
     };
     const consoleEl = $("#liveConsole");
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
@@ -1044,7 +1095,7 @@
           <div class="label-col">
             <div class="label">Benchmarks without administrator rights</div>
             <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-              : allowNotice || "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this.")}</div>
+              : allowNotice || "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally.")}</div>
           </div>
           ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
         </div>
@@ -1074,8 +1125,11 @@
       const result = await call("set_test_kit", value);
       if (!(result && result.ok)) { kitSelect.value = activeKitLabel(); kitSelect.disabled = false; }
     };
-    const add = $("#kitAdd"); if (add) add.onclick = () => call("add_kit");
-    const rem = $("#kitRemove"); if (rem) rem.onclick = () => call("remove_kit");
+    // After these another kit is active. What stands in Settings was read from the kit before, and Save would
+    // write that kit's paths into this one.
+    const otherKit = async (method) => { const result = await call(method); if (result && result.ok) { settingsDraft = {}; renderAll(); } };
+    const add = $("#kitAdd"); if (add) add.onclick = () => otherKit("add_kit");
+    const rem = $("#kitRemove"); if (rem) rem.onclick = () => otherKit("remove_kit");
     const openSettings = $("#kitOpenSettings");
     if (openSettings) openSettings.onclick = () => { current = "settings"; updateNav(); updateTopbar(); renderView(); };
     const openFolder = $("#kitOpenFolder"); if (openFolder) openFolder.onclick = () => call("open_kit_folder");
@@ -1299,7 +1353,7 @@
     const version = forgeVersion(build);
     return version
       ? `<span class="forge-ver mono">${esc(version)}</span>`
-      : `<span class="forge-muted" title="No release or tag on this repository">—</span>`;
+      : `<span class="forge-muted" title="${forge.details[build.fullName].answered ? "No release or tag on this repository" : "The release or tag could not be read. Refresh asks again."}">—</span>`;
   }
 
   function forgeGpuHtml(build, detail) {
@@ -1369,9 +1423,20 @@
     return `<button class="forge-chip${active ? " on" : ""}" ${attr}="${esc(value)}" aria-pressed="${active ? "true" : "false"}">${esc(label)}</button>`;
   }
 
+  /** Whether a row is in Meridian and installed, from the builds that are there now: forge_row_state of the native
+   *  window. The scan only knows the builds of its time, and one of them can be removed before the next Refresh. */
+  function forgeRowState(build) {
+    const address = (url) => String(url || "").trim().replace(/\/+$/, "").replace(/\.git$/i, "").toLowerCase();
+    const cloneUrl = address(build.cloneUrl);
+    const known = new Set(Array.isArray(build.meridianSlugs) ? build.meridianSlugs : []);
+    const cards = ((state && state.builds) || []).filter((card) => card && (known.has(card.slug) || (cloneUrl && address(card.source) === cloneUrl)));
+    return { inMeridian: cards.length > 0, installed: cards.some((card) => card.installed) };
+  }
+
   function forgeActionHtml(build) {
-    if (build.inMeridian) {
-      return `<span class="forge-in-meridian" title="${build.installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
+    const { inMeridian, installed } = forgeRowState(build);
+    if (inMeridian) {
+      return `<span class="forge-in-meridian" title="${installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
     }
     const name = esc(build.fullName);
     const version = forgeVersion(build);
@@ -1388,7 +1453,7 @@
     const detail = forge.details[build.fullName];
     const hue = forgeFamilyHue(build.family);
     const initial = esc(String(build.name || "?").trim().charAt(0).toUpperCase() || "?");
-    const installed = Boolean(build.installed);
+    const { installed } = forgeRowState(build);
     const action = forgeActionHtml(build);
     return `<tr data-forge-full="${esc(build.fullName)}">
       <td><div class="forge-build-cell"><span class="forge-avatar" style="--fa-h:${hue}">${initial}</span><div class="forge-build-text"><div class="forge-build-name">${esc(build.name)}</div><div class="forge-build-full" title="${esc(build.fullName + (build.description ? " · " + build.description : ""))}">${esc(build.fullName)}</div></div></div></td>
@@ -1546,7 +1611,7 @@
       }
       bridge.forge_repo_details(key).then((res) => {
         forge.details[key] = (res && res.ok)
-          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [] }
+          ? { version: res.version || "", os: res.os || "", gpus: Array.isArray(res.gpus) ? res.gpus : [], answered: res.answered !== false }
           : { version: "", os: "", gpus: [] };
       }).catch(() => {
         forge.details[key] = { version: "", os: "", gpus: [] };
@@ -1563,7 +1628,7 @@
         if (btn.disabled) return;
         const fullName = btn.dataset.forgeAdd;
         const build = forge.builds.find((item) => item.fullName === fullName);
-        if (!build || !build.cloneUrl || build.inMeridian || forge.adding.has(fullName)) return;
+        if (!build || !build.cloneUrl || forgeRowState(build).inMeridian || forge.adding.has(fullName)) return;
         // Read the rendered tag, not a later background lookup. Latest is explicit.
         const tag = btn.dataset.forgeTag || null;
         forge.adding.add(fullName);
@@ -1571,12 +1636,9 @@
         $$("[data-forge-add]", root).filter((item) => item.dataset.forgeAdd === fullName)
           .forEach((item) => { item.disabled = true; });
         try {
-          const result = await call("add_builds", build.cloneUrl, tag);
-          if (result && result.ok) build.inMeridian = true;
+          await call("add_builds", build.cloneUrl, tag);
         } finally {
           forge.adding.delete(fullName);
-          const currentBuild = forge.builds.find((item) => item.fullName === fullName);
-          if (currentBuild && build.inMeridian) currentBuild.inMeridian = true;
           updateForgeRow(fullName);
         }
       };
@@ -1675,31 +1737,35 @@
         pushLiveLog(msg);
         return;
       }
+      if (starting) return;
       showBenchNotice("");
       pushLiveLog(`Starting selected build: ${selectedBuildSlug}`);
-      call("run_selected_build", selectedBuildSlug);
+      startCall("run_selected_build", selectedBuildSlug);
     };
     $$("[data-build-open]", $("#viewRoot")).forEach((btn) => {
       if (btn.disabled) return;
       btn.onclick = () => call("open_build_folder", btn.dataset.buildOpen);
     });
     $$("[data-build-build]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildBuild;
       showBenchNotice("");
       pushLiveLog(`Building build: ${btn.dataset.buildBuild}`);
-      call("build_build", btn.dataset.buildBuild);
+      startCall("build_build", btn.dataset.buildBuild);
     }; });
     $$("[data-build-repair]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildRepair;
       showBenchNotice("");
       pushLiveLog(`Repairing launcher: ${btn.dataset.buildRepair}`);
-      call("build_build", btn.dataset.buildRepair);
+      startCall("build_build", btn.dataset.buildRepair);
     }; });
     $$("[data-build-run]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => {
+      if (starting) return;
       selectedBuildSlug = btn.dataset.buildRun;
       showBenchNotice("");
       pushLiveLog(`Run build: ${btn.dataset.buildRun}`);
-      call("run_build", btn.dataset.buildRun);
+      startCall("run_build", btn.dataset.buildRun);
     }; });
     $$("[data-build-queue]", $("#viewRoot")).forEach((btn) => { if (btn.disabled) return; btn.onclick = () => call("enqueue_build", btn.dataset.buildQueue); });
     $$("[data-build-delete]", $("#viewRoot")).forEach((btn) => {
@@ -1748,6 +1814,9 @@
 
   function renderQueueCard() {
     const rows = state.queue || [];
+    // An item that left the queue is in no row, but its id stayed selected and went out with the next action.
+    const queued = new Set(rows.map((row) => String(row.id)));
+    selectedQueue.forEach((id) => { if (!queued.has(String(id))) selectedQueue.delete(id); });
     const showPresentmon = Boolean(state?.presentmonProblem) && rows.some((row) => {
       if (row.paused) return false;
       const key = String(row.testKitKey || "").trim().toLowerCase() || kitKeyFor(row.testKit);
@@ -1819,7 +1888,7 @@
       };
       row.ondblclick = (event) => {
         if (event.target && event.target.closest("button, a")) return;
-        call("queue_action", "run_selected", [row.dataset.queueId]);
+        if (!starting) startCall("queue_action", "run_selected", [row.dataset.queueId]);
       };
     });
     $$("[data-queue-error-toggle]", $("#viewRoot")).forEach((btn) => {
@@ -1840,7 +1909,8 @@
           toast("Select a queue item first");
           return;
         }
-        call("queue_action", action, ids);
+        if (action !== "run_selected" && action !== "run_queue") call("queue_action", action, ids);
+        else if (!starting) startCall("queue_action", action, ids);
       };
     });
     const openBuilds = $("#queueOpenBuilds");
@@ -2464,7 +2534,8 @@
       return renderGates("savegame", [...entries, ...looseReceipt(entries)], failed);
     }
     const orderedRuns = newestFirst(runs);
-    const orderedFailed = failed.slice().sort((a, b) => String(b.name || "").localeCompare(String(a.name || "")));
+    // As Meridian sends them, the newest first. Sorted by name, a new failure of "alpha" stood below old ones of "zeta".
+    const orderedFailed = failed;
     const passNames = passIdsForRuns(runs);
     const openRun = runs.find((run) => run.id === selectedRunId) || null;
     if (openRun) {
@@ -2559,12 +2630,25 @@
     return [...new Set(wrong)].join(", ");
   }
 
+  let seriesIn = { history: null, byId: new Map() }; // the series of the list of flights that was looked at last
+
   /** The usable flights that were flown in one go with this one, itself included, in their order. */
   function seriesFlights(flight) {
     const id = flight.series?.id;
     if (!id) return [];
-    return (freecam?.history || []).filter((one) => one.series?.id === id && one.comparable && Number.isFinite(one.measured?.fps))
-      .sort((x, y) => x.series.index - y.series.index);
+    const history = freecam?.history || [];
+    // Sorted out once for each list. Every row went over all flights for its own series, and the search field draws
+    // all rows again with each letter.
+    if (seriesIn.history !== history) {
+      const byId = new Map();
+      history.forEach((one) => {
+        if (!one.series?.id || !one.comparable || !Number.isFinite(one.measured?.fps)) return;
+        if (byId.has(one.series.id)) byId.get(one.series.id).push(one); else byId.set(one.series.id, [one]);
+      });
+      byId.forEach((flights) => flights.sort((x, y) => x.series.index - y.series.index));
+      seriesIn = { history, byId };
+    }
+    return seriesIn.byId.get(id) || [];
   }
 
   /** How far equal flights lie apart. Nothing with fewer than two. */
@@ -2584,7 +2668,8 @@
   function seriesHtml(flight) {
     if (!flight.series) return "";
     const spread = seriesSpread(seriesFlights(flight));
-    const place = `Flight ${flight.series.index} of ${flight.series.count}`;
+    // freecam.json is a file on the disk, and one from somewhere else can hold anything in these two.
+    const place = `Flight ${esc(flight.series.index)} of ${esc(flight.series.count)}`;
     if (!spread) return `<div class="hint">${place} in one go. The spread shows when two of them have a result.</div>`;
     const line = (label, one) => one ? `<div class="kv"><span class="k">${label}</span><span class="v">mean ${oneDecimal(one.mean)}, median ${oneDecimal(one.median)}, from ${oneDecimal(one.min)} to ${oneDecimal(one.max)} FPS (spread ${oneDecimal(one.percent)}%)</span></div>` : "";
     return `<details class="flight-findings" open><summary>${place}, ${spread.count} with a result</summary>${line("Average FPS", spread.avg)}${line("1% low", spread.low1)}</details>`;
@@ -3075,12 +3160,17 @@
       summary.addEventListener("click", () => { const track = summary.parentElement; openTracks.set(track.dataset.track, !track.open); });
     });
     const search = $("#resultsSearch", root);
-    if (search) search.oninput = () => {
+    const searched = () => {
       resultsFilter.text = search.value;
       const at = search.selectionStart;
       rerenderResults("#resultsSearch");
       $("#resultsSearch")?.setSelectionRange(at, at);
     };
+    if (search) {
+      // A word that an input method still puts together ends when its field is drawn anew.
+      search.oninput = (event) => { if (!event.isComposing) searched(); };
+      search.addEventListener("compositionend", searched);
+    }
     const consoleFilter = $("#resultsConsole", root);
     if (consoleFilter) consoleFilter.onchange = () => { resultsFilter.console = consoleFilter.value; rerenderResults("#resultsConsole"); };
     const failedFilter = $("#resultsFailed", root);
@@ -3188,14 +3278,29 @@
     </div>`;
   }
 
-  async function loadFreecam() {
+  /** Whether two answers of Meridian say the same. */
+  function sameAnswer(a, b) {
+    if (a === b) return true;
+    if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+    const keys = Object.keys(a);
+    return keys.length === Object.keys(b).length
+      && keys.every((key) => Object.prototype.hasOwnProperty.call(b, key) && sameAnswer(a[key], b[key]));
+  }
+
+  /** `onlyNews`: for a view that was drawn a moment ago. It is drawn again only when the flights or routes changed. */
+  async function loadFreecam(onlyNews = false) {
     const bridge = api();
     if (!bridge || typeof bridge.freecam_state !== "function") return;
+    let answer;
     try {
-      freecam = await bridge.freecam_state();
+      answer = await bridge.freecam_state();
     } catch (err) {
-      freecam = { runner: { ok: false, message: String(err) }, history: [] };
+      answer = { runner: { ok: false, message: String(err) }, history: [] };
     }
+    // Opening Benchmarks, Freecam or Results drew the view twice, and the second time closed what was opened
+    // in between.
+    if (onlyNews && freecam && sameAnswer(answer, freecam)) return;
+    freecam = answer;
     if (current === "freecam" || current === "results" || current === "benchmarks") renderView();
   }
 
@@ -3284,6 +3389,12 @@
     return Object.keys(rows).length ? `<details class="flight-findings"><summary>PC tuning</summary>${kvRows(rows)}</details>` : "";
   }
 
+  /** The notes of the log check: what it found, and the logs of which only the end was read. */
+  function logNotes(check) {
+    const cut = Array.isArray(check.cut_logs) ? check.cut_logs.map((what) => ({ what, evidence: "" })) : [];
+    return (Array.isArray(check.findings) ? check.findings : []).concat(cut);
+  }
+
   function renderFlight(flight) {
     const report = flight.measured || flight.warmup || {};
     const measured = Boolean(flight.measured);
@@ -3303,7 +3414,7 @@
     const closest = (Array.isArray(flight.closest_values) ? flight.closest_values : []).map((c) =>
       pill(`Closest available: ${c.key} ${c.used}`, "hold", `The console uses ${c.want}. This build does not offer it, so the flight used the closest value it has.${flight.comparable ? " It costs fidelity points." : " It is not comparable."}`)).join("");
     const fidelity = fidelityPill(flight.fidelity);
-    const findings = Array.isArray(check.findings) ? check.findings : [];
+    const findings = logNotes(check);
     const disturbed = passes.filter((p) => p.disturbances?.length).map((p) => `${zoneLabel(p)}: ${p.disturbances.join(", ")}.`);
     // The Reason box says it already when the outcome has a reason.
     const why = outcomeInfo(flight)?.reason ? "" : flight.crash ? `${flight.crash.title}. ${flight.crash.advice}` : (!flight.complete && !flight.cancelled && (report.reason || flight.note)) || "";
@@ -3510,9 +3621,10 @@
     });
     on("#routeName", "oninput", (el) => { routeName = el.value; });
     on("#recorderOpen", "onclick", async () => {
+      if (starting) return;
       recorder = { phase: "starting", text: "", error: "", seconds: 0 };
       updateRecorder();
-      const result = await call("start_recorder", freecamForm);
+      const result = await startCall("start_recorder", freecamForm);
       if (!result?.ok) { recorder = { phase: "", text: "", error: result?.message || "The recorder did not start.", seconds: 0 }; updateRecorder(); }
     });
     on("#recorderRecord", "onclick", () => call("tell_recorder", "record"));
@@ -3530,9 +3642,10 @@
     on("#freecamRepeats", "onchange", (el) => { freecamForm.repeats = el.value; });
     on("#freecamIdle", "onchange", (el) => { freecamForm.waitIdle = el.checked; });
     on("#freecamStart", "onclick", async () => {
+      if (starting) return;
       setFreecamRunning(true);
       showFreecamNotice("");
-      const result = await call("start_freecam", freecamForm);
+      const result = await startCall("start_freecam", freecamForm);
       showFreecamNotice(result?.ok ? "" : result?.message);
       if (!result?.ok) setFreecamRunning(false);
     });
@@ -3575,7 +3688,7 @@
       time: Date.parse(flight.started_utc || "") || 0, label: [flightDateShort(flight.started_utc), flight.console_label || flight.console, flightTrack(flight)].filter(Boolean).join(DOT),
       overall: check.overall || "", gates: { ...(check.parity ? { Parity: check.parity } : {}), ...(check.gates || {}) }, settings: check.parity?.status || "",
       entryPoint: check.entryPoint || check.entry_point || flight.entryPoint || flight.entry_point || "",
-      findings: Array.isArray(check.findings) ? check.findings : [], status: flightStatusPill(flight), reason: outcomeReasonHtml(flight),
+      findings: logNotes(check), status: flightStatusPill(flight), reason: outcomeReasonHtml(flight),
       folder: flight.dir ? `<button class="btn btn-sm" data-flight-dir="${esc(flight.dir)}">Open Folder</button>` : "",
     };
   }
@@ -3842,8 +3955,8 @@
     }
     const fieldRows = fields.map((f) => `
       <div class="setting-row path-setting-row">
-        <div class="label-col"><div class="label">${esc(f.label)}</div><div class="desc">${esc(f.desc)}</div></div>
-        <input class="setting-input setting-path-input" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}" spellcheck="false" autocomplete="off" />
+        <div class="label-col"><div class="label"><label for="setting-${esc(f.key)}">${esc(f.label)}</label></div><div class="desc">${esc(f.desc)}</div></div>
+        <input class="setting-input setting-path-input" id="setting-${esc(f.key)}" data-setting-key="${esc(f.key)}" value="${esc(settingsDraft[f.key] ?? "")}" spellcheck="false" autocomplete="off" />
       </div>`).join("");
     return `<div class="view settings-view">
       <div class="settings-grid">
@@ -3868,7 +3981,7 @@
               <p class="card-sub">Theme, background and display options.</p>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Theme</div></div>
+              <div class="label-col"><div class="label"><label for="settingsTheme">Theme</label></div></div>
               ${selectHtml("settingsTheme",
                 (state.themes && state.themes.length
                   ? state.themes
@@ -3884,14 +3997,14 @@
               </div>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Dim</div></div>
+              <div class="label-col"><div class="label"><label for="bgDimSlider">Dim</label></div></div>
               <div class="range-control">
                 <input type="range" id="bgDimSlider" min="0.15" max="0.90" step="0.01" value="${Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90}" />
                 <span class="value range-value" id="bgDimValue">${(Number.isFinite(Number(s.background_dim)) ? Number(s.background_dim) : 0.90).toFixed(2)}</span>
               </div>
             </div>
             <div class="setting-row">
-              <div class="label-col"><div class="label">Backdrop Blur</div></div>
+              <div class="label-col"><div class="label"><label for="bgBlurSlider">Backdrop Blur</label></div></div>
               <div class="range-control">
                 <input type="range" id="bgBlurSlider" min="0" max="24" step="1" value="${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}" />
                 <span class="value range-value" id="bgBlurValue">${Number.isFinite(Number(s.background_blur)) ? Number(s.background_blur) : 0}px</span>
@@ -4062,34 +4175,64 @@
     };
   }
 
+  // The lists that scroll on their own inside a view.
+  const INNER_SCROLL = [".builds-list-wrap", ".queue-card .table-wrap"];
+
+  /** The text field that the person types in, or null. Not a checkbox or a slider: they have no caret. */
+  function typedField(root) {
+    const el = document.activeElement;
+    if (!el || !root.contains(el) || !el.matches("input, textarea")) return null;
+    try {
+      if (typeof el.selectionStart !== "number") return null;
+      return { id: el.id, key: el.dataset.settingKey, value: el.value, range: [el.selectionStart, el.selectionEnd, el.selectionDirection] };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /** Gives the focus and the caret back to the field that `typedField` found, in the view that was drawn anew. */
+  function keepTyping(root, typed) {
+    const again = $$("input, textarea", root).find((el) => (typed.id ? el.id === typed.id : Boolean(typed.key) && el.dataset.settingKey === typed.key));
+    // Not when the new field lost what was typed: the next keys would go into the middle of the older text.
+    if (!again || again.value !== typed.value || (document.activeElement && document.activeElement !== document.body)) return;
+    again.focus({ preventScroll: true });
+    try { again.setSelectionRange(...typed.range); } catch (_) {}
+  }
+
   function renderView() {
     const root = $("#viewRoot");
     if (!root || !state) return;
-    // Results re-renders on every selection, sort and refresh: keep the scroll position there.
-    const keepScroll = ["results", "freecam"].includes(current) && renderedView === current;
-    const scrollTop = keepScroll ? root.scrollTop : 0;
-    const rankLeft = keepScroll ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
+    // Nearly every action, and news from a run, draws the view again. While the view stays the same, so do the
+    // place the person scrolled to and the field they type in. Before, every view but Results and Freecam jumped
+    // to the top, and a search box lost the focus in the middle of a word.
+    const sameView = renderedView === current;
+    const scrollTop = sameView ? root.scrollTop : 0;
+    const rankLeft = sameView ? ($(".rank-wrap", root)?.scrollLeft || 0) : 0;
+    const innerTops = sameView ? INNER_SCROLL.map((sel) => $(sel, root)?.scrollTop || 0) : [];
+    const typed = sameView ? typedField(root) : null;
     let html = "";
     if (current === "benchmarks") {
       html = renderBenchmarks(); root.innerHTML = html; wireBenchmarks();
-      if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(); }
+      if (renderedView !== "benchmarks") { renderedView = "benchmarks"; loadFreecam(true); }
     }
     else if (current === "builds") { html = renderBuilds(); root.innerHTML = html; wireBuilds(); }
     else if (current === "kit") { html = renderKit(); root.innerHTML = html; wireKit(); }
     else if (current === "freecam") {
       root.innerHTML = renderFreecam();
       wireFreecam();
-      if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(); }
+      if (renderedView !== "freecam") { renderedView = "freecam"; loadFreecam(true); }
     }
     else if (current === "results") {
       html = renderResults(); root.innerHTML = html; wireResults();
-      if (renderedView !== "results") { renderedView = "results"; loadFreecam(); }
+      if (renderedView !== "results") { renderedView = "results"; loadFreecam(true); }
     }
     else if (current === "tools") { root.innerHTML = renderTools(); wireTools(); }
     else { html = renderSettings(); root.innerHTML = html; wireSettings(); }
     root.scrollTop = scrollTop;
+    innerTops.forEach((top, at) => { const list = top ? $(INNER_SCROLL[at], root) : null; if (list) list.scrollTop = top; });
     const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
     if (rankWrap) rankWrap.scrollLeft = rankLeft;
+    if (typed) keepTyping(root, typed);
     renderedView = current;
     updateLiveStrip(state.live || {});
   }
@@ -4207,10 +4350,15 @@
     if (sel && match) sel.value = match.id;
   };
 
-  async function loadPcSpec() {
+  function loadReadiness() {
     if (!isTauri()) return;
     tauriInvoke("capture_readiness").then(info => { capture = info || {}; refreshChecklist(); })
       .catch(() => { capture = { mayRecord: false }; refreshChecklist(); });
+  }
+
+  async function loadPcSpec() {
+    if (!isTauri()) return;
+    loadReadiness();
     try { pcSpec = (await tauriInvoke("pc_spec")) || {}; } catch (_) { return; }
     const strip = $(".hardware-strip");
     if (strip) strip.outerHTML = renderHardwareStrip();
@@ -4224,7 +4372,8 @@
       state = await api().get_state();
       renderAll();
       setStatus(state.status || "Ready");
-      if (state.load_error) { toast(state.load_error); showBenchNotice(state.load_error); }
+      const problem = state.load_error || state.settings_lost;
+      if (problem) { toast(problem); showBenchNotice(problem); }
     } catch (err) {
       setStatus("Load error: " + String(err));
     }

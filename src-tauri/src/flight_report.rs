@@ -12,6 +12,10 @@ fn escape(text: &str) -> String { text.replace('&', "&amp;").replace('<', "&lt;"
 
 fn number(value: &Value, digits: usize) -> String { value.as_f64().map_or("-".to_string(), |value| format!("{value:.digits$}")) }
 
+/// A value as JSON writes it, for the page. A number stays as it is. A string keeps `<` and `>` in JSON, so
+/// one in place of a number, as a changed freecam.json can have it, was markup on the page.
+fn shown(value: &Value) -> String { escape(&value.to_string()) }
+
 /// "beach-boulevard" as "Beach boulevard".
 fn title(name: &str) -> String {
     let words = name.replace(['-', '_', '/'], " ");
@@ -42,10 +46,10 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
     let mut tiles = vec![
         tile("Average FPS", number(&measured["fps"], 1)), tile("1% low FPS", number(&measured["low_1pct_fps"], 1)), tile("0.1% low FPS", number(&quality["low_01pct_fps"], 1)),
         tile("P95", format!("{} ms", number(&measured["p95_ms"], 1))), tile("P99", format!("{} ms", number(&measured["p99_ms"], 1))), tile("P99.9", format!("{} ms", number(&quality["p999_ms"], 1))),
-        tile("Time in stutters", format!("{}%", number(&quality["stutter_pct"], 2))), tile("Frames over 50 / 100 / 250 ms", format!("{} / {} / {}", quality["over50"], quality["over100"], quality["over250"])),
+        tile("Time in stutters", format!("{}%", number(&quality["stutter_pct"], 2))), tile("Frames over 50 / 100 / 250 ms", format!("{} / {} / {}", shown(&quality["over50"]), shown(&quality["over100"]), shown(&quality["over250"]))),
         tile("Most RAM", gb("ram_peak_mb")), tile("Most video memory", format!("{} of {}", gb("vram_peak_mb"), gb("vram_total_mb"))),
     ];
-    tiles.push(tile("Fidelity", if fidelity.is_null() { "not counted".into() } else { format!("{} of {}", fidelity["score"], fidelity["start"]) }));
+    tiles.push(tile("Fidelity", if fidelity.is_null() { "not counted".into() } else { format!("{} of {}", shown(&fidelity["score"]), shown(&fidelity["start"])) }));
 
     let mut checks = Vec::new();
     let row = |name: &str, status: &str, detail: &str| {
@@ -63,8 +67,8 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
     if check["parity"].is_object() { checks.push(row("Console settings", &part(&check["parity"], "status"), &part(&check["parity"], "detail"))); }
     for (name, gate) in check["gates"].as_object().into_iter().flatten() { checks.push(row(if name == "Item5" { "Frame generation off" } else { name }, &part(gate, "status"), &part(gate, "detail"))); }
     let engine = &quality["engine"];
-    if engine.is_object() { checks.push(format!("<tr><td>Frames</td><td></td><td>{} shown, {} made by the engine</td></tr>", engine["shown"], engine["made"])); }
-    let points: String = fidelity["points"].as_array().into_iter().flatten().map(|point| format!("<li><b>{}</b> {}<br><small>{}</small></li>", point["points"], escape(&part(point, "what")), escape(&part(point, "evidence")))).collect();
+    if engine.is_object() { checks.push(format!("<tr><td>Frames</td><td></td><td>{} shown, {} made by the engine</td></tr>", shown(&engine["shown"]), shown(&engine["made"]))); }
+    let points: String = fidelity["points"].as_array().into_iter().flatten().map(|point| format!("<li><b>{}</b> {}<br><small>{}</small></li>", shown(&point["points"]), escape(&part(point, "what")), escape(&part(point, "evidence")))).collect();
 
     // One scale for all zones, so that they can be compared by eye.
     let top = zones.iter().flat_map(|zone| zone.frames.iter().map(|(_, ms)| *ms)).fold(40.0, f64::max).min(100.0);
@@ -81,7 +85,7 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
 <h2>Zones</h2><p>Frame time in ms, lower is better. The graphs end at {top:.0} ms.</p>{blocks}\
 <h2>Checks</h2><table>{checks}</table>{taken}\
 <footer>Made by Meridian {version} from the raw frames in this ZIP. <code>meridian-cli verify --zip &lt;file&gt;</code> checks them again.</footer></main></body></html>\n",
-        build = text("build"), console = text("console_label"), track = text("track"), cap = flight["fps_cap"], started = text("started_utc"), label = escape(outcome["label"].as_str().unwrap_or("Unknown")),
+        build = text("build"), console = text("console_label"), track = text("track"), cap = shown(&flight["fps_cap"]), started = text("started_utc"), label = escape(outcome["label"].as_str().unwrap_or("Unknown")),
         tiles = tiles.concat(), checks = checks.concat(), taken = if points.is_empty() { String::new() } else { format!("<h2>Fidelity points taken off</h2><ul>{points}</ul>") }, version = env!("CARGO_PKG_VERSION")))
 }
 
@@ -107,5 +111,22 @@ mod tests {
         // The one slow frame is still in the graph: 90 of 90 ms is its top.
         assert!(page.contains(",0.0 "), "{page}");
         assert!(super::page(&flight, &Value::Null, &[]).is_none());
+    }
+
+    /// A ZIP can be made of a flight folder that somebody changed: freecam.json with text where Meridian writes numbers.
+    #[test]
+    fn text_in_place_of_a_number_is_shown_as_text() {
+        let zone = || Zone { index: 1, frames: vec![(0.0, 10.0), (0.01, 10.0)], engine: None };
+        let markup = "<img src=x onerror=alert(1)>";
+        let mut flight = json!({"build": "demo", "console_label": "Series S", "track": "city", "fps_cap": markup, "started_utc": "2026-12-26T01:02:03Z", "complete": true,
+            "measured": {"fps": 100.0, "passes": [{"index": 1, "name": "coast"}]}, "check": {"overall": "PASS", "gates": {}, "parity": {"status": "PASS", "detail": ""}, "findings": []}});
+        let quality = json!({"over50": markup, "over100": markup, "over250": markup, "engine": {"shown": markup, "made": markup}});
+        let page = super::page(&flight, &quality, &[zone()]).unwrap();
+        assert!(!page.contains("<img") && page.contains("frame rate cap &quot;&lt;img src=x onerror=alert(1)&gt;&quot;,"), "{page}");
+        assert_eq!(page.matches("&lt;img").count(), 6, "{page}");
+        // Numbers are written as before.
+        flight["fps_cap"] = json!(240);
+        let page = super::page(&flight, &json!({"over50": 3, "over100": 2, "over250": 1, "engine": {"shown": 2, "made": 2}}), &[zone()]).unwrap();
+        assert!(page.contains("frame rate cap 240,") && page.contains("<dd>3 / 2 / 1</dd>") && page.contains("<td>2 shown, 2 made by the engine</td>") && page.contains("<dd>100 of 100</dd>"), "{page}");
     }
 }

@@ -134,8 +134,13 @@ impl AuditReport {
             GateStatus::Fail => format!("FAIL: {}", self.reasons.join("; ")),
             GateStatus::Hold => format!("HOLD: {}", self.holds.join("; ")),
             GateStatus::NaCard => {
-                let card: Vec<&str> = self.holds.iter().map(String::as_str).filter(|line| line.contains("N/A-CARD") || line.contains("card")).collect();
-                if card.is_empty() { format!("N/A-CARD: {}", self.holds.join("; ")) } else { format!("N/A-CARD: {}", card.join("; ")) }
+                let of = |status: GateStatus| self.gates.iter().filter(move |(_, gate)| gate.status == status);
+                let card: Vec<String> = of(GateStatus::NaCard).map(|(id, gate)| format!("{id}: {}", gate.detail)).collect();
+                // One gate outside the card's class makes the verdict N/A-CARD. The gates that still wait for
+                // their evidence are named too, so that this line does not read as "nothing is open".
+                let held: Vec<&str> = of(GateStatus::Hold).map(|(id, _)| *id).collect();
+                let open = if held.is_empty() { String::new() } else { format!("; still on HOLD: {}", held.join(", ")) };
+                format!("N/A-CARD: {}{open}", card.join("; "))
             }
         }
     }
@@ -438,9 +443,13 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
         Some(Verdict::Hold) => {}
         None => report.holds.push("overall is missing or not PASS, HOLD or REJECT".to_string()),
     }
-    let run_status = text_at(&gate_receipt, &["runStatus"]);
-    if run_status != Some("COMPLETED") {
-        report.holds.push(format!("runStatus is not COMPLETED: {}", run_status.unwrap_or("<missing>")));
+    // As in the receipts that the app writes itself (`Audit::to_json`): a run that says it did not finish is rejected.
+    // No word on it, or UNKNOWN, is no evidence either way.
+    match text_at(&gate_receipt, &["runStatus"]).map(str::trim) {
+        Some("COMPLETED") => {}
+        Some(said) if !["", "UNKNOWN", "COMPLETED"].iter().any(|known| said.eq_ignore_ascii_case(known)) =>
+            report.reasons.push(format!("the run did not finish: runStatus is {said}")),
+        said => report.holds.push(format!("runStatus is not COMPLETED: {}", said.unwrap_or("<missing>"))),
     }
     report.verdict = if !report.reasons.is_empty() { "REJECT" } else if !report.holds.is_empty() { "HOLD" } else { "PASS" };
     report
@@ -624,11 +633,11 @@ fn locate_virage(paths: &ReceiptPaths) -> (Option<PathBuf>, Option<PathBuf>) {
 
 fn locate_frames(paths: &ReceiptPaths, primary: Option<&Path>, secondary: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = &paths.frames { return Some(path.clone()); }
+    // Only beside a receipt, as the help says. A `frames.csv` further up belongs to another flight, and a capture of
+    // another flight is a valid capture: with it, a flight that has lost its own passed G3 and G5.
     for file in [primary, secondary].into_iter().flatten() {
-        for base in ancestor_dirs(file) {
-            let candidate = base.join("frames.csv");
-            if candidate.is_file() { return Some(candidate); }
-        }
+        let candidate = file.parent().unwrap_or(Path::new("")).join("frames.csv");
+        if candidate.is_file() { return Some(candidate); }
     }
     None
 }
@@ -1823,6 +1832,22 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
     }
 
     #[test]
+    fn a_card_outside_a_gate_does_not_hide_the_gates_that_are_held() {
+        let mut gates = BTreeMap::new();
+        for (id, _) in GATES {
+            gates.insert(id, GateResult::pass("ok"));
+        }
+        gates.insert("G2", GateResult::na_card("not applicable: outside the card class"));
+        let alone = AuditReport::from_gates("runner", gates.clone());
+        assert_eq!((alone.verdict, alone.summary_line().as_str()), (GateStatus::NaCard, "N/A-CARD: G2: not applicable: outside the card class"));
+        gates.insert("G1", GateResult::hold("not checked by offline receipt verifier"));
+        gates.insert("G4", GateResult::hold("not checked by offline receipt verifier"));
+        let held = AuditReport::from_gates("runner", gates);
+        assert_eq!((held.verdict, held.exit_code()), (GateStatus::NaCard, 3));
+        assert_eq!(held.summary_line(), "N/A-CARD: G2: not applicable: outside the card class; still on HOLD: G1, G4");
+    }
+
+    #[test]
     fn clean_runner_receipt_passes_automated_checks_and_holds_unchecked_gates() {
         let dir = TestDir::new("runner-pass");
         let result = dir.write("result.json", &runner_result().to_string());
@@ -1843,6 +1868,19 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         assert_eq!(report.verdict, GateStatus::Hold, "unchecked gates hold until evidence is supplied");
         assert_eq!(report.gates["G5"].counts["raw_frames"], json!(3));
         assert_eq!(report.gates["G5"].counts["generated_frames"], json!(0));
+    }
+
+    /// The capture of another flight, one folder up, is not this flight's capture.
+    #[test]
+    fn a_capture_in_a_folder_above_the_receipt_is_not_taken() {
+        let dir = TestDir::new("stray-frames");
+        let result = dir.write("flight/run/result.json", &runner_result().to_string());
+        dir.write("flight/frames.csv", &format!("{PRESENTMON_HEADER}\n{PRESENTMON_ROWS}"));
+        let report = verify_receipts(&ReceiptPaths { result: Some(result), ..ReceiptPaths::default() });
+        for id in ["G3", "G5"] {
+            assert_eq!(report.gates[id].status, GateStatus::Fail, "{id}: {:?}", report.gates[id]);
+            assert!(report.gates[id].detail.contains("frames.csv is missing"), "{:?}", report.gates[id]);
+        }
     }
 
     #[test]
@@ -2250,6 +2288,20 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
         fair["findings"] = json!([native_16("city")]);
         fair["findings"][0]["line"] = json!("native 16-bit asked=true");
         assert_eq!(kit_audit(&dir, &kit_receipt(), &fair).verdict, "REJECT");
+    }
+
+    /// The app rejects its own flights that did not finish. The verifier only held such a kit run.
+    #[test]
+    fn a_kit_run_that_says_it_did_not_finish_is_rejected() {
+        let dir = TestDir::new("kit-unfinished");
+        for (said, verdict) in [("COMPLETED", "PASS"), ("FAILED", "REJECT"), ("CRASHED", "REJECT"), (" stopped ", "REJECT"),
+            ("UNKNOWN", "HOLD"), ("", "HOLD"), ("completed", "HOLD")] {
+            let mut receipt = kit_receipt();
+            receipt["runStatus"] = json!(said);
+            let report = kit_audit(&dir, &receipt, &kit_fair());
+            assert_eq!(report.verdict, verdict, "{said:?}: {}", report.human_summary());
+            if verdict == "REJECT" { assert_eq!(report.reasons, [format!("the run did not finish: runStatus is {}", said.trim())]); }
+        }
     }
 
     #[test]

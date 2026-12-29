@@ -325,6 +325,14 @@ fn new_runtime() -> Result<tokio::runtime::Runtime, Refusal> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|err| refusal(INTERNAL, "start_failed", &err.to_string()))
 }
 
+/// Runs `work` to its end. Dropping the runtime would wait for every read of a child's output that is still open, and
+/// a program that a run left behind can keep one open for ever.
+fn run_to_the_end<T>(runtime: tokio::runtime::Runtime, work: impl Future<Output = T>) -> T {
+    let answer = runtime.block_on(work);
+    runtime.shutdown_background();
+    answer
+}
+
 /// What both kinds of run print when they start.
 fn started(id: &str, slug: &str, name: &str, console: &str) -> Value {
     json!({"schema": 1, "run_id": id, "state": "running", "build": {"slug": slug, "name": name}, "console": console})
@@ -332,7 +340,13 @@ fn started(id: &str, slug: &str, name: &str, console: &str) -> Value {
 
 /// Ctrl+C ends the game too.
 async fn cancel_on_ctrl_c(runs: &Runs, id: String) {
-    while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&id); }
+    while tokio::signal::ctrl_c().await.is_ok() { let _ = runs.request_cancel(&run_to_cancel(runs, &id)); }
+}
+
+/// The run that this process flies now. Each flight of `--repeat` has an id of its own, and a cancel file for the
+/// first one is read by nobody once the second flies. `first`: the id that was printed, for the time before a record.
+fn run_to_cancel(runs: &Runs, first: &str) -> String {
+    runs.active().and_then(|run| Some(run["run_id"].as_str()?.to_string())).unwrap_or_else(|| first.to_string())
 }
 
 /// Quotes one argument for Windows `CommandLineToArgvW` (used by `Start-Process -ArgumentList`).
@@ -378,7 +392,55 @@ fn elevated_kit_args(build: &str, console: CliKitConsole, mcp: bool, reply_file:
     args
 }
 
-/// Re-launches `meridian-cli kit run` elevated via Windows UAC and forwards its one-line JSON reply.
+/// The id of the run in the line that a started run prints. None for a refusal, which is the whole answer.
+#[cfg(any(windows, test))]
+fn started_run(exit: i32, line: &str) -> Option<String> {
+    let reply: Value = serde_json::from_str(line).ok().filter(|_| exit == 0)?;
+    if reply["state"] != "running" { return None; }
+    reply["run_id"].as_str().map(str::to_string)
+}
+
+/// Stays until a run that another process does has ended, and ends as that process does: 0 only for a kit run
+/// that left a results ZIP. `pause`: the time between two looks at the record.
+#[cfg(any(windows, test))]
+fn stay_until_it_ends(runs: &Runs, id: &str, pause: Duration) -> i32 {
+    let mut missing = 0;
+    loop {
+        match runs.read(id) {
+            Some(record) if record["state"] == "running" => missing = 0,
+            // A kit run without a results ZIP is `completed` too, and its record says so in its message.
+            Some(record) => return i32::from(!(record["state"] == "completed" && record["message"].is_null())),
+            // The record is replaced as a whole when it changes, so one look that finds none says nothing yet.
+            None => {
+                missing += 1;
+                if missing >= 10 { return 1; }
+            }
+        }
+        std::thread::sleep(pause);
+    }
+}
+
+/// What is left for the command that asked for elevation once the elevated copy has started the run: it stays
+/// as long as the run, so that a script which waits for it goes on only when there are results. Ctrl+C here
+/// stops the run, whose own window is hidden.
+#[cfg(windows)]
+fn follow_elevated(runs: &'static Runs, id: String) -> i32 {
+    let wait = {
+        let id = id.clone();
+        move || stay_until_it_ends(runs, &id, Duration::from_millis(500))
+    };
+    match new_runtime() {
+        Ok(runtime) => run_to_the_end(runtime, async move {
+            tokio::spawn(cancel_on_ctrl_c(runs, id));
+            tokio::task::spawn_blocking(wait).await.unwrap_or(INTERNAL)
+        }),
+        // Then without Ctrl+C.
+        Err(_) => wait(),
+    }
+}
+
+/// Re-launches `meridian-cli kit run` elevated via Windows UAC, forwards its one-line JSON reply and stays until
+/// that run has ended.
 #[cfg(windows)]
 fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
     use std::os::windows::process::CommandExt;
@@ -433,9 +495,14 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
             let mut lines = text.lines();
             let exit = lines.next().and_then(|line| line.trim().parse::<i32>().ok()).unwrap_or(INTERNAL);
             if let Some(json_line) = lines.next() {
-                let mut out = std::io::stdout().lock();
-                let _ = writeln!(out, "{json_line}").and_then(|_| out.flush());
-                return exit;
+                {
+                    let mut out = std::io::stdout().lock();
+                    let _ = writeln!(out, "{json_line}").and_then(|_| out.flush());
+                }
+                return match started_run(exit, json_line) {
+                    Some(id) => follow_elevated(run_record::runs(), id),
+                    None => exit,
+                };
             }
             break;
         }
@@ -480,7 +547,7 @@ fn run_kit(project: &Value, build: &str, console: CliKitConsole, mcp: bool, no_e
         Ok((prepared, lock, new_runtime()?, slug, name))
     });
     let (prepared, lock, runtime, slug, name) = match prepared { Ok(parts) => parts, Err(refused) => return answer_to(reply_file, Err(refused)) };
-    runtime.block_on(async move {
+    run_to_the_end(runtime, async move {
         match start_kit(Arc::new(Stderr), prepared, lock, &name) {
             Ok((id, run)) => {
                 answer_to(reply_file, Ok(started(&id, &slug, &name, console.id())));
@@ -496,7 +563,7 @@ fn run_kit(project: &Value, build: &str, console: CliKitConsole, mcp: bool, no_e
 fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunLock>, name: &str) -> Result<(String, impl Future<Output = bool>), String> {
     for note in &prepared.pre_run_notes { sink.send("run:log", json!({"stream": "stderr", "line": note})); }
     let state = AppState::default();
-    let child = spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command)?;
+    let child = spawn_run_under_lock(&state.abort_flag, &state.build_active, &state.job_pid, &mut prepared.command)?;
     if let Ok(mut status) = state.job_status.lock() { *status = json!({}); }
     let record = begin_record("kit", &prepared.target_slug, name, prepared.console);
     let id = record.id().to_string();
@@ -504,7 +571,7 @@ fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunL
         sink, app: None, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active, _lock: Some(lock),
     };
-    Ok((id, run_task_loop(ctx, child, prepared, false, Some(record))))
+    Ok((id, async move { run_task_loop(ctx, child, prepared, false, Some(record)).await == RunEnd::Complete }))
 }
 
 /// Starts the flight, prints its id and stays until it ends.
@@ -520,7 +587,7 @@ fn fly(project: &Value, build: &str, console: Console, track: Option<String>, re
     let begun = flight.begin(runs, console);
     let id = begun.run_id().to_string();
     answer(Ok(started(&id, &slug, &name, console.id())));
-    let finished = runtime.block_on(async {
+    let finished = run_to_the_end(runtime, async {
         tokio::spawn(cancel_on_ctrl_c(runs, id));
         flight.run(runs, vec![console], Some(begun)).await
     });
@@ -830,6 +897,40 @@ mod tests {
         assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
     }
 
+    /// From a shell without administrator rights an elevated copy does the kit run. The command that was typed
+    /// used to end with 0 as soon as that copy had started: a script took that for a finished run.
+    #[test]
+    fn the_command_that_asked_for_elevation_ends_with_the_run() {
+        assert_eq!(started_run(0, &started("r1", "slug", "Name", "both").to_string()).as_deref(), Some("r1"));
+        assert_eq!(started_run(BUSY, &busy(None).1.to_string()), None, "a refusal is the whole answer");
+        assert_eq!(started_run(0, "no JSON"), None);
+
+        let dir = build_repairs::ScratchFolder::new("cli-elevated").unwrap();
+        // Two `Runs` of one folder stand for the two processes.
+        let (elevated, asking) = (Runs::new(dir.0.join("runs")), Runs::new(dir.0.join("runs")));
+        let pause = Duration::from_millis(20);
+        let lock = elevated.acquire().unwrap();
+        let ends = |id: &str, state: &str, message: &str| {
+            let record = elevated.begin(id, "kit", "Game", Some("both"), "2026-12-27T10:00:00Z");
+            std::thread::scope(|scope| {
+                let waiting = scope.spawn(|| stay_until_it_ends(&asking, id, pause));
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!waiting.is_finished(), "{id}: the run has not ended yet");
+                record.finish(state, message);
+                waiting.join().unwrap()
+            })
+        };
+        assert_eq!(ends("zip", "completed", ""), 0);
+        assert_eq!(ends("no-zip", "completed", "The kit ended without a results ZIP."), 1);
+        assert_eq!(ends("failed", "failed", "The run failed."), 1);
+        assert_eq!(ends("stopped", "cancelled", ""), 1);
+        // The elevated copy was ended from outside, so nothing wrote a last word.
+        elevated.begin("lost", "kit", "Game", Some("both"), "2026-12-27T10:00:00Z");
+        drop(lock);
+        assert_eq!(stay_until_it_ends(&asking, "lost", pause), 1);
+        assert_eq!(stay_until_it_ends(&asking, "never", pause), 1, "a run without a record");
+    }
+
     #[test]
     fn mcp_flights_are_off_until_the_user_allows_them() {
         for state in [json!({}), json!({"mcp_flights": false}), json!({"mcp_flights": "yes"}), json!({"projects": [{"mcp_flights": true}]})] {
@@ -923,6 +1024,63 @@ mod tests {
             sink: Arc::new(Stderr), app: None, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
             abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active, _lock: None,
         }
+    }
+
+    /// The kit packs one ZIP per console and names each. Windows PowerShell writes a redirected console in the
+    /// OEM code page, so a line with a letter outside ASCII is not UTF-8: the lines after it still count.
+    #[test]
+    fn a_kit_run_keeps_every_zip_and_reads_on_after_a_line_that_is_not_utf8() {
+        assert_eq!(crate::decode_child_line("J\u{f6}rg\r\n".as_bytes()), "J\u{f6}rg");
+        let read = crate::decode_child_line(b"FAIRBENCH_ZIP=D:\\Bench\\J\x94rg\\x-ss.zip\r\n");
+        assert!(read.starts_with("FAIRBENCH_ZIP=D:\\Bench\\J") && read.ends_with("rg\\x-ss.zip"), "{read}");
+        assert_eq!(read.chars().count(), "FAIRBENCH_ZIP=D:\\Bench\\Jxrg\\x-ss.zip".len(), "one letter for the one byte: {read}");
+
+        let dir = build_repairs::ScratchFolder::new("cli-kit-zips").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        let _lock = runs.acquire().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut kit = stand_in("$o = [Console]::OpenStandardOutput(); $b = [byte[]](0x4A,0x94,0x72,0x67,0x0D,0x0A); $o.Write($b, 0, $b.Length); $o.Flush(); \
+                'FAIRBENCH_ZIP=D:\\zips\\game-ss.zip'; 'FAIRBENCH_ZIP=D:\\zips\\game-sx.zip'; 'FAIRBENCH_ZIP=D:\\zips\\game-sx.zip'", &dir.0);
+            let (ctx, record) = (context(), runs.begin("z", "kit", "Game", None, "2026-12-25T10:00:00Z"));
+            let mut child = kit.command.spawn().unwrap();
+            let finished = monitor_child(&ctx, &mut child, &kit, &record).await;
+            assert_eq!(finished.exit_code, 0);
+            assert_eq!(finished.earlier_zips, ["D:\\zips\\game-ss.zip"]);
+            assert_eq!(finished.zip_marker.as_deref(), Some("D:\\zips\\game-sx.zip"));
+        });
+    }
+
+    /// On Windows a child's output is read by a thread that cannot be stopped.
+    #[test]
+    fn a_read_that_never_ends_does_not_keep_the_command_open() {
+        let start = Instant::now();
+        let code = run_to_the_end(new_runtime().ok().unwrap(), async {
+            let (begun, reads) = tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = begun.send(());
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            reads.await.unwrap();
+            7
+        });
+        assert_eq!(code, 7);
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    /// Ctrl+C in the second flight of a series must reach that flight.
+    #[test]
+    fn ctrl_c_cancels_the_flight_that_flies_now() {
+        let dir = build_repairs::ScratchFolder::new("cli-ctrl-c").unwrap();
+        let runs = Runs::new(dir.0.join("runs"));
+        assert_eq!(run_to_cancel(&runs, "first"), "first", "nothing flies yet");
+        let _lock = runs.acquire().unwrap();
+        let first = runs.begin("first", "freecam", "Game", None, "2026-12-27T10:00:00Z");
+        assert_eq!(run_to_cancel(&runs, "first"), "first");
+        first.finish("completed", "");
+        let second = runs.begin("second", "freecam", "Game", None, "2026-12-27T10:10:00Z");
+        assert_eq!(run_to_cancel(&runs, "first"), "second");
+        runs.request_cancel(&run_to_cancel(&runs, "first")).unwrap();
+        assert!(second.cancel_requested());
     }
 
     #[test]

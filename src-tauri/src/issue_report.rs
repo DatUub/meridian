@@ -83,7 +83,15 @@ fn regex(pattern: &str) -> Regex { Regex::new(pattern).expect("fixed pattern") }
 
 /// Takes out what could identify the user or give access to something. `names` are the account and
 /// computer names of this PC, the longest first, because one can start with another.
-fn clean(text: &str, names: &[String]) -> String {
+fn clean(text: &str, names: &[String]) -> String { clean_words(text, &name_words(names)) }
+
+/// One pattern for each name: the name as a word of its own.
+fn name_words(names: &[String]) -> Vec<Regex> {
+    names.iter().map(|name| regex(&format!(r"(?i)(^|[^\w<]){}($|[^\w>])", regex::escape(name)))).collect()
+}
+
+/// `clean` with the patterns of the names already made.
+fn clean_words(text: &str, words: &[Regex]) -> String {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| regex(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]"));
     // Also with forward or doubled slashes, as in JSON. A name with spaces ends at the next slash.
     static HOME: LazyLock<Regex> = LazyLock::new(|| regex(
@@ -107,8 +115,7 @@ fn clean(text: &str, names: &[String]) -> String {
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
-    for name in names {
-        let word = regex(&format!(r"(?i)(^|[^\w<]){}($|[^\w>])", regex::escape(name)));
+    for word in words {
         // Twice, because two names next to each other share the character between them.
         for _ in 0..2 { text = word.replace_all(&text, "$1<user>$2").into_owned(); }
     }
@@ -117,8 +124,10 @@ fn clean(text: &str, names: &[String]) -> String {
 
 /// `text` as it may go into a file that users share.
 pub(crate) fn clean_copy(text: &str) -> String {
-    static NAMES: LazyLock<Vec<String>> = LazyLock::new(private_names);
-    clean(text, &NAMES)
+    // The patterns are made once. They were made again for every text: each file of a ZIP, and each string in an
+    // answer of the command line, which can be thousands.
+    static WORDS: LazyLock<Vec<Regex>> = LazyLock::new(|| name_words(&private_names()));
+    clean_words(text, &WORDS)
 }
 
 /// The names `clean` must take out. Names that say nothing about a person stay, or logs get hard to read.
@@ -433,6 +442,14 @@ mod tests {
             assert!(system.windows.starts_with("Windows 1") && system.memory.contains("GB free") && system.rights != "unknown",
                 "{} / {} / {}", system.windows, system.memory, system.rights);
         }
+    }
+
+    #[test]
+    fn a_copy_is_cleaned_with_the_names_of_this_pc() {
+        let names = private_names();
+        let text = format!("made by {} on {}, token=abc123", names.first().cloned().unwrap_or_default(), names.last().cloned().unwrap_or_default());
+        assert_eq!(clean_copy(&text), clean(&text, &names));
+        assert!(clean_copy(&text).ends_with("token=<secret>"));
     }
 
     #[test]

@@ -23,6 +23,7 @@ import hashlib
 import json
 import pathlib
 import re
+import subprocess
 import sys
 import time
 import zipfile
@@ -42,11 +43,29 @@ UNSHIPPED_ROUTES = ("meridian-riot.json", "riot-shootout.json")
 RUNNER_NOTICES = ("LICENSE", "CREDITS.md", "SOURCES.md")
 
 
+def git(*arguments):
+    try:
+        return subprocess.run(["git", *arguments], cwd=ASSETS / KIT, capture_output=True, check=True).stdout.decode("utf-8")
+    except (OSError, subprocess.CalledProcessError) as error:
+        sys.exit(f"git is needed to know the files of the kit: {error}")
+
+
 def kit_files():
+    """The kit's files as git knows them: those it tracks and new ones that no .gitignore names. A kit that was run
+    here has results, logs and prepared launchers in its folder, and all of that went into the zips."""
     root = ASSETS / KIT
-    for path in sorted(root.rglob("*"), key=lambda p: p.relative_to(root).as_posix()):
+    for name in sorted(set(git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")) - {""}):
+        path = root / name
         if path.is_file() and path.name != ".gitignore":
-            yield path, path.relative_to(root).as_posix()
+            yield path, name
+
+
+def kit_is_committed():
+    """Ends here when the kit differs from the commit: Setup writes the paths of this PC into config.ps1 and
+    queue.txt, and a release must not carry them."""
+    changed = git("status", "--porcelain", "--", ".").strip()
+    if changed:
+        sys.exit(f"assets/{KIT} has changes that are not committed:\n{changed}\nCommit or undo them first.")
 
 
 def write_zip(target, entries):
@@ -95,6 +114,7 @@ def program_files(exe, top, old_name=False):
 
 
 def build_release(exe, outdir, commit=None):
+    kit_is_committed()
     if exe.name.lower() != "meridian-egui.exe":
         sys.exit("Windows packages require meridian-egui.exe. Build with cargo build --release --locked -p meridian-egui -p meridian --bins.")
     for program in (exe, *(exe.with_name(tool) for tool in TOOLS), *(RUNNER_BUILD / name for name in RUNNER_PROGRAMS)):
@@ -148,21 +168,26 @@ def build_manifest(zip_path, sig_path, outdir, notes="", beta=False):
     print("sha256", hashlib.sha256(target.read_bytes()).hexdigest())
 
 
-if sys.argv[1:] == ["kit"]:
-    build_kit()
-elif len(sys.argv) == 4 and sys.argv[1] == "release":
-    build_release(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]))
-elif len(sys.argv) == 4 and sys.argv[1] == "internal":
-    build_release(pathlib.Path(sys.argv[2]).resolve(), REPO / "artifacts", sys.argv[3])
-elif len(sys.argv) >= 2 and sys.argv[1] == "manifest":
-    args = sys.argv[2:]
-    beta = False
-    if args and args[0] == "--beta":
-        beta = True
-        args = args[1:]
-    if len(args) not in (3, 4):
+def main():
+    if sys.argv[1:] == ["kit"]:
+        build_kit()
+    elif len(sys.argv) == 4 and sys.argv[1] == "release":
+        build_release(pathlib.Path(sys.argv[2]).resolve(), pathlib.Path(sys.argv[3]))
+    elif len(sys.argv) == 4 and sys.argv[1] == "internal":
+        build_release(pathlib.Path(sys.argv[2]).resolve(), REPO / "artifacts", sys.argv[3])
+    elif len(sys.argv) >= 2 and sys.argv[1] == "manifest":
+        args = sys.argv[2:]
+        beta = False
+        if args and args[0] == "--beta":
+            beta = True
+            args = args[1:]
+        if len(args) not in (3, 4):
+            sys.exit(__doc__)
+        build_manifest(pathlib.Path(args[0]).resolve(), pathlib.Path(args[1]).resolve(),
+                       pathlib.Path(args[2]).resolve(), args[3] if len(args) == 4 else "", beta=beta)
+    else:
         sys.exit(__doc__)
-    build_manifest(pathlib.Path(args[0]).resolve(), pathlib.Path(args[1]).resolve(),
-                   pathlib.Path(args[2]).resolve(), args[3] if len(args) == 4 else "", beta=beta)
-else:
-    sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main()

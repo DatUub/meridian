@@ -374,12 +374,23 @@ $rows = New-Object Collections.Generic.List[string]; $rows.Add('t,fps,draws')
 $mrows = New-Object Collections.Generic.List[string]; $mrows.Add('t,game_ws_mb,game_private_mb,system_commit_mb,free_ram_mb')
 $vrows = New-Object Collections.Generic.List[string]; $vrows.Add('t,used_mb,total_mb')
 $grows = New-Object Collections.Generic.List[string]; $grows.Add('t,gpu_util_pct,vram_used_mb,vram_total_mb,source,gpu_core_clock_mhz,gpu_mem_clock_mhz,board_power_w,gpu_temp_c,hotspot_temp_c')
-$world = $null; $nextEnter = $EnterAt; $presses = 0; $wDown = $false; $nextV = 0; $nextRam = 0; $shotAt = 5; $shotN = 0
+$world = $null; $nextEnter = $EnterAt; $presses = 0; $wDown = $false; $nextV = 0; $nextRam = 0; $nextL = 0; $shotAt = 5; $shotN = 0
 $crashed = $false; $reason = 'time'
 # $stub: the launcher the bench followed before it found the game's own window. $restarts: how often the game closed
 # before the world and the launcher, still running, was followed again.
 $loopStart = Get-Date; $lastOk = $loopStart; $adopted = $false; $fallbackDone = $false; $stub = $null; $lastTitle = ''; $restarts = 0
 $watched = $p.ProcessName   # Windows no longer gives the name once the process has closed
+# The end of a pass: W goes up, then the launcher, the game and the window with the run code close. The finally below
+# calls it as well: after Ctrl+C these lines were never reached, so W stayed down and the game, its launcher and that
+# window kept running.
+function Stop-BenchGame {
+    if ($wDown) { Key 0x57 $false }
+    # The launcher goes first, with everything it started: one that is still running could start the game again.
+    if ($stub -and -not $stub.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$stub.Id, '/T', '/F') -TimeoutMs 5000 }
+    if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; [void]$p.WaitForExit(15000) }
+    if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
+    Stop-CodeOverlay
+}
 $measured = $false
 try {
 while ($true) {
@@ -454,7 +465,8 @@ while ($true) {
     } else {
         $w = ((Get-Date) - $world).TotalSeconds; $lastW = $w
         if ($w -ge $Seconds) { break }
-        $rows.Add(('{0},{1},{2}' -f [int]$w, $fps, $draws))
+        # In a string, not with -f: -f writes 59.9 as "59,9" on a PC with a decimal comma, which is one column more.
+        $rows.Add("$([int]$w),$fps,$draws")
         if ($w -ge $nextV) { $gu, $u, $tot, $gsrc, $gcore, $gmem, $gpow, $gtemp, $ghot = Gpu; $vrows.Add("$([int]$w),$u,$tot"); $grows.Add("$([int]$w),$gu,$u,$tot,$gsrc,$gcore,$gmem,$gpow,$gtemp,$ghot"); $nextV += 1 }
         if ($w -ge $nextRam) { $nextRam += 5
             # RAM every 5 s: the game's working set and private (committed) memory, and the PC's total commit.
@@ -477,7 +489,9 @@ while ($true) {
         if (Focus $p) {
             if ($c -lt 20 -and -not $wDown) { Key 0x57 $true; $wDown = $true }
             elseif ($c -ge 20 -and $wDown) { Key 0x57 $false; $wDown = $false }
-            if ([int]$c % 5 -eq 0 -and $c - [math]::Floor($c) -lt 0.5) { Key 0x4C $true; Start-Sleep -Milliseconds 250; Key 0x4C $false }
+            # Due from its second on. The loop comes by about once a second, and the nudge was made only when it came in
+            # the first half of that second: some passes got nearly all of them and others few.
+            if ($w -ge $nextL) { Key 0x4C $true; Start-Sleep -Milliseconds 250; Key 0x4C $false; $nextL = 5 * ([math]::Floor($w / 5) + 1) }
         }
     }
     Start-Sleep -Milliseconds 1000
@@ -487,16 +501,13 @@ $measured = $true
     Remove-Item (Join-Path $Kit 'memguard.pid') -Force -ErrorAction SilentlyContinue
     # After an error or a stopped bench: PresentMon and its recording session would go on and spoil the next pass.
     if (-not $measured) {
+        # The keys and the game first (the prologue holds S for 3 s at a time). PresentMon ends with the game.
+        try { if ($Tag -like 'prologue*') { Key 0x53 $false }; Stop-BenchGame } catch { }
         if ($pm) { try { if (-not $pm.WaitForExit(5000)) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } } catch { } }
         Clear-OrphanBenchEtwSessions | Out-Null
     }
 }
-if ($wDown) { Key 0x57 $false }
-# The launcher goes first, with everything it started: one that is still running could start the game again.
-if ($stub -and -not $stub.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$stub.Id, '/T', '/F') -TimeoutMs 5000 }
-if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; [void]$p.WaitForExit(15000) }
-if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
-Stop-CodeOverlay
+Stop-BenchGame
 if ($pm) { if (-not $pm.WaitForExit(15000)) { Stop-Process -Id $pm.Id -Force -ErrorAction SilentlyContinue } }
 Clear-OrphanBenchEtwSessions | Out-Null
 $rows | Set-Content "$Out\$Tag.csv" -Encoding ascii
@@ -552,12 +563,27 @@ $sum.ray_tracing = $RayTracing
 $sum.console = if ($Console) { $Console } else { 'as the launcher sets it' }
 $ftCol = $null; $ft = @()
 if (Test-Path $framesCsv) {
-    $rowsFt = @(Import-Csv $framesCsv)
-    if ($rowsFt.Count) { $ftCol = @('FrameTime', 'MsBetweenPresents', 'msBetweenPresents') | Where-Object { $rowsFt[0].PSObject.Properties.Name -contains $_ } | Select-Object -First 1 }
-    if ($ftCol) {
-        $inv = [Globalization.CultureInfo]::InvariantCulture
-        $ft = @($rowsFt | ForEach-Object { $x = 0.0; if ([double]::TryParse($_.$ftCol, [Globalization.NumberStyles]::Float, $inv, [ref]$x) -and $x -gt 0) { $x } })
-    }
+    # Line by line, and only the column with the frame times: Import-Csv made an object of all columns for every frame,
+    # some hundred MB for one pass.
+    $stream = $null; $reader = $null
+    try {
+        $stream = [IO.File]::Open((Resolve-Path -LiteralPath $framesCsv).ProviderPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $reader = New-Object IO.StreamReader $stream
+        $head = @("$($reader.ReadLine())".Split(',') | ForEach-Object { $_.Trim().Trim('"') })
+        $ftCol = @('FrameTime', 'MsBetweenPresents', 'msBetweenPresents') | Where-Object { $head -contains $_ } | Select-Object -First 1
+        if ($ftCol) {
+            $col = 0; while ($head[$col] -ne $ftCol) { $col++ }
+            $inv = [Globalization.CultureInfo]::InvariantCulture; $float = [Globalization.NumberStyles]::Float
+            $times = New-Object Collections.Generic.List[double]; $x = 0.0
+            while ($null -ne ($line = $reader.ReadLine())) {
+                $cells = $line.Split(',')
+                # The first column is the game's name. A comma in it moves all the others.
+                $at = $col + [math]::Max(0, $cells.Length - $head.Count)
+                if ($at -lt $cells.Length -and [double]::TryParse($cells[$at].Trim('"'), $float, $inv, [ref]$x) -and $x -gt 0) { $times.Add($x) }
+            }
+            $ft = $times.ToArray()
+        }
+    } catch { "  the frame times could not be read: $($_.Exception.Message)" } finally { if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() } }
 }
 if ($ft.Count -ge 2) {
     $s = @($ft | Sort-Object)

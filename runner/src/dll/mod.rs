@@ -49,10 +49,12 @@ use crate::log::Log;
 use crate::ready::Gate;
 use crate::route::{ClockChangeParam, MAX_CLOCK_CHANGES, MAX_SAMPLES, Path, Sample};
 use crate::shared::{
-    MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams, fault,
+    ExplosionParam, MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams,
+    fault,
 };
 use crate::steer::Free;
 use crate::title;
+use crate::track::{MAX_EXPLOSION_KIND, MAX_EXPLOSIONS};
 
 /// `stop` waits longer than the supervisor needs in the worst case.
 const STOP_WAIT: Duration = Duration::from_secs(30);
@@ -248,7 +250,7 @@ fn open_log(p: &StartParams, header: String) -> Result<std::fs::File, u32> {
 ///
 /// # Safety
 /// `params` points to a [`ZoneParams`] in this process, followed by its
-/// samples and clock changes.
+/// samples, clock changes and explosions.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn begin_zone(params: *const ZoneParams) -> u32 {
     // SAFETY: as promised by the caller.
@@ -280,6 +282,9 @@ unsafe fn begin_zone_inner(params: *const ZoneParams) -> Result<(), u32> {
         && p.no_wanted <= 1
         && p.has_traffic <= 1
         && p.probe_ground <= 2
+        && p.unused == 0
+        // As the track file: explosions are placed from the player, who must live.
+        && (p.explosions == 0 || (p.has_place == 1 && p.invincible == 1))
         && (p.has_traffic == 0
             || (p.traffic_factor.is_finite() && (0.0..=1.0).contains(&p.traffic_factor)));
     if !good {
@@ -287,14 +292,25 @@ unsafe fn begin_zone_inner(params: *const ZoneParams) -> Result<(), u32> {
     }
     let count = p.samples as usize;
     let cc_count = p.clock_changes as usize;
-    if count > MAX_SAMPLES || cc_count > MAX_CLOCK_CHANGES {
+    let blasts = p.explosions as usize;
+    if count > MAX_SAMPLES || cc_count > MAX_CLOCK_CHANGES || blasts > MAX_EXPLOSIONS {
         return Err(fault::BAD_ZONE);
     }
-    // SAFETY: the starter placed samples and clock changes right after `ZoneParams`.
+    // SAFETY: the starter placed samples, clock changes and explosions right
+    // after `ZoneParams`.
     let samples_ptr = unsafe { params.add(1).cast::<Sample>() };
     let samples = unsafe { std::slice::from_raw_parts(samples_ptr, count) };
     let cc_ptr = unsafe { samples_ptr.add(count).cast::<ClockChangeParam>() };
     let clock_changes = unsafe { std::slice::from_raw_parts(cc_ptr, cc_count) }.to_vec();
+    let blast_ptr = unsafe { cc_ptr.add(cc_count).cast::<ExplosionParam>() };
+    let explosions = unsafe { std::slice::from_raw_parts(blast_ptr, blasts) }.to_vec();
+    let sound =
+        |e: &ExplosionParam| e.t.is_finite() && e.t >= 0.0 && e.pos.iter().all(|v| v.is_finite());
+    if !explosions.iter().all(|e| sound(e) && e.kind <= MAX_EXPLOSION_KIND)
+        || !explosions.is_sorted_by(|a, b| a.t <= b.t)
+    {
+        return Err(fault::BAD_ZONE);
+    }
     let path = Path::new(samples.to_vec()).map_err(|_| fault::BAD_ZONE)?;
     let place = (p.has_place == 1).then(|| p.place.map(|v| v as f32));
     let req = ZoneRequest {
@@ -312,6 +328,7 @@ unsafe fn begin_zone_inner(params: *const ZoneParams) -> Result<(), u32> {
         traffic: (p.has_traffic == 1).then_some(p.traffic_factor as f32),
         probe_ground: p.probe_ground == 1,
         map_ground: p.probe_ground == 2,
+        explosions,
     };
     let mut slot = NEXT_ZONE.lock().map_err(|_| fault::PANIC)?;
     *slot = Some(req);
@@ -334,8 +351,11 @@ pub unsafe extern "system" fn end_zone(_: *const c_void) -> u32 {
     if !RUNS.load(SeqCst) {
         return fault::NOT_STARTED;
     }
-    let _ = ZONE_CMD.compare_exchange(ZONE_NONE, ZONE_END, SeqCst, SeqCst);
+    // In this order: the title's thread takes a start away at any moment, but
+    // it never makes one. The other way round a start that was taken between
+    // the two lines left no request for the end at all.
     let _ = ZONE_CMD.compare_exchange(ZONE_START, ZONE_END, SeqCst, SeqCst);
+    let _ = ZONE_CMD.compare_exchange(ZONE_NONE, ZONE_END, SeqCst, SeqCst);
     let asked = Instant::now();
     while ZONE_CMD.load(Acquire) != ZONE_ENDED {
         if FINISHED.load(SeqCst) {
@@ -373,4 +393,21 @@ pub unsafe extern "system" fn stop(_: *const c_void) -> u32 {
         sleep(Duration::from_millis(20));
     }
     FAULTS.load(SeqCst)
+}
+
+/// The tests of this folder share its statics: they run one at a time, and
+/// each starts with nothing left over from the one before.
+#[cfg(test)]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let alone = ALONE.lock().unwrap_or_else(|e| e.into_inner());
+    while ring::RECORDS.pop().is_some() {}
+    FLUSH_NOW.store(false, SeqCst);
+    flyer::ACTIVE.store(false, SeqCst);
+    flyer::GIVE_BACK.store(flyer::NOT_ASKED, SeqCst);
+    ZONE_CMD.store(ZONE_NONE, SeqCst);
+    ZONE_FAULTS.store(0, SeqCst);
+    NEXT_ZONE.clear_poison();
+    *NEXT_ZONE.lock().unwrap() = None;
+    alone
 }

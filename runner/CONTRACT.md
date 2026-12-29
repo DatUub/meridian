@@ -69,6 +69,7 @@ Progress goes to stdout, one JSON object per line, everything else to stderr:
 
 - `frames.csv`: PresentMon's rows, unchanged, of the game's process.
 - `camera.log`, `game-stdout.txt`, `game-stderr.txt`, `report.txt`.
+- `result.json` is written as `result.json.part` and then moved to its name, so a reader never finds half of it.
 
 A value that was not measured is `null`, never 0.
 
@@ -98,18 +99,19 @@ A value that was not measured is `null`, never 0.
 }
 ```
 
-Seconds, metres and degrees. Yaw 0 is +Y and a left turn is positive. `t` starts at 0 and only grows. Position is interpolated between samples; yaw goes the shorter way round. Time of day and weather are set before the capture and held until the camera is given back. `fov_deg: null` keeps the game's own.
+Seconds, metres and degrees. Yaw 0 is +Y and a left turn is positive. `t` starts at 0 and only grows. Position is interpolated between samples; yaw goes the shorter way round. Time of day and weather are set before the capture and held until the camera is given back. A time of day that did not hold during the route fails the flight. Weather that did not hold is only a note in `report.txt` (`weather not held (warning)`), so that a build that changes the weather itself still flies every zone. Read that note before you compare such a flight with another one. `fov_deg: null` keeps the game's own.
 
 ## Details agreed after step 1
 
 - The game gets `-skipToIIS`, and its working folder is `--out`.
 - The runner presses Enter from 25 s after the start, every 12 s, until a player exists. The world must run within 900 s of non-compiling time (a game process using more than half of all logical processors over several seconds counts as compiling shaders, and so does a build whose shader preparation counts up, see below) and within 3 hours (10,800 s) total. While the game compiles shaders, progress lines of `loading` report it in `text` with the minutes since the start, about once per minute. `stop` ends the wait immediately.
-- If another window of the game's own processes has the focus, such as a hidden one, the runner puts the main window in front. It does so when a key is due and, until the route starts, once a second, and writes a line into `report.txt`. A key is still sent only while the main window is in front. If another program is in front, the runner only asks Windows, on the start screens.
+- If another window of the game's own processes has the focus, such as a hidden one, the runner puts the main window in front. It does so when a key is due and, until the route starts, once a second, and writes a line into `report.txt`. A key is still sent only while the main window is in front. If another program is in front, the runner asks Windows on the start screens to bring the game there, once a second from the moment a key is due. It takes the focus from that program: for the call it joins the input of the window in front, because Windows would refuse the request otherwise.
 - A refusal (exit code 2) also writes `result.json`, except when `--out` cannot be used or is not empty.
 - If the game ends by itself, `status` is `failed`. After a crash with `0xC0000005` it is `not_judged`. Both use exit code 4.
 - `weather` is a name or a `0x` hash. A weather the title does not have fails the flight before anything is changed. After the flight the clock and the weather are set back to their earlier values; the title keeps that weather until it closes.
 - `max_heading_error_deg` is the yaw error over all frames of the runner's camera.
 - `progress` stays at 1 after the route. `stop` has no effect while the game is closing.
+- The runner's camera stands still while the game runs none of its scripts, for example while it is paused or shows a menu or a message. After 3 s of that a progress line and `report.txt` say so, and again when the scripts go on. This changes no check: if the flight runs out of time meanwhile, `reason` also has how long the scripts stood still (in a track the `reason` of the zone).
 - `frames.csv` can be missing when no frame was shown.
 
 ### Builds that start the game as a second process
@@ -134,6 +136,14 @@ A build can print `Shader preparation: <count> of <total> records ...` on stderr
 - A count that stands still for longer no longer counts as compiling. The 900 s limit then ends the wait, and `reason` has the last count.
 - From the first such line until the title is found no key is sent, because Enter would cancel the preparation.
 - The title is looked for in private memory only while the count does not rise, so it can be found up to 30 s late.
+
+### Builds that hold the title until their pipelines are made
+
+A build can load the title at once and hold it on its start screens until its pipelines are made. It prints how many are left on stderr: `(<count> being made)` or `<count> pipelines being made`.
+
+- As long as this count has fallen within the last 180 s, the time does not count toward the 900 s limit, whatever the processor load is. Progress lines of `loading` report it as for other compiling. The limit of 3 hours stays.
+- The keys go on, because the build can make pipelines long after its start screens too.
+- A count that stands still for longer counts as time without compiling. `reason` then has the last count.
 
 ## Recorder (step 2)
 
@@ -251,6 +261,7 @@ Keeps every key of a single-route flight and adds `track` and `zones`:
 | `traffic` | `"natural"` (default) or number `0.0..=1.0` | Supported: sets vehicle and pedestrian density multipliers each frame; returns to natural on give-back |
 | `probe_ground` | `bool` (default `false`) | Supported, for scouting only: 10 times a second on the route, `camera.log` gets a line `G <route s> <x> <y> <ground> <water>` with the heights below the camera, `-` for none. A zone that fails the camera check still makes the run `failed`, but does not stop the track. Not for measured flights |
 | `map_ground` | `bool` (default `false`) | Supported, for scouting only: all of `probe_ground`, and a line `K <i> <j> <ground> <water> <road>` once for each 3 m cell within 250 m of the camera (x is 3 i, y is 3 j, road is 1, 0 or `-`) |
+| `explosions` | list of `{"t": f64, "east_m": f64, "north_m": f64, "up_m": f64, "kind": u32}` (default `[]`; `up_m` and `kind` default to 0) | Supported, not flown in the game yet: at route second `t` an explosion of `kind` (0 to 255, an entry of the title's table of explosions) is set off `east_m` and `north_m` metres from the zone's `place` and `up_m` above it, with full damage and without a shake of the camera. At most 256, each within 1000 m, in the order of their times, `t` from 0 to the length of the route. The zone needs a `place` and `invincible: true`; else the track is refused before the game starts (exit code 2). `camera.log` gets a line `X <route s> <x> <y> <z> <kind>` for each one. The zone fails if one is missing in the log, or if the game does not have the command |
 | `riot` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (no riot native exists in NativeDB); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `gang_war` | `bool` (default `false`) | Unsupported in build 1.0.2.1 (gang/police relationship group hashes and read-back are not documented); tracks requesting `true` are refused before the game starts (exit code 2) |
 | `enemies` | list of `{"t": f64, "model": "0x...", "east_m": f64, "north_m": f64}` (default `[]`) | Unsupported in build 1.0.2.1 (ped spawning/arming require async GC-pinned tasks inside an active script fiber, and combat task parameters are unverified); tracks with non-empty `enemies` are refused before the game starts (exit code 2) |

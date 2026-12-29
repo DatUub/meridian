@@ -123,6 +123,11 @@ mod win {
     pub const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
     pub const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     pub const PROCESS_TERMINATE: u32 = 0x0001;
+    pub const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    pub const SYNCHRONIZE: u32 = 0x0010_0000;
+    pub const WAIT_OBJECT_0: u32 = 0;
+    pub const WAIT_TIMEOUT: u32 = 258;
+    pub const ERROR_INVALID_PARAMETER: u32 = 87;
 
     #[repr(C)]
     pub struct MemoryStatusEx {
@@ -160,6 +165,29 @@ mod win {
         pub fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> Handle;
         pub fn TerminateProcess(process: Handle, exit_code: u32) -> i32;
         pub fn CloseHandle(object: Handle) -> i32;
+        pub fn WaitForSingleObject(object: Handle, milliseconds: u32) -> u32;
+        pub fn GetLastError() -> u32;
+    }
+}
+
+/// Whether the process with this id runs, or `None` when Windows does not say. It asks Windows itself and starts
+/// no program for it: a `tasklist` that fails, or that is slow on a loaded PC, said nothing about the process.
+#[cfg(windows)]
+pub fn process_runs(pid: u32) -> Option<bool> {
+    // SAFETY: the handle is used only while it is open, and closed once.
+    unsafe {
+        let process = win::OpenProcess(win::PROCESS_QUERY_LIMITED_INFORMATION | win::SYNCHRONIZE, 0, pid);
+        if process.is_null() || process == win::INVALID_HANDLE_VALUE {
+            // No process has this id. Every other reason, such as a process of another account, says nothing.
+            return (win::GetLastError() == win::ERROR_INVALID_PARAMETER).then_some(false);
+        }
+        let state = win::WaitForSingleObject(process, 0);
+        win::CloseHandle(process);
+        match state {
+            win::WAIT_TIMEOUT => Some(true),
+            win::WAIT_OBJECT_0 => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -362,6 +390,20 @@ pub fn tree_targets(snapshot: &[ProcInfo], root_pid: u32, game_names: &[String])
     targets
 }
 
+/// After so many lists of processes in a row that Windows did not give, the watch ends.
+const FAILED_SNAPSHOTS: u32 = 20;
+
+/// Whether the run that the guard watches has ended. An empty list is one that Windows did not give, and says
+/// nothing about the run: one of them must not end the guard for the rest of the run.
+fn watch_is_over(snapshot: &[ProcInfo], root_pid: u32, failed_snapshots: &mut u32) -> bool {
+    if snapshot.is_empty() {
+        *failed_snapshots += 1;
+        return *failed_snapshots >= FAILED_SNAPSHOTS;
+    }
+    *failed_snapshots = 0;
+    !snapshot.iter().any(|proc_info| proc_info.pid == root_pid)
+}
+
 pub fn kill_pids(pids: &[u32], snapshot_before: &[ProcInfo]) -> Vec<KilledProc> {
     let mut killed = Vec::new();
 
@@ -471,10 +513,11 @@ pub fn start(
             let poll_every = Duration::from_millis(cfg.poll_ms.max(1));
             let started = Instant::now();
             let mut decider = Decider::new(cfg);
+            let mut failed_snapshots = 0;
 
             loop {
                 let snapshot = process_snapshot();
-                if !snapshot.iter().any(|proc_info| proc_info.pid == root_pid) {
+                if watch_is_over(&snapshot, root_pid, &mut failed_snapshots) {
                     break;
                 }
 
@@ -493,6 +536,14 @@ pub fn start(
                             }
                         }
                         let killed = kill_pids(&targets, &snapshot);
+                        if killed.is_empty() {
+                            // Nothing was stopped, so the run goes on and is not one that the guard ended.
+                            // The memory is still short at the next look, and the guard tries again.
+                            match stop_rx.recv_timeout(poll_every) {
+                                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                                Err(RecvTimeoutError::Timeout) => continue,
+                            }
+                        }
                         let report = MemGuardReport {
                             utc: utc_now_rfc3339(),
                             reason,
@@ -729,6 +780,30 @@ mod tests {
         let before = vec![proc_info(u32::MAX, 0, "not-a-real-process.exe")];
         assert!(kill_pids(&[], &before).is_empty());
         assert!(kill_pids(&[u32::MAX], &[]).is_empty());
+    }
+
+    #[test]
+    fn one_list_of_processes_that_windows_did_not_give_does_not_end_the_watch() {
+        let running = vec![proc_info(7, 1, "powershell.exe"), proc_info(8, 7, "game.exe")];
+        let mut failed = 0;
+        assert!(!watch_is_over(&running, 7, &mut failed));
+        for _ in 1..FAILED_SNAPSHOTS { assert!(!watch_is_over(&[], 7, &mut failed)); }
+        assert!(!watch_is_over(&running, 7, &mut failed), "a good list starts the count again");
+        assert_eq!(failed, 0);
+        assert!(watch_is_over(&running[1..], 7, &mut failed), "the run has ended");
+        for _ in 1..FAILED_SNAPSHOTS { assert!(!watch_is_over(&[], 7, &mut failed)); }
+        assert!(watch_is_over(&[], 7, &mut failed), "Windows gives no lists at all");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_is_asked_for_from_windows_itself() {
+        assert_eq!(process_runs(std::process::id()), Some(true));
+        let mut child = std::process::Command::new("cmd").args(["/D", "/C", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        // The handle of `child` keeps the id from going to another process.
+        assert_eq!(process_runs(pid), Some(false));
     }
 
     #[cfg(windows)]

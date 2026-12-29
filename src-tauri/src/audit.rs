@@ -356,12 +356,15 @@ pub fn last_readback(log: &str) -> BTreeMap<String, String> {
 /// The first "console  Xbox Series X" line of a log that names another console than `console` ("series-s" or
 /// "series-x"). `None` when they match, and for a build that does not print the line.
 pub fn other_console(log: &str, console: &str) -> Option<String> {
-    let log = strip_ansi(log);
-    let found = res()?.console.captures_iter(&log)
+    other_console_in(res()?, &strip_ansi(log), console)
+}
+
+/// `other_console` for a log without escape sequences.
+fn other_console_in(r: &Res, log: &str, console: &str) -> Option<String> {
+    r.console.captures_iter(log)
         .filter_map(|caps| caps.get(1)).map(|name| name.as_str())
         .find(|name| !format!("series-{name}").eq_ignore_ascii_case(console))
-        .map(|name| format!("Xbox Series {}", name.to_uppercase()));
-    found
+        .map(|name| format!("Xbox Series {}", name.to_uppercase()))
 }
 
 /// What to try after a GPU error. It names no single cause, because there are many.
@@ -440,7 +443,7 @@ struct Res {
     harmless: [Regex; 4],
     other_counters: [Regex; 4],
     video_texture: Regex,
-    series_s_size: [Regex; 3],
+    series_s_size: [Regex; 4],
     skipped_draws: Regex,
     asked_true: Regex,
     console: Regex,
@@ -538,6 +541,7 @@ impl Res {
                 re(r"(?i)\ba depth target's image[^\n]*?\bextent=(1280x720)\b")?,
                 re(r"(?i)\bmax_render=(1280x720) max_upscale=1920x1080\b")?,
                 re(r"(?i)\bthe title's own (?:FidelityFX )?path\b[^\n]*?\brender=(1280x720) (?:output|upscale)=1920x1080\b")?,
+                re(r"(?i)\bupscaler: the title's own renders (1280x720) for 1920x1080\b")?,
             ],
             skipped_draws: re(r"\bvk lists \([^\n]*?\bdispatches=(\d+) draws=(\d+) skipped=\[([\d, ]*)\]")?,
             asked_true: re(r"(?i)asked\W*true")?,
@@ -852,6 +856,14 @@ fn gate_g1(
     let receipt = nr_seen || since_seen || dnr_seen || made_seen || mwb || cwb || made_nz;
     let window = made_max > 0.0 || mwb || cwb || made_nz;
     let empty = cold_text.trim().is_empty();
+    // A counter the log never printed is not a zero: "counters all zero" needs both of them.
+    let mut missing: Vec<&str> = Vec::new();
+    if !(nr_seen || since_seen) {
+        missing.push("not_ready_skips");
+    }
+    if !dnr_seen {
+        missing.push("draws_and_dispatches_not_run");
+    }
     let (status, detail) = if nr_max > 0.0 {
         (GateStatus::Fail, format!("{scope}: not_ready_skips_max={nr_max}"))
     } else if since_max > 0.0 {
@@ -870,6 +882,11 @@ fn gate_g1(
         (
             GateStatus::Hold,
             format!("no G1 counter receipt emitted in {scope}"),
+        )
+    } else if !missing.is_empty() {
+        (
+            GateStatus::Hold,
+            format!("missing counters in {scope}: {}", missing.join(", ")),
         )
     } else if wiped != Some(true) {
         let why = if wiped == Some(false) {
@@ -1222,6 +1239,21 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
     });
     let receipt = ls_seen || la_seen || llh_seen || ll_seen || dll_seen || mz_seen || id_seen
         || ipf_seen || dm_seen || ei_seen || hw_seen || ic_seen || ic_marker;
+    // Like G2 and G3: every build is asked for the same counters, and one that the log never
+    // printed is not a zero.
+    let mut missing: Vec<&str> = Vec::new();
+    if !ls_seen {
+        missing.push("loops_stopped");
+    }
+    if !(ll_seen || dll_seen) {
+        missing.push("loop_limit");
+    }
+    if !mz_seen {
+        missing.push("mesh_yz_ignored");
+    }
+    if !id_seen {
+        missing.push("indirect_dropped");
+    }
     let (status, detail) = if ls_max > 0.0 || la_max > 0.0 || llh_max > 0.0 {
         (
             GateStatus::Fail,
@@ -1248,6 +1280,8 @@ fn gate_g4(r: &Res, combined: &str, li: &LineIndex) -> Gate {
         )
     } else if !receipt {
         (GateStatus::Hold, "no G4 counter receipt".to_string())
+    } else if !missing.is_empty() {
+        (GateStatus::Hold, format!("missing counters: {}", missing.join(", ")))
     } else if dm_sum == 0.0 || ei_sum == 0.0 {
         (
             GateStatus::Hold,
@@ -1510,15 +1544,16 @@ fn eval_cuts(
 }
 
 /// The log without the counters that only share their name with a counter of the gates.
-fn mask_other_counters(r: &Res, log: &str) -> String {
-    mask(&LineIndex::new(log), &r.other_counters.iter().collect::<Vec<_>>(), |_| false)
+fn mask_other_counters(r: &Res, li: &LineIndex) -> String {
+    mask(li.text, li, &r.other_counters.iter().collect::<Vec<_>>(), |_| false)
 }
 
-/// The text with the first group (or all) of every match replaced by spaces, except on lines that `keep` picks.
-fn mask(li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String {
-    let mut out = li.text.as_bytes().to_vec();
+/// `text` with the first group (or all) of every match replaced by spaces, except on lines that `keep` picks. `li` is
+/// the log that `text` is a masked copy of, or `text` itself: masking moves nothing, so its lines are those of `text`.
+fn mask(text: &str, li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String {
+    let mut out = text.as_bytes().to_vec();
     for re in rules {
-        scan_caps(re, li.text, li, |line, caps| {
+        scan_caps(re, text, li, |line, caps| {
             if keep(li.line(line)) {
                 return;
             }
@@ -1527,23 +1562,23 @@ fn mask(li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> bool) -> String
             }
         });
     }
-    String::from_utf8(out).unwrap_or_else(|_| li.text.to_string())
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
 /// Sizes of 1280x720 that say nothing about a lowered resolution on this console.
-fn mask_sizes(r: &Res, text: &str, console: &str) -> String {
+fn mask_sizes(r: &Res, text: &str, li: &LineIndex, console: &str) -> String {
     let mut rules = vec![&r.video_texture];
     if console == "series-s" {
         rules.extend(&r.series_s_size);
     }
-    mask(&LineIndex::new(text), &rules, |_| false)
+    mask(text, li, &rules, |_| false)
 }
 
 /// The logs with harmless wording that shares words with a shortcut replaced by
 /// spaces. Only those words go: whatever else the line says is still checked.
 /// Lines and offsets stay the same.
 fn mask_harmless(r: &Res, li: &LineIndex) -> String {
-    mask(li, &r.harmless.iter().collect::<Vec<_>>(), |line| r.asked_true.is_match(line))
+    mask(li.text, li, &r.harmless.iter().collect::<Vec<_>>(), |line| r.asked_true.is_match(line))
 }
 
 /// Draws and dispatches that a build left out in one flight, as its own counter says at the end.
@@ -1589,9 +1624,13 @@ const SKIPPED_NOT_READY: usize = 10;
 /// What the shader math rule of the current kit says about a game log: `Some(true)` when shader math was lowered,
 /// `Some(false)` when the log only says what the card can do (`native_16=true` or `false`), `None` when it says neither.
 pub fn lowers_shader_math(log: &str) -> Option<bool> {
-    let cuts: Value = serde_json::from_str(include_str!("../../assets/activity-kit/fair/cuts.json")).ok()?;
-    let rule = parse_cuts(&cuts).into_iter().find(|cut| cut.what == "shader math lowered (16-bit / fast options)")?;
-    let rule = Regex::new(&format!("(?i){}", rule.pattern)).ok()?;
+    // Made once: a receipt asks for each pass that has the finding.
+    static RULE: OnceLock<Option<Regex>> = OnceLock::new();
+    let rule = RULE.get_or_init(|| {
+        let cuts: Value = serde_json::from_str(include_str!("../../assets/activity-kit/fair/cuts.json")).ok()?;
+        let rule = parse_cuts(&cuts).into_iter().find(|cut| cut.what == "shader math lowered (16-bit / fast options)")?;
+        Regex::new(&format!("(?i){}", rule.pattern)).ok()
+    }).as_ref()?;
     let log = strip_ansi(log);
     if rule.is_match(&mask_harmless(res()?, &LineIndex::new(&log))) {
         return Some(true);
@@ -1644,9 +1683,9 @@ pub fn audit(input: &Input) -> Audit {
     let cold_li = LineIndex::new(cold_text);
     let m_li = LineIndex::new(&measured);
 
-    let masked = mask_sizes(r, &mask_harmless(r, &li), input.console);
-    let counters = mask_other_counters(r, &combined);
-    let cold_counters = mask_other_counters(r, cold_text);
+    let masked = mask_sizes(r, &mask_harmless(r, &li), &li, input.console);
+    let counters = mask_other_counters(r, &li);
+    let cold_counters = mask_other_counters(r, &cold_li);
 
     let mut readbacks = 0usize;
     let mut last_body_start = None;
@@ -1671,7 +1710,7 @@ pub fn audit(input: &Input) -> Audit {
     // Console parity: the game ran as the chosen console, in both passes, and its last readback has the
     // expected values.
     let mut findings: Vec<Finding> = Vec::new();
-    let other = other_console(&combined, input.console);
+    let other = other_console_in(r, &combined, input.console);
     if let Some(name) = &other {
         findings.push(Finding {
             what: format!("the game ran as {name}, not as {}", input.console),
@@ -1709,8 +1748,10 @@ pub fn audit(input: &Input) -> Audit {
 
     // Like the kits: an option the build does not have is listed, not held
     // against it. A readback with none of the expected options proves nothing.
+    // Without expected values there is nothing to hold the readback against: that is no proof either.
     let missingv = missing_keys.len();
-    let unverified = readbacks == 0 || (missingv > 0 && missingv == input.expect.len());
+    let nothing_expected = input.expect.is_empty();
+    let unverified = readbacks == 0 || nothing_expected || (missingv > 0 && missingv == input.expect.len());
     let parity_problems: Vec<String> = findings.iter().map(|f| f.what.clone()).collect();
     if missingv > 0 {
         findings.push(Finding {
@@ -1794,6 +1835,8 @@ pub fn audit(input: &Input) -> Audit {
     }
     let mut pdetail = if pstatus == GateStatus::Fail {
         parity_problems.join("; ")
+    } else if nothing_expected && readbacks > 0 {
+        "no expected console values to compare the readback with; console values unverified".to_string()
     } else if unverified {
         "no usable readback in either log; console values unverified".to_string()
     } else {
@@ -1999,6 +2042,12 @@ run complete\n";
 {"pattern":"native 16-bit[^\\n]*asked(\\W|[0-9]+m)*true|\\b[A-Z0-9]+_((HOST_)?NATIVE_F|NATIVE_FP|FP)16=([1-9]|(on|true|yes)\\b)|\\b([A-Z0-9]+_)?FAST_MATH[ \\t]*=[ \\t]*([1-9]|(all|on|true|yes)\\b)|SHADER_OPT=[1-9]","what":"shader math lowered (16-bit / fast options)"}
 ]}"#;
 
+    /// What `MEASURED_OK` reads back. A run with nothing expected proves nothing, so `base` expects this.
+    fn base_expect() -> &'static BTreeMap<String, String> {
+        static BASE: OnceLock<BTreeMap<String, String>> = OnceLock::new();
+        BASE.get_or_init(|| BTreeMap::from([("frame_rate".to_string(), "60".to_string())]))
+    }
+
     fn empty_expect() -> &'static BTreeMap<String, String> {
         static EMPTY: OnceLock<BTreeMap<String, String>> = OnceLock::new();
         EMPTY.get_or_init(BTreeMap::new)
@@ -2009,7 +2058,7 @@ run complete\n";
             cold_log: cold,
             measured_log: measured,
             console: "series-s",
-            expect: empty_expect(),
+            expect: base_expect(),
             cuts: &[],
             fps_cap: 60,
             frames: 500,
@@ -2327,6 +2376,23 @@ run complete\n";
         assert_eq!(a.overall, Verdict::Hold);
     }
 
+    /// A counter that the log never printed is not a zero.
+    #[test]
+    fn g1_holds_when_a_counter_was_never_printed() {
+        let made = "cold cache wipe complete\n60 fps; dropped per frame: 0 without a host pipeline (2 being made)\n";
+        let a = audit(&base(made, MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Hold, "detail was {}", a.g1.detail);
+        assert!(a.g1.detail.contains("missing counters in warmup-6zone: not_ready_skips, draws_and_dispatches_not_run"), "detail was {}", a.g1.detail);
+        let a = audit(&base(&COLD_OK.replace("draws_and_dispatches_not_run=0\n", ""), MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Hold);
+        assert!(a.g1.detail.contains("missing counters in warmup-6zone: draws_and_dispatches_not_run"), "detail was {}", a.g1.detail);
+        let a = audit(&base("cold cache wipe complete\nmade_without_blob=0\n", MEASURED_OK));
+        assert_eq!((a.g1.status, a.overall), (GateStatus::Hold, Verdict::Hold));
+        // A counter above zero still fails, whatever else is missing.
+        let a = audit(&base("cold cache wipe complete\n947 pipelines being made\nnot_ready_skips=5\n", MEASURED_OK));
+        assert_eq!(a.g1.status, GateStatus::Fail);
+    }
+
     #[test]
     fn g1_holds_when_the_cold_wipe_is_not_confirmed() {
         let mut inp = base(COLD_OK, MEASURED_OK);
@@ -2473,6 +2539,7 @@ INFO victory_vk::submit: vk submit split outside release_before (10 s totals) de
             "INFO ReVIve::hooks: upscaler: the title's own FidelityFX path (the Series S's): its own render size, kept render=1280x720 output=1920x1080\n",
             "INFO larp_gpu::fsr: FSR: the title's upscaler context made flags=0x29 max_render=1280x720 max_upscale=1920x1080 headers=\"4.1.1\"\n",
             "INFO larp_gpu::fsr: FSR: the title's own path: its first dispatch (its render size and sharpening, as passed on) sharpen=false render=1280x720 upscale=1920x1080\n",
+            "INFO mothercore::hooks: upscaler: the title's own renders 1280x720 for 1920x1080 (scale 0.667)\n",
         ];
         let fired = |console: &'static str, line: &str| {
             let log = format!("{MEASURED_OK}{line}");
@@ -2484,7 +2551,8 @@ INFO victory_vk::submit: vk submit split outside release_before (10 s totals) de
             assert!(!fired("series-s", line), "{line}");
             assert!(fired("series-x", line), "the Series X renders higher: {line}");
         }
-        for line in ["render size set to 1280x720\n", "INFO a depth target's image (r1w) extent=960x540\n", "video-plane-like texture in a slot size=1280x720 render=1280x720\n"] {
+        for line in ["render size set to 1280x720\n", "INFO mothercore::hooks: upscaler: the title's own renders 1280x720 for 2560x1440 (scale 0.500)\n",
+            "INFO mothercore::hooks: upscaler: the title's own renders 960x540 for 1920x1080 (scale 0.500)\n", "INFO a depth target's image (r1w) extent=960x540\n", "video-plane-like texture in a slot size=1280x720 render=1280x720\n"] {
             assert!(fired("series-s", line), "{line}");
         }
     }
@@ -2654,6 +2722,27 @@ structures_mb=800.5\n";
         assert!(a.g4.detail.contains("no G4 counter receipt"));
     }
 
+    /// The two sums alone say nothing about loops that were stopped or work that was dropped.
+    #[test]
+    fn g4_holds_when_a_counter_was_never_printed() {
+        let sums = "pass 2 measured\nDispatchMesh (X): 54000\nExecuteIndirect (X): 12000\n";
+        let a = audit(&base(COLD_OK, sums));
+        assert_eq!(a.g4.status, GateStatus::Hold, "detail was {}", a.g4.detail);
+        assert!(a.g4.detail.contains("missing counters: loops_stopped, loop_limit, mesh_yz_ignored, indirect_dropped"), "detail was {}", a.g4.detail);
+        for (gone, name) in [("loops_stopped=0 ", "loops_stopped"), ("loop_limit=0 mesh", "loop_limit"),
+            ("mesh_yz_ignored=0 ", "mesh_yz_ignored"), (" indirect_dropped=0", "indirect_dropped")] {
+            let a = audit(&base(COLD_OK, &MEASURED_OK.replace(gone, if name == "loop_limit" { "mesh" } else { "" })));
+            assert_eq!(a.g4.status, GateStatus::Hold, "without {name}: {}", a.g4.detail);
+            assert_eq!(a.g4.detail, format!("missing counters: {name}"));
+        }
+        // DEFAULT_LOOP_LIMIT says the loop limit as well.
+        let a = audit(&base(COLD_OK, &MEASURED_OK.replace("loop_limit=0 mesh", "DEFAULT_LOOP_LIMIT=0 mesh")));
+        assert_eq!(a.g4.status, GateStatus::Pass, "detail was {}", a.g4.detail);
+        // A counter above zero still fails, whatever else is missing.
+        let a = audit(&base(COLD_OK, &format!("{sums}indirect_dropped=3\n")));
+        assert_eq!(a.g4.status, GateStatus::Fail);
+    }
+
     #[test]
     fn g4_word_boundaries_stop_false_counters() {
         let m = format!("{MEASURED_OK}xindirect_dropped=9 xloops_stopped=9\n");
@@ -2726,6 +2815,17 @@ structures_mb=800.5\n";
         assert_eq!(a.parity.status, GateStatus::Hold);
         assert!(a.parity.detail.contains("console values unverified"));
         assert_eq!(a.readbacks, 0);
+    }
+
+    /// A profile's .expect file that is missing or empty leaves nothing to hold the readback against.
+    #[test]
+    fn parity_holds_when_nothing_is_expected() {
+        let a = audit(&expect_input(COLD_OK, MEASURED_OK, empty_expect()));
+        assert_eq!((a.parity.status, a.overall, a.readbacks), (GateStatus::Hold, Verdict::Hold, 1));
+        assert!(a.parity.detail.contains("no expected console values"), "detail was {}", a.parity.detail);
+        // Another console is still a fail.
+        let m = format!("console  Xbox Series X\n{MEASURED_OK}");
+        assert_eq!(audit(&expect_input(COLD_OK, &m, empty_expect())).parity.status, GateStatus::Fail);
     }
 
     #[test]

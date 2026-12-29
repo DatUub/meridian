@@ -29,7 +29,7 @@ from pathlib import Path
 import psutil
 
 from universal_fairkit import (GpuSampler, gpu_sample, select_input_backend, send_input_event,
-                               key_object, linux_keycode)
+                               key_object, linux_keycode, STOPPED)
 import fair_mode
 import linux_run
 
@@ -372,6 +372,12 @@ def send_key(backend, controller, window, name, action):
     return controller
 
 
+def nudge_after(world: float) -> int:
+    """When the camera nudge after the one at `world` is due: every 5 s. The loop comes by about once a second, and
+    the nudge was made only when it came in the first half of the right one: some passes got all, others none."""
+    return 5 * (int(world // 5) + 1)
+
+
 def capture_shot(path: Path, window):
     if sys.platform.startswith("linux") and linux_run.is_wayland():
         from universal_fairkit import take_screenshot
@@ -482,15 +488,17 @@ def resolve_presentmon(config: dict, root: Path, override=None):
         return str(explicit)
     if sys.platform != "win32":
         return None
+    # The kit's own PresentMon first. FrameView's is 1.9, which the PowerShell kit refuses because its capture can
+    # come out empty; it is taken only where no other one is.
     candidates = [
-        Path(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"),
         root / "tools" / "PresentMon.exe",
         root.parent / "tools" / "PresentMon.exe",
+        Path(r"C:\Program Files\NVIDIA Corporation\FrameViewSDK\bin\PresentMon_x64.exe"),
     ]
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
-    return str(candidates[1])
+    return str(candidates[0])
 
 
 # ---------------------------------------------------------------- kit config / ray tracing / queue helpers
@@ -830,6 +838,21 @@ def remove_path_retry(path: Path, timeout: float = 30.0):
             time.sleep(0.5)
 
 
+def clear_earlier_results(run_dir: Path, timeout: float = 5.0) -> list:
+    """Removes what an earlier run wrote into this results folder: every file, and the folders with the pictures
+    and the MangoHud logs of a pass. The copies of the saves (data_*) stay: each pass mirrors its own before it
+    starts. Returns the names of what could not be removed."""
+    left = []
+    for path in sorted(run_dir.iterdir()):
+        if path.is_dir() and not path.name.startswith(("shots_", "mangohud_")):
+            continue
+        try:
+            remove_path_retry(path, timeout)
+        except OSError:
+            left.append(path.name)
+    return left
+
+
 def snapshot(package_dir: Path):
     items = []
     if not package_dir.is_dir():
@@ -1015,6 +1038,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     end = "time"
     next_v = 0.0
     next_shot = 5.0
+    next_nudge = 0.0
     shot_n = 0
     pm = None
     pm_started = False
@@ -1060,7 +1084,9 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                 start_now = draws >= world_draws or (not draws_seen and elapsed >= no_title_start)
                 if start_now:
                     world_start = now
-                    world_clock = time.time()
+                    # The same moment on the clock that files have. The search for the game and its window lies between
+                    # `now` and here and can take seconds: MangoHud's frames were then cut out that much too late.
+                    world_clock = time.time() - (time.monotonic() - now)
                     if presentmon and not pm_started:
                         stop_old_recordings()
                         try:
@@ -1151,7 +1177,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                                 controller = send_key(input_backend, controller, window, "w", "up")
                                 pad_down.discard("w")
                                 w_down = False
-                            if int(c) % 5 == 0 and c - math.floor(c) < 0.5:
+                            if world >= next_nudge:
+                                next_nudge = nudge_after(world)
                                 controller = send_key(input_backend, controller, window, "l", "down")
                                 time.sleep(0.25)
                                 controller = send_key(input_backend, controller, window, "l", "up")
@@ -1285,6 +1312,11 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     if input_error:
         summary["input_error"] = input_error
     (run_dir / f"{tag}.json").write_text(json.dumps(summary, indent=4), encoding="ascii", errors="replace")
+    if end == "interrupted":
+        # Ctrl+C ends the bench, not only this pass. The game is closed and the pass has its own files. Handing the
+        # summary back made the bench take it for a pass that failed: it ran the pass again, looked for the switch
+        # to blame with more passes, or went on to the next one.
+        raise KeyboardInterrupt
     if no_frames and world_start is not None and not crashed and not guard.reason and not input_error:
         raise FrameCaptureError(f"{tag}: {no_frames}. Check the MangoHud Vulkan layer in Proton, "
                                 f"autostart_log and write access to {mangohud_dir}. "
@@ -1294,6 +1326,18 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
 
 class FrameCaptureError(RuntimeError):
     """A broken capture affects every console. Never probe settings or mark it done."""
+
+
+def stopped_with_ctrl_c(results_root: Path, name: str) -> int:
+    """What the bench says and gives back when Ctrl+C ended it. No ZIP is made of half a run, and the run is not
+    in done.txt, so the next start runs it again."""
+    print(f"[{name}] stopped with Ctrl+C: bench ends. This run has no ZIP, and the next start runs it again.")
+    try:
+        with (results_root / f"{name}.log").open("a", encoding="utf-8", errors="replace") as handle:
+            handle.write(f"{dt.datetime.now().strftime('%H:%M:%S')} STOPPED with Ctrl+C\n")
+    except OSError:
+        pass
+    return STOPPED
 
 
 def _ints(rows, column):
@@ -1543,38 +1587,44 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
     steps = [(1600, 80, 4 * MIB), (1280, 75, 4 * MIB), (1024, 70, 4 * MIB), (800, 60, 4 * MIB), (640, 50, 4 * MIB),
              (480, 40, 4 * MIB), (480, 40, MIB // 4)]
     size = 0
-    for max_width, quality, log_cap in steps:
-        temp = Path(tempfile.mkdtemp(prefix="ufk-pack-"))
-        try:
-            for file in files:
-                rel = file.relative_to(run_dir)
-                if file.suffix.lower() == ".png" and Image is not None:
-                    with Image.open(file) as image:
-                        width = min(image.width, max_width * (2 if file.name.startswith("sheet_") else 1))
-                        height = int(image.height * width / image.width)
-                        converted = image.convert("RGB").resize((width, height))
-                        target = temp / rel.with_suffix(".jpg")
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        converted.save(target, format="JPEG", quality=quality, optimize=True)
-                else:
-                    target = temp / rel
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    if file.suffix.lower() in TEXT_FILES:
-                        target.write_bytes(scrub(file.read_bytes(), rules))
-                    else:
-                        shutil.copy2(file, target)
-            for name, source in extras.items():
-                if source and Path(source).is_file():
-                    (temp / name).write_bytes(scrub(Path(source).read_bytes(), rules))
-            if game_logs:
-                logs = temp / "game-logs"
-                logs.mkdir(exist_ok=True)
-                for source in game_logs:
-                    try:
-                        body = scrub(Path(source).read_bytes(), rules)
-                        (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(ends_of(body, log_cap))
-                    except OSError:
-                        continue
+    # Only the pictures, and in the last step the game logs, get smaller from step to step. The rest is copied and
+    # cleaned once: every step read and cleaned all logs and frame times again, and most runs need a few steps to fit.
+    temp = Path(tempfile.mkdtemp(prefix="ufk-pack-"))
+    try:
+        pictures = []
+        for file in files:
+            target = temp / file.relative_to(run_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if file.suffix.lower() == ".png" and Image is not None:
+                pictures.append((file, target.with_suffix(".jpg")))
+            elif file.suffix.lower() in TEXT_FILES:
+                target.write_bytes(scrub(file.read_bytes(), rules))
+            else:
+                shutil.copy2(file, target)
+        for name, source in extras.items():
+            if source and Path(source).is_file():
+                (temp / name).write_bytes(scrub(Path(source).read_bytes(), rules))
+        logs, cap = temp / "game-logs", steps[0][2]
+        if game_logs:
+            logs.mkdir(exist_ok=True)
+            for source in game_logs:
+                try:
+                    body = scrub(Path(source).read_bytes(), rules)
+                    (logs / f"{Path(source).parent.name}_{Path(source).name}").write_bytes(ends_of(body, cap))
+                except OSError:
+                    continue
+        for max_width, quality, log_cap in steps:
+            for file, target in pictures:
+                with Image.open(file) as image:
+                    width = min(image.width, max_width * (2 if file.name.startswith("sheet_") else 1))
+                    height = int(image.height * width / image.width)
+                    converted = image.convert("RGB").resize((width, height))
+                    converted.save(target, format="JPEG", quality=quality, optimize=True)
+            if log_cap < cap:
+                # The ends of the ends are those of the whole log.
+                cap = log_cap
+                for log in (logs.iterdir() if logs.is_dir() else ()):
+                    log.write_bytes(ends_of(log.read_bytes(), cap))
             zip_path.parent.mkdir(parents=True, exist_ok=True)
             zip_path.unlink(missing_ok=True)
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
@@ -1584,8 +1634,8 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
             size = zip_path.stat().st_size
             if size <= limit_mb * MIB:
                 break
-        finally:
-            shutil.rmtree(temp, ignore_errors=True)
+    finally:
+        shutil.rmtree(temp, ignore_errors=True)
     if size > limit_mb * MIB:
         zip_path.unlink(missing_ok=True)
         raise RuntimeError(f"{zip_path.name} is still {size / MIB:.1f} MB (limit {limit_mb} MB), so it was removed. "
@@ -1598,9 +1648,15 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
                    launch=None, builds_dir: str = "", build: str = ""):
     run_dir = results_root / name
     run_dir.mkdir(parents=True, exist_ok=True)
-    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
-    for stale in (run_dir / "OUT-OF-MEMORY.json", *run_dir.glob("*.OOM-KILL.txt")):
-        remove_path_retry(stale)
+    # The results folder is used again for the same build: what an earlier run wrote must not stand in for this one.
+    # A pass that is not reached this time kept its old result (and an old "ran out of memory" its marker), and
+    # fair.json, site.json and the ZIP carried it as this run's.
+    left = clear_earlier_results(run_dir)
+    # What cannot be removed stays and is packed.
+    stale = (f"WARNING: {len(left)} file(s) of an earlier run could not be removed from the results folder (a program "
+             f"may still have them open). They stay in this run's folder and ZIP: {', '.join(left[:10])}") if left else ""
+    if stale:
+        print(f"[{name}] {stale}")
     code = (code or "").strip().upper()
     log_path = results_root / f"{name}.log"
     started_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1618,6 +1674,8 @@ def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path
         print(f"[{name}] {log_lines[0]}")
     else:
         log_lines = [f"{started.strftime('%H:%M:%S')} START {name} (console {console or 'from the launcher'})"]
+    if stale:
+        log_lines.append(stale)
     if not entries:
         raise SystemExit("no enabled runs in config")
     summaries = {}
@@ -1757,7 +1815,11 @@ def run_suite(config: dict, config_path: Path, code: str, only: str | None) -> i
         run_info = json.loads(info_path.read_text(encoding="ascii"))
         run_info["standard"] = fair_mode.FAIR_STANDARD
         info_path.write_text(json.dumps(run_info, indent=4), encoding="ascii")
-    _execute_suite(config, root, results_root, zips_root, name, code, entries, started, console, fair_run=fair_run)
+    try:
+        _execute_suite(config, root, results_root, zips_root, name, code, entries, started, console,
+                       fair_run=fair_run)
+    except KeyboardInterrupt:
+        return stopped_with_ctrl_c(results_root, name)
     return 0
 
 
@@ -1879,6 +1941,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
     print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench starts")
     ran_any = False
     stop_requested = False
+    failed = []
     for queue_entry in queue_entries:
         if only and queue_entry["name"] != only:
             continue
@@ -1913,6 +1976,8 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
                 _execute_suite(config, kit_root, results_root, zips_root, name, code, entries,
                                started, console, game_log_dirs=game_log_dirs, fair_run=fair_run, launch=launch,
                                builds_dir=builds_dir, build=queue_entry["name"])
+            except KeyboardInterrupt:
+                return stopped_with_ctrl_c(results_root, name)
             except Exception as exc:
                 print(f"[{name}] failed: {exc}")
                 try:
@@ -1922,6 +1987,7 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
                     pass
                 if isinstance(exc, FrameCaptureError):
                     return 1
+                failed.append(name)
                 continue
             ran_any = True
             with done_path.open("a", encoding="utf-8") as handle:
@@ -1931,6 +1997,13 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
             break
     if not ran_any and not done and not only:
         print("QUEUE EMPTY")
+    if failed:
+        # A run that failed is not packed and is not in done.txt. The bench said "finished" and gave 0 back all
+        # the same, so the one who started it took it for a bench without a problem.
+        print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench ended, but {len(failed)} run(s) failed and were "
+              f"not packed: {', '.join(failed)}. The lines above say why, and the next start runs them again. "
+              f"The zips of the runs that finished are in {zips_root}.")
+        return 1
     print(f"{dt.datetime.now().strftime('%H:%M:%S')} bench finished. Send the zips in {zips_root} "
           "(README.md, 'Step 4').")
     return 0

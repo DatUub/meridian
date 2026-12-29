@@ -2,9 +2,13 @@
 //! The end of a flight: close the game, look for a crash, judge the camera and
 //! work out the statistics.
 
+use std::io::Read;
 use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use super::capture::end_within;
 use super::evidence::{self, Blame};
 use super::game::{self, Section};
 use super::result::{Camera, Report, Status, ZoneCapture};
@@ -18,6 +22,9 @@ use crate::track::Track;
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
 /// After the game's end, the build's other processes end within this time.
 const OTHERS_END: Duration = Duration::from_secs(10);
+/// Windows answers a question to its event log within this time. It takes
+/// less than a second; the limit is for a tool that hangs.
+const EVENT_LOG_WAIT: Duration = Duration::from_secs(30);
 
 impl Run<'_> {
     /// Closes the game if it still runs, collects the evidence and judges.
@@ -109,6 +116,12 @@ impl Run<'_> {
         let shared = self.section.as_ref().map(Section::shared);
         let noted =
             shared.map_or(vec![], |s| evidence::from_shared(s, self.dll.as_ref(), &self.modules));
+        if let Some(more) = shared.map(evidence::written_over).filter(|more| *more > 0) {
+            let kept = noted.len();
+            self.note(&format!(
+                "{more} older access violations are gone: our DLL keeps the last {kept}"
+            ));
+        }
         let reported = evidence::from_text(&printed, self.dll.as_ref());
         let windows = if exit == Some(0) && reported.is_empty() {
             Ok(String::new())
@@ -233,6 +246,7 @@ impl Run<'_> {
                 fov: route.fov_deg,
                 clock_changes: route.clock_changes.clone(),
                 place: None,
+                explosions: vec![],
             },
         );
         report.camera(&v);
@@ -284,6 +298,7 @@ impl Run<'_> {
                 rows.without_time,
                 rows.others
             ));
+            rows.na_note().iter().for_each(|n| (self.job.note)(n));
         }
 
         let mut pooled_ranges: Vec<(i64, i64)> = vec![];
@@ -412,6 +427,7 @@ impl Run<'_> {
             rows.without_time,
             rows.others
         ));
+        rows.na_note().iter().for_each(|n| (self.job.note)(n));
         let s = frames::stats(&rows.rows, from, to)?;
         (self.job.note)(&format!(
             "route: {} frames in {:.2} s, {:.1} fps, 1 % low {:.1} fps, p50 {:.2} ms, p99 {:.2} \
@@ -420,6 +436,32 @@ impl Run<'_> {
         ));
         Ok(s)
     }
+}
+
+/// What `tool` prints and how it ends, as `Command::output` tells it, but
+/// only for `limit`: that one waits without an end for a tool that hangs.
+fn output_within(tool: &mut Command, limit: Duration) -> Result<Output, String> {
+    tool.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut tool = tool.spawn().map_err(|e| e.to_string())?;
+    // Read while it runs: a tool that has printed more than a pipe holds
+    // waits for its reader.
+    let (stdout, stderr) = (read_all(tool.stdout.take()), read_all(tool.stderr.take()));
+    let status = end_within(&mut tool, limit)
+        .ok_or_else(|| format!("no answer within {} s", limit.as_secs()))?;
+    let said = |all: JoinHandle<Vec<u8>>| all.join().unwrap_or_default();
+    Ok(Output { status, stdout: said(stdout), stderr: said(stderr) })
+}
+
+/// Reads on a thread of its own until the other side closes the pipe.
+fn read_all(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut all = vec![];
+        if let Some(mut pipe) = pipe {
+            // What was read before an error stays in `all`.
+            let _ = pipe.read_to_end(&mut all);
+        }
+        all
+    })
 }
 
 /// What Windows noted about a crash of process `pid` since the run began;
@@ -433,10 +475,9 @@ pub fn windows_error_report(pid: u32, since: Duration) -> Result<String, String>
          *[EventData[Data[@Name='ProcessId']='{pid:#x}']]"
     );
     let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
-    let out = std::process::Command::new(Path::new(&root).join(r"System32\wevtutil.exe"))
-        .args(["qe", "Application", "/f:xml", "/c:3", &format!("/q:{query}")])
-        .output()
-        .map_err(|e| e.to_string())?;
+    let mut tool = Command::new(Path::new(&root).join(r"System32\wevtutil.exe"));
+    tool.args(["qe", "Application", "/f:xml", "/c:3", &format!("/q:{query}")]);
+    let out = output_within(&mut tool, EVENT_LOG_WAIT)?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
@@ -452,4 +493,21 @@ pub fn windows_error_report(pid: u32, since: Duration) -> Result<String, String>
         (false, true) => "an entry that can't be read".into(),
         (false, false) => said.join(", "),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_that_prints_much_is_read_while_it_runs() {
+        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let mut cmd = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
+        // 3 MB, more than a pipe holds: a tool that nobody reads never ends.
+        let line = "0123456789".repeat(25);
+        cmd.args(["/c", &format!("for /l %i in (1,1,12000) do @echo {line}")]);
+        let out = output_within(&mut cmd, Duration::from_secs(60)).unwrap();
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert_eq!(out.stdout.len(), 12000 * (line.len() + 2));
+    }
 }

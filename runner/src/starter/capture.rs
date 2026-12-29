@@ -3,12 +3,14 @@
 //! process, and end it cleanly.
 
 use std::io::Read as _;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use sha2::Digest as _;
+use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
 use windows_sys::Win32::Security::{
     CheckTokenMembership, CreateWellKnownSid, SECURITY_MAX_SID_SIZE, WELL_KNOWN_SID_TYPE,
     WinBuiltinAdministratorsSid, WinBuiltinPerfLoggingUsersSid,
@@ -16,7 +18,7 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Performance::{
     QueryPerformanceCounter, QueryPerformanceFrequency,
 };
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, WaitForSingleObject};
 
 pub const TOOL: &str = "PresentMon 2.6.1";
 pub const MANGOHUD_TOOL: &str = "MangoHud";
@@ -28,6 +30,9 @@ pub const SESSION: &str = "MeridianRunner";
 const LEFT_OVER_WAIT: Duration = Duration::from_secs(5);
 /// PresentMon ends within this time after its session was ended.
 const END_WAIT: Duration = Duration::from_secs(15);
+/// The call that only ends a session answers within this time. It takes less
+/// than a second; the limit is for a call that hangs.
+const SESSION_END_WAIT: Duration = Duration::from_secs(30);
 
 pub fn sha256(file: &Path) -> Result<String, String> {
     let mut hasher = sha2::Sha256::new();
@@ -59,17 +64,33 @@ pub const NO_RIGHT: &str = "this account may not capture frames. Add it to the W
                             \"Performance Log Users\" (S-1-5-32-559), then sign out and in again. \
                             The runner does not ask for administrator rights";
 
+/// Waits for the end of a tool, for `limit` at the most, and ends it by force
+/// after that. A tool that hangs would hang the runner with it: the heartbeat
+/// goes on, so the DLL never gives the camera back, and no result is written.
+/// None if the tool had to be ended.
+pub(super) fn end_within(tool: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    // SAFETY: the tool's own handle, which is open as long as `tool` lives.
+    let ended = unsafe { WaitForSingleObject(tool.as_raw_handle(), limit.as_millis() as u32) };
+    if ended == WAIT_OBJECT_0 {
+        return tool.wait().ok();
+    }
+    let _ = tool.kill();
+    None
+}
+
 /// Ends the session of this name if there is one: exit code 0, and 7 if there
 /// is none.
 fn end_session(exe: &Path, session: &str) -> Result<i32, String> {
-    let status = Command::new(exe)
+    let mut tool = Command::new(exe)
         .args(["--session_name", session, "--terminate_existing_session"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
-        .status()
+        .spawn()
         .map_err(|e| e.to_string())?;
+    let status = end_within(&mut tool, SESSION_END_WAIT)
+        .ok_or_else(|| format!("no answer within {} s", SESSION_END_WAIT.as_secs()))?;
     status.code().ok_or("no exit code".into())
 }
 
@@ -292,13 +313,32 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_that_hangs_is_ended_after_its_time() {
+        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let mut cmd = Command::new(Path::new(&root).join(r"System32\cmd.exe"));
+        cmd.stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+        // Its input is a pipe that nobody writes to: it waits without an end.
+        let mut hangs = cmd.stdin(Stdio::piped()).spawn().unwrap();
+        let from = Instant::now();
+        assert!(end_within(&mut hangs, Duration::from_millis(300)).is_none());
+        assert!(from.elapsed() < Duration::from_secs(5));
+        // It was ended by force. Left alone, it would end well once its input closes.
+        assert!(!hangs.wait().unwrap().success());
+        let mut ends = cmd.args(["/c", "exit 3"]).stdin(Stdio::null()).spawn().unwrap();
+        let status = end_within(&mut ends, Duration::from_secs(30));
+        assert_eq!(status.and_then(|s| s.code()), Some(3));
+    }
+
+    /// Where the release takes PresentMon from (tools/package.py). `runner/tools` is only in a release.
+    fn shipped_tools() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/tools")
+    }
+
+    #[test]
     fn the_shipped_presentmon_is_the_expected_file() {
-        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools");
-        let exe = tools.join("PresentMon.exe");
-        if exe.is_file() {
-            assert_eq!(sha256(&exe).unwrap(), SHA256);
-            assert!(tools.join("PresentMon-LICENSE.txt").is_file());
-        }
+        let tools = shipped_tools();
+        assert_eq!(sha256(&tools.join("PresentMon.exe")).unwrap(), SHA256);
+        assert!(tools.join("PresentMon-LICENSE.txt").is_file());
         assert!(sha256(&tools.join("missing.exe")).is_err());
     }
 
@@ -309,7 +349,7 @@ mod tests {
     #[ignore = "needs the right to capture"]
     fn the_real_presentmon_starts_and_ends() {
         assert!(may_capture(), "{NO_RIGHT}");
-        let exe = Path::new(env!("CARGO_MANIFEST_DIR")).join("tools").join("PresentMon.exe");
+        let exe = shipped_tools().join("PresentMon.exe");
         let csv = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("real.csv");
         let pid = std::process::id();
         let begin = || Capture::start(&exe, "MeridianRunnerTest", pid, &csv, 60.0).unwrap();

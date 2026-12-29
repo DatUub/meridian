@@ -55,14 +55,20 @@ type Times = HashMap<(u32, i64), i64>;
 pub(crate) struct Watch {
     before: Option<(Instant, Times)>,
     engines: Option<sys::Engines>,
+    /// Where Windows writes its list of processes. It is kept between the readings: a new one of half a megabyte was
+    /// taken each second, and on a PC with many processes it was too small each time, so Windows was asked twice.
+    room: Vec<u64>,
 }
 
 impl Watch {
-    pub(crate) fn new() -> Self { Self { before: None, engines: sys::Engines::open() } }
+    pub(crate) fn new() -> Self { Self { before: None, engines: sys::Engines::open(), room: Vec::new() } }
+
+    /// Whether the last reading listed any process. Without one there is no load to wait for, as on Linux.
+    fn readable(&self) -> bool { self.before.as_ref().is_some_and(|(_, times)| !times.is_empty()) }
 
     /// The load since the last call. The first call only starts the clock and gives nothing.
     pub(crate) fn read(&mut self) -> Reading {
-        let processes = sys::processes();
+        let processes = sys::processes(&mut self.room);
         let engines = self.engines.as_mut().and_then(sys::Engines::read);
         let now = Instant::now();
         let times: Times = processes.iter().map(|process| ((process.pid, process.created), process.busy)).collect();
@@ -135,6 +141,8 @@ pub(crate) fn names(programs: &[Program]) -> Vec<String> {
 pub(crate) fn warning_before_a_flight() -> Option<String> {
     let mut watch = Watch::new();
     watch.read();
+    // Nothing would come of the three seconds.
+    if !watch.readable() { return None; }
     std::thread::sleep(Duration::from_secs(3));
     warning(&watch.read())
 }
@@ -149,14 +157,23 @@ const QUIET: u32 = 4;
 pub(crate) enum Waited { Quiet, StillBusy, Cancelled }
 
 /// What gives the load of other programs.
-pub(crate) trait Load { fn load(&mut self) -> Reading; }
+pub(crate) trait Load {
+    fn load(&mut self) -> Reading;
+    /// False when the reading before showed that this PC gives no load to read.
+    fn readable(&self) -> bool { true }
+}
 
-impl Load for Watch { fn load(&mut self) -> Reading { self.read() } }
+impl Load for Watch {
+    fn load(&mut self) -> Reading { self.read() }
+    fn readable(&self) -> bool { Watch::readable(self) }
+}
 
 /// Reads the load until it is quiet. `say` hears once a minute what still runs. A PC whose load cannot be read is not waited for.
 pub(crate) fn wait_until_idle(watch: &mut impl Load, cancelled: impl Fn() -> bool, say: impl Fn(&str), sleep: impl Fn(Duration)) -> Waited {
     let (mut quiet, mut told) = (0, None);
     watch.load();
+    // Known after the first reading already. One turn of three seconds went by before it was noticed.
+    if !watch.readable() { return if cancelled() { Waited::Cancelled } else { Waited::Quiet }; }
     for turn in 1..=(PATIENCE.as_secs() / EVERY.as_secs()) {
         if cancelled() { return Waited::Cancelled; }
         sleep(EVERY);
@@ -242,20 +259,21 @@ mod sys {
     struct Item { name: *const u16, status: u32, value: f64 }
 
     /// All processes from one question to Windows. It needs no rights on them, so services count too.
-    pub(super) fn processes() -> Vec<Process> {
-        let mut room = vec![0u64; 64 * 1024];
+    /// The answer is written into `room`, which grows to what Windows asks for and stays that large.
+    pub(super) fn processes(room: &mut Vec<u64>) -> Vec<Process> {
+        if room.is_empty() { room.resize(64 * 1024, 0); }
         for _ in 0..6 {
             let mut needed = 0;
             let size = (room.len() * 8) as u32;
             // SAFETY: Windows writes at most `size` bytes into `room`.
             let status = unsafe { NtQuerySystemInformation(SYSTEM_PROCESS_INFORMATION, room.as_mut_ptr().cast(), size, &mut needed) };
             if status == STATUS_INFO_LENGTH_MISMATCH {
-                room = vec![0u64; needed.max(size) as usize / 8 + 16 * 1024];
+                room.resize(needed.max(size) as usize / 8 + 16 * 1024, 0);
                 continue;
             }
             if status < 0 { return Vec::new(); }
             // SAFETY: `room` is what Windows just wrote.
-            return unsafe { parse(&room) };
+            return unsafe { parse(room) };
         }
         Vec::new()
     }
@@ -332,7 +350,7 @@ mod sys {
         pub(super) fn open() -> Option<Self> { None }
         pub(super) fn read(&mut self) -> Option<Vec<super::Engine>> { None }
     }
-    pub(super) fn processes() -> Vec<super::Process> { Vec::new() }
+    pub(super) fn processes(_room: &mut Vec<u64>) -> Vec<super::Process> { Vec::new() }
 }
 
 #[cfg(test)]
@@ -377,6 +395,24 @@ mod tests {
         assert_eq!(wait(vec![Reading::default(), Reading::default()], false).0, Waited::Quiet, "a load that cannot be read is not waited for");
     }
 
+    struct Unreadable;
+    impl Load for Unreadable {
+        fn load(&mut self) -> Reading { Reading::default() }
+        fn readable(&self) -> bool { false }
+    }
+
+    #[test]
+    fn a_pc_without_a_load_to_read_is_not_waited_for_at_all() {
+        let slept = std::cell::Cell::new(Duration::ZERO);
+        let wait = |cancelled: bool| wait_until_idle(&mut Unreadable, || cancelled, |_| (), |time| slept.set(slept.get() + time));
+        assert_eq!((wait(false), wait(true)), (Waited::Quiet, Waited::Cancelled));
+        assert_eq!(slept.get(), Duration::ZERO);
+        // A watch that has not read yet, or that got no process, has nothing to compare with.
+        let watch = |before| Watch { before, engines: None, room: Vec::new() };
+        assert!(!watch(None).readable() && !watch(Some((Instant::now(), Times::new()))).readable());
+        assert!(watch(Some((Instant::now(), Times::from([((4, 4), 1)])))).readable());
+    }
+
     #[test]
     fn a_process_with_a_reused_parent_number_is_not_ours() {
         let mut stranger = process(5, 10, "old.exe", 0);
@@ -403,7 +439,10 @@ mod tests {
     #[test]
     fn windows_lists_its_processes_with_names_parents_and_times() {
         let mut child = std::process::Command::new("ping.exe").args(["-n", "20", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let all = sys::processes();
+        let mut room = Vec::new();
+        let all = sys::processes(&mut room);
+        // The next reading is written over the one before, into the same room.
+        let again = sys::processes(&mut room);
         let ping = all.iter().find(|process| process.pid == child.id()).cloned();
         let _ = child.kill();
         let _ = child.wait();
@@ -411,6 +450,7 @@ mod tests {
         assert_eq!((ping.name.to_ascii_lowercase().as_str(), ping.parent), ("ping.exe", std::process::id()));
         assert!(all.iter().any(|process| process.pid == 4 && process.name == "System" && process.busy > 0));
         assert!(ours(&all, std::process::id()).contains(&ping.pid));
+        assert!(again.contains(&ping) || again.iter().any(|process| process.pid == ping.pid && process.name == ping.name));
     }
 
     /// Prints ten readings and what they cost: `cargo test other_programs_now -- --ignored --nocapture`.

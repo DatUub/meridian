@@ -295,6 +295,91 @@ impl Preparation {
     }
 }
 
+/// A build that has loaded the title can hold it on its start screens until its
+/// pipelines are made. It prints how many are left: `(59425 being made)`, or
+/// `59425 pipelines being made`.
+#[derive(Default)]
+pub struct Held {
+    /// The start of a line whose end is not printed yet.
+    rest: Vec<u8>,
+    left: Option<u64>,
+    fell_s: Option<f64>,
+}
+
+impl Held {
+    /// Takes in what was printed since the last call.
+    pub fn see(&mut self, now_s: f64, printed: &[u8]) {
+        self.rest.extend(printed);
+        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else { return };
+        let lines: Vec<u8> = self.rest.drain(..=end).collect();
+        for new in String::from_utf8_lossy(&lines).lines().filter_map(Self::count) {
+            if self.left.is_some_and(|left| new < left) {
+                self.fell_s = Some(now_s);
+            }
+            self.left = Some(new);
+        }
+    }
+
+    fn count(line: &str) -> Option<u64> {
+        let before = line.split_once(" being made")?.0;
+        let before = before.strip_suffix(" pipelines").unwrap_or(before);
+        before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+
+    /// The count has fallen in the last `still_s` seconds, and some are left.
+    pub fn falls(&self, now_s: f64, still_s: f64) -> bool {
+        self.left != Some(0) && self.fell_s.is_some_and(|fell_s| now_s - fell_s < still_s)
+    }
+
+    /// For the reason of a run that never reached the world.
+    pub fn text(&self) -> String {
+        self.left
+            .filter(|left| *left > 0)
+            .map_or(String::new(), |left| format!("; the build still has {left} pipelines to make"))
+    }
+}
+
+/// Whether the title still runs its scripts once our DLL is in it. A title that
+/// is paused, or shows a menu or a message, goes on drawing without them.
+#[derive(Default)]
+pub struct Scripts {
+    frames: u32,
+    ran_s: Option<f64>,
+    told: bool,
+}
+
+/// So long without a script run is told.
+const SCRIPTS_STILL_S: f64 = 3.0;
+/// The count alone does not tell which.
+const PERHAPS: &str = "perhaps a pause, a menu, a message or a hang";
+
+impl Scripts {
+    /// `frames` is the DLL's count of frames with a script run. Answers with
+    /// news once when the scripts stop, and once when they run again.
+    pub fn see(&mut self, now_s: f64, frames: u32) -> Option<String> {
+        let ran_s = *self.ran_s.get_or_insert(now_s);
+        if frames != self.frames {
+            (self.frames, self.ran_s) = (frames, Some(now_s));
+            let still_s = now_s - ran_s;
+            return std::mem::take(&mut self.told)
+                .then(|| format!("the game runs its scripts again, after {still_s:.0} s"));
+        }
+        if self.told || now_s - ran_s < SCRIPTS_STILL_S {
+            return None;
+        }
+        self.told = true;
+        Some(format!("the game runs none of its scripts: {PERHAPS}"))
+    }
+
+    /// For the reason of a flight that ran out of time meanwhile.
+    pub fn text(&self, now_s: f64) -> String {
+        let still_s = self.ran_s.filter(|_| self.told).map(|ran_s| now_s - ran_s);
+        still_s.map_or(String::new(), |s| {
+            format!("; the game had run none of its scripts for {s:.0} s: {PERHAPS}")
+        })
+    }
+}
+
 /// Tracks whether the game process is compiling shaders (using more than half
 /// of all logical processors over `window_s`, or counting up in its
 /// [`Preparation`]) and counts only non-compiling
@@ -302,6 +387,12 @@ impl Preparation {
 pub struct CompileTracker {
     cpus: usize,
     window_s: f64,
+    /// More than this share of all logical processors is compiling.
+    pub share: f64,
+    /// The pipelines [`Held`] counts get fewer. That is compiling too, but the
+    /// title is there and may want its keys, so [`Self::is_compiling`] does not
+    /// tell it.
+    pub held: bool,
     last_t: f64,
     last_cpu: Option<f64>,
     compiling: bool,
@@ -314,6 +405,8 @@ impl CompileTracker {
         CompileTracker {
             cpus: cpus.max(1),
             window_s: window_s.max(0.05),
+            share: 0.5,
+            held: false,
             last_t: 0.0,
             last_cpu: None,
             compiling: false,
@@ -336,11 +429,11 @@ impl CompileTracker {
             self.compiling = match (self.last_cpu, cpu_s) {
                 (Some(prev), Some(curr)) => {
                     let frac = (curr - prev).max(0.0) / (dt * self.cpus as f64);
-                    frac > 0.5
+                    frac > self.share
                 }
                 _ => false,
             } || rises;
-            if !self.compiling {
+            if !self.waits() {
                 self.non_compile_s += dt;
             }
             self.last_t = now_s;
@@ -353,14 +446,19 @@ impl CompileTracker {
         self.compiling
     }
 
+    /// The time does not count toward the first limit.
+    pub fn waits(&self) -> bool {
+        self.compiling || self.held
+    }
+
     /// Non-compiling seconds elapsed so far.
     pub fn non_compile_s(&self, now_s: f64) -> f64 {
-        self.non_compile_s + if self.compiling { 0.0 } else { (now_s - self.last_t).max(0.0) }
+        self.non_compile_s + if self.waits() { 0.0 } else { (now_s - self.last_t).max(0.0) }
     }
 
     /// Returns whole minutes since start when a compiling progress line is due.
     pub fn should_report(&mut self, now_s: f64, every_s: f64) -> Option<u64> {
-        if !self.compiling {
+        if !self.waits() {
             return None;
         }
         if self.last_report_s.is_none_or(|last| now_s - last >= every_s) {
@@ -383,6 +481,21 @@ mod tests {
         assert!(is_image_name("DARner.exe"));
         assert!(!is_image_name("victory-image-0123456789abcdef.dll"));
         assert!(!is_image_name("xcl_tls_4242_2_game_scarlett_master_exe.dll"));
+    }
+
+    #[test]
+    fn scripts_that_stop_are_told_once_and_so_is_their_return() {
+        let mut s = Scripts::default();
+        assert_eq!((s.see(10.0, 0), s.see(12.0, 1), s.see(14.9, 1)), (None, None, None));
+        assert_eq!(s.text(14.9), "");
+        assert!(s.see(15.0, 1).unwrap().contains("runs none of its scripts: perhaps a pause"));
+        assert_eq!(s.see(400.0, 1), None);
+        assert!(s.text(410.0).contains("none of its scripts for 398 s"));
+        assert_eq!(s.see(410.0, 2).unwrap(), "the game runs its scripts again, after 398 s");
+        assert_eq!((s.text(410.0).as_str(), s.see(410.1, 3)), ("", None));
+        // The next zone counts from 0 again.
+        assert_eq!((s.see(412.0, 0), s.see(414.0, 0)), (None, None));
+        assert!(s.see(415.0, 0).is_some());
     }
 
     /// When the world counts as steady: `player` and `frame` by time.
@@ -457,6 +570,46 @@ mod tests {
         assert!(c.see(5.0, Some(0.0), true));
         assert!(!c.see(10.0, Some(0.0), false));
         assert!((c.non_compile_s(10.0) - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pipelines_that_get_fewer_pause_the_limit_but_not_the_keys() {
+        let line = |n: u32| {
+            format!("INFO host: 240.0 fps; dropped per frame: 0 without a host pipeline ({n} being made), 0 indirect\n")
+        };
+        let mut h = Held::default();
+        h.see(1.0, b"title's watchdog: fed while pipelines are being made\n");
+        assert!(h.text().is_empty());
+        // The first count says nothing yet.
+        h.see(5.0, line(60387).as_bytes());
+        assert!(!h.falls(5.0, 180.0));
+        // A line can come in two pieces, and there are two kinds of it.
+        let whole = "not_ready_skips=0 (since start 0), 60306 pipelines being made\n";
+        h.see(10.0, &whole.as_bytes()[..50]);
+        assert!(!h.falls(10.0, 180.0));
+        h.see(11.0, &whole.as_bytes()[50..]);
+        assert!(h.falls(190.9, 180.0) && !h.falls(191.0, 180.0));
+        // The same count again, or a higher one, is no progress.
+        h.see(100.0, line(60306).as_bytes());
+        h.see(120.0, line(60310).as_bytes());
+        assert!(!h.falls(191.0, 180.0));
+        assert!(h.text().ends_with("still has 60310 pipelines to make"));
+        h.see(199.0, line(1).as_bytes());
+        assert!(h.falls(200.0, 180.0));
+        // With none left the title goes on by itself.
+        h.see(200.0, line(0).as_bytes());
+        assert!(!h.falls(200.0, 180.0) && h.text().is_empty());
+
+        let mut c = CompileTracker::new(8, 5.0);
+        c.held = true;
+        c.see(0.0, Some(0.0), false);
+        assert!(!c.see(5.0, Some(0.0), false));
+        assert!(c.waits() && !c.is_compiling());
+        assert_eq!((c.non_compile_s(5.0), c.should_report(5.0, 60.0)), (0.0, Some(0)));
+        c.held = false;
+        c.see(10.0, Some(0.0), false);
+        assert!((c.non_compile_s(10.0) - 5.0).abs() < 1e-6);
+        assert_eq!(c.should_report(100.0, 60.0), None);
     }
 
     #[test]

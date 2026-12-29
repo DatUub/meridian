@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::hw_meta::{gpu_names_match, hidden_command, nvidia_smi_path, run_with_timeout_for};
+use crate::hw_meta::{gpu_names_match, hidden_command, nvidia_smi_path, run_with_timeout_for, utf8_script};
 
 const WMI_QUERY: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -190,7 +190,7 @@ fn probe_wmi() -> Option<Base> {
         .arg("-NoProfile")
         .arg("-NonInteractive")
         .arg("-Command")
-        .arg(WMI_QUERY);
+        .arg(utf8_script(WMI_QUERY));
     let output = run_with_timeout_for(command, WMI_TIMEOUT)?;
     parse_wmi_json(&output)
 }

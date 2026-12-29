@@ -67,6 +67,7 @@ pub(crate) fn named(routes: &[Value], name: &str) -> Option<Route> {
 /// `route`: a file of the list.
 #[tauri::command]
 pub(crate) fn set_freecam_route(route: String) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["freecam_route"] = json!(route.trim());

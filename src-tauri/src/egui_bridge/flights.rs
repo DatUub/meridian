@@ -113,8 +113,13 @@ fn current_live() -> Value {
     live_snapshot()
 }
 
+/// Something of this window runs that ends with it: a queue, a run, a flight, a recording or a Build.
+pub fn busy() -> bool {
+    is_running() || builds::is_building()
+}
+
 fn is_running() -> bool {
-    if queue_active() {
+    if queue_active() || STARTING.load(std::sync::atomic::Ordering::Acquire) {
         return true;
     }
     APP_STATE.job_status.lock().ok().is_some_and(|status| {
@@ -345,6 +350,7 @@ pub fn start_freecam(
         return Err("Choose a build first.".into());
     }
     let consoles = consoles.trim().to_string();
+    let starting = Starting::begin().ok_or("Another run is starting.")?;
     let app: &'static AppState = &APP_STATE;
     let task = freecam_run::start_freecam_for_egui(
         Arc::clone(&*SINK),
@@ -361,6 +367,8 @@ pub fn start_freecam(
             Ok(answer) => answer,
             Err(message) => json!({"ok": false, "message": message}),
         };
+        // From here on the flight itself tells that it runs.
+        drop(starting);
         let ok = answer.get("ok").and_then(Value::as_bool).unwrap_or(false);
         let message = answer.get("message").and_then(Value::as_str).unwrap_or("").to_string();
         push_event("freecam:start", json!({"ok": ok, "message": message, "name": answer.get("name").cloned().unwrap_or(Value::Null)}));
@@ -382,6 +390,7 @@ pub fn start_recorder(slug: &str, console: &str, fps_cap: u32) -> Result<Value, 
         "both" => "series-s".to_string(),
         other => other.to_string(),
     };
+    let starting = Starting::begin().ok_or("Another run is starting.")?;
     {
         let mut recorder = RECORDER
             .lock()
@@ -407,6 +416,7 @@ pub fn start_recorder(slug: &str, console: &str, fps_cap: u32) -> Result<Value, 
             ),
             Err(message) => Some(message),
         };
+        drop(starting);
         if let Some(message) = error {
             let payload = json!({"phase": "", "text": "", "error": message, "seconds": 0});
             {
@@ -460,6 +470,23 @@ pub fn abort() -> Result<Value, String> {
 
 static LAST_LINE: Mutex<String> = Mutex::new(String::new());
 static QUEUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A flight or a recording was asked for and its checks are not done. Nothing else tells of it yet, and a queue
+/// that starts then puts a second game beside it.
+static STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct Starting;
+
+impl Starting {
+    fn begin() -> Option<Starting> {
+        (!STARTING.swap(true, std::sync::atomic::Ordering::AcqRel)).then_some(Starting)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        STARTING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 
 pub(super) fn queue_active() -> bool {
     QUEUE.load(std::sync::atomic::Ordering::Acquire)
@@ -480,11 +507,32 @@ fn queue_ids(project: &Value, selected: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// Puts these rows back to "queued", without what their last run said.
+fn requeue(project: &mut Value, ids: &[String]) {
+    for row in project["run_queue"].as_array_mut().into_iter().flatten() {
+        if row["id"].as_str().is_some_and(|id| ids.iter().any(|chosen| chosen == id)) {
+            row["status"] = json!("queued");
+            row["last_result"] = json!("");
+        }
+    }
+}
+
+/// How many builds these rows need made first.
+fn unbuilt(project: &Value, ids: &[String]) -> usize {
+    let mut chosen = project.clone();
+    if let Some(rows) = chosen["run_queue"].as_array_mut() {
+        rows.retain(|row| row["id"].as_str().is_some_and(|id| ids.iter().any(|one| one == id)));
+    }
+    unbuilt_queue_slugs(&chosen).len()
+}
+
 pub fn start_queue(selected: &[String]) -> Result<(), String> {
-    let ids = queue_ids(active_project(&read_state()), selected);
+    let project = active_project(&read_state()).clone();
+    let ids = queue_ids(&project, selected);
     if ids.is_empty() {
         return Err("No unpaused builds to run.".into());
     }
+    check_queue_storage(&project, unbuilt(&project, &ids))?;
     if builds::is_building()
         || is_running()
         || QUEUE.swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -501,15 +549,26 @@ pub fn start_queue(selected: &[String]) -> Result<(), String> {
     if let Ok(mut flag) = APP_STATE.abort_flag.lock() {
         *flag = false;
     }
+    {
+        let _change = changing_state();
+        let mut state = read_state();
+        let index = active_index(&state);
+        requeue(&mut state["projects"][index], &ids);
+        let _ = write_state(&state);
+    }
+    let selected = selected.to_vec();
     RUNTIME.spawn(async move {
         let _lock = lock;
-        let mut first = true;
-        for id in ids {
-            if cancelled() {
-                break;
-            }
+        let mut first_kit = true;
+        let mut tried: Vec<String> = Vec::new();
+        while !cancelled() {
+            // Read again for each row: the list can be sorted, paused and added to while the queue runs.
             let state = read_state();
             let project = active_project(&state);
+            let Some(id) = queue_ids(project, &selected).into_iter().find(|id| !tried.contains(id)) else {
+                break;
+            };
+            tried.push(id.clone());
             let Some(item) = project["run_queue"]
                 .as_array()
                 .into_iter()
@@ -518,8 +577,9 @@ pub fn start_queue(selected: &[String]) -> Result<(), String> {
             else {
                 continue;
             };
-            match prepare_and_run(project, item, &id, first).await {
-                Ok(true) => first = false,
+            match prepare_and_run(project, item, &id, &mut first_kit).await {
+                // A row that failed says so itself, and the others run.
+                Ok(true) => {}
                 Ok(false) => break,
                 Err(message) => {
                     set_queue_status(
@@ -547,14 +607,17 @@ fn cancelled() -> bool {
         .unwrap_or(true)
 }
 
-async fn prepare_and_run(project: &Value, item: &Value, id: &str, first: bool) -> Result<bool, String> {
+/// False when the queue must not go on.
+async fn prepare_and_run(project: &Value, item: &Value, id: &str, first_kit: &mut bool) -> Result<bool, String> {
     let slug = item["slug"].as_str().filter(|s| !s.is_empty()).ok_or("Missing build slug.")?;
     if !resolve_executable_path(project, item, slug).is_empty() {
-        return run_item(project, item.clone(), id, first).await;
+        return run_item(project, item.clone(), id, first_kit).await;
     }
     if build_source_for(project, item, slug).trim().is_empty() {
         return Err("Executable missing. Edit this build to select its executable.".into());
     }
+    // Each Build before this one took its share.
+    check_queue_storage(project, 1)?;
     set_queue_status(Some(id), "building", "");
     builds::build_for_run(slug).await?;
     if cancelled() { return Err("Cancelled.".into()); }
@@ -569,10 +632,10 @@ async fn prepare_and_run(project: &Value, item: &Value, id: &str, first: bool) -
     if resolve_executable_path(project, row, slug).is_empty() {
         return Err("Build finished without a usable executable.".into());
     }
-    run_item(project, row.clone(), id, first).await
+    run_item(project, row.clone(), id, first_kit).await
 }
 
-async fn run_item(project: &Value, item: Value, id: &str, first: bool) -> Result<bool, String> {
+async fn run_item(project: &Value, item: Value, id: &str, first_kit: &mut bool) -> Result<bool, String> {
     let state = &*APP_STATE;
     let sink = Arc::clone(&*SINK);
     if item_kit(project, &item) == "freecam" {
@@ -580,16 +643,28 @@ async fn run_item(project: &Value, item: Value, id: &str, first: bool) -> Result
         if cancelled() {
             return Err("Cancelled.".into());
         }
+        {
+            // Checked and taken in one step, as every other start does. The flight gives it back at its end.
+            let mut active = state.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.")?;
+            may_start(state.job_pid.lock().ok().and_then(|pid| *pid), *active)?;
+            *active = true;
+        }
         set_queue_status(Some(id), "running", "");
-        return Ok(flight
+        flight
             .run(run_record::runs(), vec![benchmark_console(project)], None)
-            .await);
+            .await;
+        return Ok(true);
     }
     if let Some(problem) = capture_problem(project, session_user::may_record_frames()) {
         return Err(problem);
     }
     let mut prepared = prepare_run_for(Some(id.to_owned()), false)?;
-    if first {
+    // A Build for it can take long and change files, so here the user decides, as on the command line.
+    if stale_setup(&prepared, None, false).is_some() {
+        return Err(format!("{} was set up by an older kit. Press Build for it first.", prepared.name));
+    }
+    // Later in the queue such a file is from this queue and ends it.
+    if std::mem::take(first_kit) {
         if let Some(note) = clear_old_stop(&prepared.guard_stop_root)? {
             prepared.pre_run_notes.push(note);
         }
@@ -597,10 +672,7 @@ async fn run_item(project: &Value, item: Value, id: &str, first: bool) -> Result
     for note in &prepared.pre_run_notes {
         sink.send("run:log", json!({"line":note}));
     }
-    if cancelled() {
-        return Err("Cancelled.".into());
-    }
-    let child = spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command)?;
+    let child = spawn_run_under_lock(&state.abort_flag, &state.build_active, &state.job_pid, &mut prepared.command)?;
     if let Ok(mut t) = state.started_at.lock() {
         *t = Some(Instant::now());
     }
@@ -618,7 +690,7 @@ async fn run_item(project: &Value, item: Value, id: &str, first: bool) -> Result
         build_active: state.build_active.clone(),
         _lock: None,
     };
-    Ok(run_task_loop(ctx, child, prepared, false, None).await)
+    Ok(run_task_loop(ctx, child, prepared, false, None).await != RunEnd::EndsQueue)
 }
 
 #[test]
@@ -626,4 +698,15 @@ fn queue_selection_preserves_order_and_skips_paused_rows() {
     let project = json!({"run_queue":[{"id":"b"},{"id":"pause","paused":true},{"id":"a"}]});
     assert_eq!(queue_ids(&project, &[]), ["b", "a"]);
     assert_eq!(queue_ids(&project, &["a".into(), "pause".into()]), ["a"]);
+}
+
+#[test]
+fn only_the_chosen_rows_start_afresh_and_count_for_the_disk() {
+    let row = |id: &str| json!({"id": id, "slug": id, "source": format!("https://example.org/{id}.git"), "status": "error", "last_result": "Exit 1"});
+    let mut project = json!({"run_queue": [row("a"), row("b")]});
+    assert_eq!(unbuilt(&project, &["b".into()]), 1);
+    assert_eq!(unbuilt(&project, &["a".into(), "b".into()]), 2);
+    requeue(&mut project, &["b".into()]);
+    assert_eq!((project["run_queue"][0]["last_result"].as_str(), project["run_queue"][0]["status"].as_str()), (Some("Exit 1"), Some("error")));
+    assert_eq!((project["run_queue"][1]["last_result"].as_str(), project["run_queue"][1]["status"].as_str()), (Some(""), Some("queued")));
 }

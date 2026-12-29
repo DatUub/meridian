@@ -135,6 +135,7 @@ pub fn builds_save_settings(
     }
     let payload = json!({ "nvidia_heap_mb": nvidia_heap_mb });
     let config = crate::build_config_from_value(&payload);
+    let _change = crate::changing_state();
     let mut st = crate::read_state();
     let idx = crate::active_index(&st);
     if !crate::write_build_config_to_state(&mut st, idx, slug, &config) {

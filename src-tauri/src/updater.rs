@@ -9,7 +9,7 @@
 
 use std::fs;
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -43,7 +43,8 @@ const UPDATE_HELPER: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$Target,
     [Parameter(Mandatory=$true)][string]$Exe,
     [Parameter(Mandatory=$true)][int]$WaitPid,
-    [Parameter(Mandatory=$true)][string]$Log
+    [Parameter(Mandatory=$true)][string]$Log,
+    [int]$LockWait = 30
 )
 $ErrorActionPreference = 'Stop'
 function Write-Log([string]$Message) {
@@ -61,6 +62,16 @@ try {
     $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $stage $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
     if (-not $payload) { throw "Update archive has no Meridian.exe" }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
+    # A program that is still open cannot be replaced. This is found out before any file changes: an update that
+    # stops in the middle leaves the new kit and runner beside the old Meridian.exe.
+    $locked = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll" } |
+        ForEach-Object { Join-Path $Target $_.FullName.Substring($payload.Length).TrimStart("\") } | Where-Object { Test-Path -LiteralPath $_ })
+    for ($waited = 0; $locked; $waited++) {
+        $locked = @($locked | Where-Object { try { [IO.File]::Open($_, "Open", "ReadWrite", "None").Close(); $false } catch [IO.IOException] { $true } catch { $false } })
+        if (-not $locked) { break }
+        if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
+        Start-Sleep -Seconds 1
+    }
     & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
@@ -151,6 +162,19 @@ fn app_is_busy(state: &crate::AppState) -> bool {
     let build = state.build_active.lock().map(|active| *active).unwrap_or(false);
     let build_pid = state.build_pid.lock().ok().map(|pid| pid.is_some()).unwrap_or(false);
     job || build || build_pid || crate::run_record::runs().elsewhere().is_some()
+}
+
+/// Where the archive, the helper and its log wait until Meridian has closed. The helper runs with Meridian's rights.
+/// When Meridian runs elevated under another account than the person at the screen, its data folder is that
+/// person's, who could then change the helper before it starts. So the files wait in the folder of Meridian's own
+/// account. `own_local`: the LOCALAPPDATA of this process.
+fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Path>) -> Result<PathBuf, String> {
+    if !behind_elevation { return Ok(app_data.join("updates")); }
+    match own_local.filter(|local| local.is_absolute()) {
+        Some(local) => Ok(local.join("Meridian").join("updates")),
+        // Never the shared folder instead: nothing is installed.
+        None => Err("Meridian runs as an administrator and did not find the data folder of that account (LOCALAPPDATA), so the update was not installed. Download the latest ZIP from GitHub Releases.".into()),
+    }
 }
 
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
@@ -249,7 +273,8 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
 
     if app_is_busy(&state) { return Err(busy_message().into()); }
 
-    let updates = crate::app_data_dir().join("updates");
+    let own_local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let updates = staging_folder(&crate::app_data_dir(), crate::session_user::behind_elevation().is_some(), own_local.as_deref())?;
     fs::create_dir_all(&updates).map_err(|err| format!("Could not create {}: {}", updates.display(), err))?;
     let zip_path = updates.join(format!("Meridian-{}-update.zip", update.version));
     let script_path = updates.join("apply-update.ps1");
@@ -329,9 +354,32 @@ mod tests {
         assert!(beta.iter().all(|u| u.as_str().ends_with("/updater/meridian-beta.json")));
     }
 
+    /// A standard user who gave an administrator's password has Meridian's data in their own folder. The helper
+    /// runs as that administrator, so it must not wait where the standard user can write.
+    #[cfg(windows)]
+    #[test]
+    fn the_helper_waits_where_only_meridians_own_account_can_write() {
+        let (shared, own) = (Path::new(r"D:\Profiles\guest\Local\Meridian"), Path::new(r"D:\Profiles\admin\Local"));
+        assert_eq!(staging_folder(shared, false, Some(own)).unwrap(), shared.join("updates"), "one account: its own data folder, as before");
+        assert_eq!(staging_folder(shared, false, None).unwrap(), shared.join("updates"));
+        assert_eq!(staging_folder(shared, true, Some(own)).unwrap(), own.join("Meridian").join("updates"));
+        for unknown in [None, Some(Path::new("Local"))] {
+            assert!(staging_folder(shared, true, unknown).unwrap_err().contains("was not installed"), "never the shared folder: {unknown:?}");
+        }
+    }
+
     /// Runs the helper on a folder. It writes down what it would start.
     #[cfg(windows)]
     fn update(archive: &[(&str, &str)], installed: &[(&str, &str)]) -> crate::build_repairs::ScratchFolder {
+        let (dir, status) = run_update(archive, installed, None);
+        assert!(status.success(), "{status}");
+        dir
+    }
+
+    /// `in_use`: a file of the installed folder that another program has open during the update.
+    #[cfg(windows)]
+    fn run_update(archive: &[(&str, &str)], installed: &[(&str, &str)], in_use: Option<&str>) -> (crate::build_repairs::ScratchFolder, std::process::ExitStatus) {
+        use std::os::windows::fs::OpenOptionsExt;
         let dir = crate::build_repairs::ScratchFolder::new("update").unwrap();
         let target = dir.0.join("Dora Bench");
         fs::create_dir_all(&target).unwrap();
@@ -339,12 +387,37 @@ mod tests {
         fs::write(dir.0.join("update.zip"), release_zip(archive)).unwrap();
         let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
         assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
-        fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"")).unwrap();
+        // The test does not wait half a minute for a program that stays open.
+        let wait = "[int]$LockWait = 30";
+        assert_eq!(UPDATE_HELPER.matches(wait).count(), 1);
+        fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"").replace(wait, "[int]$LockWait = 1")).unwrap();
+        let _open = in_use.map(|name| fs::OpenOptions::new().read(true).share_mode(0).open(target.join(name)).unwrap());
         // No process has this id.
         let status = helper_command(&dir.0.join("apply.ps1"), &dir.0.join("update.zip"), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
             .status().unwrap();
+        (dir, status)
+    }
+
+    /// A Meridian.exe that is still open stops the update before the first file: the old program with the new kit
+    /// and runner beside it is an install that nobody tested.
+    #[cfg(windows)]
+    #[test]
+    fn a_program_that_is_still_open_leaves_the_folder_as_it_was() {
+        let archive = [("Dora Bench/Meridian.exe", "new"), ("Dora Bench/LICENSE", "new"), ("Dora Bench/runner/meridian-runner.exe", "new"),
+            ("Dora Bench/activity-kit/Start-Bench.ps1", "new")];
+        let installed = [("Meridian.exe", "old"), ("LICENSE", "old")];
+        let (dir, status) = run_update(&archive, &installed, Some("Meridian.exe"));
+        assert_eq!(status.code(), Some(1));
+        let target = dir.0.join("Dora Bench");
+        for (name, body) in installed { assert_eq!(fs::read_to_string(target.join(name)).unwrap(), body, "{name}"); }
+        assert!(!target.join("runner").exists() && !target.join("activity-kit").exists(), "nothing new was copied");
+        let log = fs::read_to_string(dir.0.join("log.txt")).unwrap();
+        assert!(log.contains("FAILED: nothing was changed") && log.contains("Meridian.exe") && log.contains("started "), "{log}");
+
+        // The same update goes through when nothing has the program open.
+        let (dir, status) = run_update(&archive, &installed, None);
         assert!(status.success(), "{status}");
-        dir
+        assert_eq!(fs::read_to_string(dir.0.join("Dora Bench").join("runner").join("meridian-runner.exe")).unwrap(), "new");
     }
 
     #[cfg(windows)]

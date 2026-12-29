@@ -6,7 +6,7 @@ use std::cell::UnsafeCell;
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
-use std::sync::atomic::Ordering::{Acquire, Release, SeqCst};
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Release, SeqCst};
 use std::sync::atomic::{AtomicBool, AtomicU32};
 
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -21,7 +21,7 @@ use crate::flight::{Flight, Phase, Plan, Timing};
 use crate::log::{Frame, MAP_CELL_M, MapCell, Probe, Record, Sky, Write};
 use crate::ready::{Gate, Look, Waiting};
 use crate::route::{ClockChangeParam, Path, Pose};
-use crate::shared::fault;
+use crate::shared::{ExplosionParam, fault};
 use crate::steer::{self, Free};
 use crate::title;
 
@@ -35,6 +35,8 @@ pub static GIVE_BACK: AtomicU32 = AtomicU32::new(NOT_ASKED);
 pub const NOT_ASKED: u32 = 0;
 pub const ASKED: u32 = 1;
 pub const GIVEN_BACK: u32 = 2;
+/// Asked, but the supervisor has stopped waiting for it and is gone.
+pub const TOO_LATE: u32 = 3;
 
 /// Set when track mode was already idle on global `stop`, so supervisor does
 /// not need an extra return watch.
@@ -86,6 +88,7 @@ pub struct ZoneRequest {
     pub traffic: Option<f32>,
     pub probe_ground: bool,
     pub map_ground: bool,
+    pub explosions: Vec<ExplosionParam>,
 }
 
 /// Active scene controls for a zone, with what was saved to give back.
@@ -101,6 +104,11 @@ struct SceneHold {
     probe: Option<ProbeCmds>,
     probed: Option<i64>,
     map: Option<GroundMap>,
+    /// The command, and the explosions in the order of their times.
+    explosions: Option<(usize, Vec<ExplosionParam>)>,
+    /// How many of them are set off.
+    exploded: usize,
+    route_s: f64,
 }
 
 /// The cells around the camera, looked at in turn, and those that are done.
@@ -236,9 +244,16 @@ impl Flyer {
             if !self.title.ready() {
                 return;
             }
-            if GIVE_BACK.load(Acquire) == ASKED {
+            let asked = GIVE_BACK.load(Acquire);
+            if asked == ASKED || asked == TOO_LATE {
                 self.give_back();
-                GIVE_BACK.store(GIVEN_BACK, Release);
+                // The supervisor may have stopped waiting, also during the
+                // line above. Then nobody writes our records any more, and
+                // our work ends here: it went on reading the camera in every
+                // frame and filled the ring until the game closed.
+                if GIVE_BACK.compare_exchange(ASKED, GIVEN_BACK, AcqRel, Acquire).is_err() {
+                    ACTIVE.store(false, SeqCst);
+                }
                 return;
             }
             let engine_frame = self.title.word(title::ENGINE_FRAME);
@@ -408,7 +423,10 @@ impl Flyer {
 
         if !self.over && track.zone.is_none() && ZONE_CMD.load(Acquire) == ZONE_START {
             let req = NEXT_ZONE.lock().ok().and_then(|mut g| g.take());
-            ZONE_CMD.store(ZONE_NONE, Release);
+            // Only the start is taken away. `end_zone` may have asked for the
+            // end since the start was seen: a plain store wiped that out, and
+            // the zone flew on while `end_zone` waited in vain.
+            let _ = ZONE_CMD.compare_exchange(ZONE_START, ZONE_NONE, AcqRel, Acquire);
             if let Some(req) = req {
                 // SAFETY: `title.base` is the checked PE image.
                 unsafe { start_zone(title.base, track, req, fov, ticks_per_s) };
@@ -482,7 +500,10 @@ impl Flyer {
                 write = unsafe { put_zone(title, zone) };
                 if let Some(w) = write {
                     // SAFETY: as `script_ended`.
-                    unsafe { probe_tick(title, ticks_per_s, &mut zone.scene, w, read) };
+                    unsafe {
+                        probe_tick(title, ticks_per_s, &mut zone.scene, w, read);
+                        explosion_tick(title, &mut zone.scene, w);
+                    }
                 }
             }
         }
@@ -611,6 +632,17 @@ unsafe fn start_zone(
     } else {
         None
     };
+    let explosions = if !over && !req.explosions.is_empty() {
+        // SAFETY: `base` is the checked PE image.
+        let found = unsafe { track.natives.explosion(base) };
+        if found.is_none() {
+            faults |= fault::NO_SUCH_COMMAND;
+            over = true;
+        }
+        found.map(|rva| (rva, req.explosions))
+    } else {
+        None
+    };
     if faults != 0 {
         ZONE_FAULTS.store(faults, Release);
         if let Some(s) = shared() {
@@ -648,6 +680,9 @@ unsafe fn start_zone(
             probe,
             probed: None,
             map: req.map_ground.then(GroundMap::new),
+            explosions,
+            exploded: 0,
+            route_s,
         },
         fov,
         teleport,
@@ -700,6 +735,23 @@ unsafe fn scene_tick(title: Title, ticks_per_s: i64, scene: &mut SceneHold, read
             title.set_max_wanted(nw, 0);
             title.set_police_ignore(nw, p, true);
         }
+    }
+}
+
+/// Sets off the explosions whose time on the route has come, in their order.
+/// One at the very end of the route comes with the first frame after it.
+unsafe fn explosion_tick(title: Title, scene: &mut SceneHold, w: Write) {
+    let Some((rva, all)) = &scene.explosions else { return };
+    let t = match w.phase {
+        Phase::Route => w.t,
+        Phase::Done => scene.route_s,
+        _ => return,
+    };
+    while let Some(e) = all.get(scene.exploded).filter(|e| e.t <= t) {
+        // SAFETY: as `script_ended`.
+        unsafe { title.add_explosion(*rva, e.pos, e.kind) };
+        RECORDS.push(Record::Explosion(ExplosionParam { t, ..*e }));
+        scene.exploded += 1;
     }
 }
 
@@ -853,6 +905,11 @@ unsafe fn step_teleport(
             }
             // SAFETY: as `script_ended`.
             let Some(p) = (unsafe { title.player_entity() }) else {
+                // The limits below were never reached without a player, and
+                // the zone waited until the starter gave up on it.
+                if elapsed > 60.0 {
+                    zone_fail(zone, fault::NO_PLAYER);
+                }
                 return;
             };
             // SAFETY: as `script_ended`.
@@ -892,6 +949,10 @@ unsafe fn step_teleport(
             *last_look = read;
             // SAFETY: as `script_ended`.
             let Some(p) = (unsafe { title.player_entity() }) else {
+                // As above: the limit below is not reached without a player.
+                if secs(began) >= 25.0 {
+                    zone_fail(zone, fault::NO_PLAYER);
+                }
                 return;
             };
             // SAFETY: as `script_ended`.
@@ -1065,4 +1126,147 @@ pub fn our_work() {
         fail(fault::PANIC);
     }
     TURN.store(false, SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::dll::alone;
+    use crate::dll::calls::fake;
+    use crate::flight::TIMING;
+    use crate::route::Sample;
+
+    /// The clock of these tests counts ms.
+    const TICKS: i64 = 1000;
+
+    fn path() -> Path {
+        let at = |t| Sample { t, x: 1.0, y: 2.0, z: 3.0, yaw: 0.0, pitch: 0.0 };
+        Path::new(vec![at(0.0), at(1.0)]).unwrap()
+    }
+
+    /// A zone with a place, in weather 7.
+    fn request() -> ZoneRequest {
+        ZoneRequest {
+            index: 1,
+            path: path(),
+            clock_changes: vec![],
+            fov: 50.0,
+            hour: 12,
+            minute: 0,
+            weather: 7,
+            place: Some([1.0, 2.0, 3.0]),
+            settle_s: 0.0,
+            invincible: false,
+            no_wanted: false,
+            traffic: None,
+            probe_ground: false,
+            map_ground: false,
+            explosions: vec![],
+        }
+    }
+
+    /// The track of a title that has weather 7.
+    fn track() -> TrackState {
+        TrackState { weathers: vec![7], ..TrackState::new(TIMING) }
+    }
+
+    fn flyer(course: Course) -> Flyer {
+        Flyer {
+            title: fake::title(),
+            ticks_per_s: TICKS,
+            gate: Gate::new(TIMING.ready_s, TICKS as f64),
+            course,
+            hold: Hold::new(12, 0, 7, vec![]),
+            fov: 50.0,
+            begun: true,
+            camera: None,
+            last_frame: None,
+            seq: 0,
+            over: false,
+        }
+    }
+
+    #[test]
+    fn a_teleport_without_a_player_fails_the_zone_at_its_limits() {
+        let _alone = alone();
+        let title = fake::title();
+        fake::PLAYER.store(0, SeqCst);
+        let mut track = track();
+        // SAFETY: the fake title has every command that a zone calls.
+        unsafe { start_zone(title.base, &mut track, request(), 50.0, TICKS) };
+        let zone = track.zone.as_mut().unwrap();
+        // The faults of the zone after one look at the teleport, `read` ms
+        // after the stage began.
+        let mut look = |stage: TeleportStage, read: i64| {
+            zone.teleport.as_mut().unwrap().stage = stage;
+            (zone.over, zone.faults) = (false, 0);
+            // SAFETY: as above.
+            unsafe { step_teleport(title, TICKS, TIMING, zone, read) };
+            assert_eq!(zone.over, zone.faults != 0);
+            zone.faults
+        };
+        let moving = || TeleportStage::Moving { since: 0 };
+        assert_eq!(look(moving(), 60_000), 0);
+        assert_eq!(look(moving(), 60_001), fault::NO_PLAYER);
+        let landing = || TeleportStage::Landing {
+            began: 0,
+            last_look: 0,
+            last_z: 0.0,
+            still_since: 0,
+            dropped: false,
+        };
+        assert_eq!(look(landing(), 24_999), 0);
+        assert_eq!(look(landing(), 25_000), fault::NO_PLAYER);
+        // What `end_zone` answers with.
+        assert_eq!(ZONE_FAULTS.load(SeqCst), fault::NO_PLAYER);
+    }
+
+    #[test]
+    fn a_camera_given_back_after_the_supervisor_is_gone_ends_our_work() {
+        let _alone = alone();
+        let route = || Course::Route(Flight::new(Plan::new(path(), TIMING), TICKS));
+        let state = |f: &Flyer| (GIVE_BACK.load(SeqCst), ACTIVE.load(SeqCst), f.over);
+        // In time: our work goes on, because the return is still noted.
+        let mut f = flyer(route());
+        ACTIVE.store(true, SeqCst);
+        GIVE_BACK.store(ASKED, SeqCst);
+        // SAFETY: the fake title's scripts run, and it has a player object.
+        unsafe { f.script_ended() };
+        assert_eq!(state(&f), (GIVEN_BACK, true, true));
+        // The supervisor has given up the wait and is gone.
+        let mut f = flyer(route());
+        GIVE_BACK.store(TOO_LATE, SeqCst);
+        // SAFETY: as above.
+        unsafe { f.script_ended() };
+        assert_eq!(state(&f), (TOO_LATE, false, true));
+    }
+
+    /// `end_zone` right behind `begin_zone`: the end is asked for when the
+    /// title's thread has seen the start and not yet taken it away.
+    #[test]
+    fn an_end_asked_for_while_a_zone_starts_is_not_lost() {
+        let _alone = alone();
+        fake::PLAYER.store(21, SeqCst);
+        // Held, so that the title's thread waits between the two.
+        let mut slot = NEXT_ZONE.lock().unwrap();
+        *slot = Some(request());
+        ZONE_CMD.store(ZONE_START, SeqCst);
+        let zone_is_over = std::thread::scope(|s| {
+            let frame = s.spawn(|| {
+                let mut f = flyer(Course::Track(Box::new(track())));
+                // SAFETY: the fake title has every command that a zone calls.
+                unsafe { f.track_frame(0, 1, 0, [0.0; 3], [0.0; 3], 50.0) };
+                matches!(&f.course, Course::Track(t) if t.zone.is_none())
+            });
+            // By now it has seen the start and waits for the request.
+            std::thread::sleep(Duration::from_millis(200));
+            let end = ZONE_CMD.compare_exchange(ZONE_START, ZONE_END, SeqCst, SeqCst);
+            drop(slot);
+            assert_eq!(end, Ok(ZONE_START));
+            frame.join().unwrap()
+        });
+        assert_eq!((ZONE_CMD.load(SeqCst), zone_is_over), (ZONE_ENDED, true));
+    }
 }

@@ -3,11 +3,13 @@
 // module never starts a process.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -414,21 +416,32 @@ pub fn with_closest(profile_ini: &str, closest: &[Closest]) -> String {
     }).collect()
 }
 
-/// The newest warm-up log of an earlier flight of this build, for a flight without a warm-up. A log older
-/// than the build's exe is from another version of the build.
-pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe: &Path) -> Option<PathBuf> {
+/// The newest warm-up log of an earlier flight of this build, for a flight without a warm-up: its files, to be
+/// read in this order. A log older than the build's exe is from another version of the build.
+/// The runner writes what the game said to `warmup\run\game-stdout.txt` and `game-stderr.txt`. Flights up to
+/// v0.3 have one `victory.log` beside a `run.json`.
+pub fn earlier_warmup_log(root: &Path, slug: &str, console: &Console, build_exe: &Path) -> Option<Vec<PathBuf>> {
     let built = fs::metadata(build_exe).and_then(|meta| meta.modified()).ok()?;
     let wanted = format!("{slug}-{}", console.id());
-    let mut logs: Vec<(SystemTime, PathBuf)> = fs::read_dir(root).ok()?.flatten()
+    let written = |log: &Path| fs::metadata(log).and_then(|meta| meta.modified()).ok();
+    let mut logs: Vec<(SystemTime, Vec<PathBuf>)> = fs::read_dir(root).ok()?.flatten()
         .filter(|entry| entry.file_name().to_string_lossy().split_once('-').is_some_and(|(_, rest)| rest == wanted))
         .filter_map(|entry| {
-            let log = find_run(&entry.path().join("warmup")).ok()?.join("victory.log");
-            let written = fs::metadata(&log).and_then(|meta| meta.modified()).ok()?;
-            (written > built).then_some((written, log))
+            let warmup = entry.path().join("warmup");
+            let run = warmup.join(crate::runner::OUT);
+            let said = run.join("game-stdout.txt");
+            let (at, files) = match written(&said) {
+                Some(at) => (at, [said, run.join("game-stderr.txt")].into_iter().filter(|file| file.is_file()).collect()),
+                None => {
+                    let log = find_run(&warmup).ok()?.join("victory.log");
+                    (written(&log)?, vec![log])
+                }
+            };
+            (at > built).then_some((at, files))
         })
         .collect();
     logs.sort();
-    logs.pop().map(|(_, log)| log)
+    logs.pop().map(|(_, files)| files)
 }
 
 /// Read the title's profile settings (`storage\settings\settings.xml`) from the kit's saves.
@@ -1266,37 +1279,75 @@ pub fn note_background(summary: &mut Value, background: Value) {
 
 /// The saved flight in `dir`, up to date, with its folder under "dir" and its ZIP under "zip".
 /// `None` without a readable freecam.json.
-pub fn past_flight(dir: &Path) -> Option<Value> {
+pub fn past_flight(dir: &Path) -> Option<Value> { Some(with_zip(read_flight(dir)?, dir, None)) }
+
+/// `past_flight` without its ZIP.
+fn read_flight(dir: &Path) -> Option<Value> {
     let mut value: Value = serde_json::from_str(&fs::read_to_string(dir.join("freecam.json")).ok()?).ok()?;
     if !value.is_object() { return None; }
     refresh_flight(dir, &mut value);
     if value["background"]["busy"] == true { value["busy_programs"] = json!(crate::flight_points::busy_programs(&dir.join("measured"))); }
-    let object = value.as_object_mut()?;
-    object.insert("dir".to_string(), Value::String(dir.display().to_string()));
-    let zip = crate::flight_zip::path_for(dir).filter(|zip| zip.is_file());
-    object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
+    value["dir"] = json!(dir.display().to_string());
     Some(value)
+}
+
+/// `zips` is the list of the ZIPs beside `dir`, for a caller that has read it already.
+fn with_zip(mut flight: Value, dir: &Path, zips: Option<&[OsString]>) -> Value {
+    let zip = crate::flight_zip::path_among(dir, zips).filter(|zip| zip.is_file());
+    flight["zip"] = zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string()));
+    flight
+}
+
+/// Size and time of a freecam.json, and the flight as it was read then.
+type Kept = HashMap<PathBuf, ((u64, SystemTime), Value)>;
+
+/// The flights that were read before. The page asks for all of them after most actions, and reading some hundred again
+/// each time, with their logs, held it up for half a second.
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A flight's freecam.json can be written before the last of its files, so a flight is only kept some time after it.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// `read_flight`, from `KEPT` when its freecam.json is the same as then. With the time of that file.
+fn read_flight_once(dir: &Path) -> Option<(SystemTime, Value)> {
+    let info = fs::metadata(dir.join("freecam.json")).ok();
+    let time = info.as_ref().and_then(|info| info.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let stamp = (info?.len(), time);
+    let kept = || KEPT.lock().unwrap_or_else(|broken| broken.into_inner());
+    if let Some((was, flight)) = kept().get(dir) {
+        if *was == stamp { return Some((time, flight.clone())); }
+    }
+    let flight = read_flight(dir)?;
+    if SystemTime::now().duration_since(time).is_ok_and(|age| age > SETTLED) {
+        kept().insert(dir.to_path_buf(), (stamp, flight.clone()));
+    }
+    Some((time, flight))
 }
 
 /// All past flights under `root`, newest first. Unreadable freecam.json files are skipped.
 pub fn history(root: &Path) -> Vec<Value> {
-    let mut items: Vec<(SystemTime, String, Value)> = Vec::new();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
     };
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(value) = past_flight(&dir) else { continue };
-        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mtime = fs::metadata(dir.join("freecam.json"))
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        items.push((mtime, name, value));
-    }
+    // Read once for all flights. Each flight read the folder of the ZIPs anew to find its own, so a list of
+    // some hundred flights looked at some ten thousand names.
+    let zips = crate::flight_zip::listed(root);
+    let dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|dir| dir.is_dir()).collect();
+    if let Ok(mut kept) = KEPT.lock() { kept.retain(|dir, _| dir.parent() != Some(root) || dir.is_dir()); }
+    let read = |dirs: &[PathBuf]| -> Vec<(SystemTime, String, Value)> {
+        dirs.iter().filter_map(|dir| {
+            let (time, flight) = read_flight_once(dir)?;
+            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            Some((time, name, with_zip(flight, dir, Some(&zips))))
+        }).collect()
+    };
+    // The first time all of them are read from the disk, which takes some seconds one after the other.
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get()).min(8);
+    let mut items: Vec<(SystemTime, String, Value)> = std::thread::scope(|scope| {
+        let parts: Vec<_> = dirs.chunks(dirs.len().div_ceil(threads).max(1)).map(|part| scope.spawn(|| read(part))).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     items.into_iter().map(|(_, _, value)| value).collect()
 }
@@ -1748,7 +1799,32 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         let log = earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe).expect("a log");
-        assert_eq!(fs::read_to_string(log).unwrap(), "new");
+        assert_eq!(log.len(), 1);
+        assert_eq!(fs::read_to_string(&log[0]).unwrap(), "new");
+        fs::write(&exe, "newer build").unwrap();
+        assert_eq!(earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe), None);
+    }
+
+    /// The runner keeps what the game said in two files beside result.json, and has no run.json.
+    #[test]
+    fn a_flight_without_a_warm_up_reads_the_log_that_the_runner_wrote() {
+        let guard = TempDir::new("earlierrunnerlog");
+        let exe = guard.path().join("build.exe");
+        fs::write(&exe, "x").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let run = |flight: &str| guard.path().join(flight).join("warmup").join("run");
+        for (flight, said, errors) in [("20260101T000000Z-my-build-series-s", "old", Some("old errors")), ("20260102T000000Z-my-build-series-s", "new", Some("new errors")),
+            ("20260103T000000Z-my-build-series-x", "other console", None)] {
+            fs::create_dir_all(run(flight)).unwrap();
+            fs::write(run(flight).join("result.json"), "{}").unwrap();
+            fs::write(run(flight).join("game-stdout.txt"), said).unwrap();
+            if let Some(errors) = errors { fs::write(run(flight).join("game-stderr.txt"), errors).unwrap(); }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        let read = |console: &Console| earlier_warmup_log(guard.path(), "my-build", console, &exe).expect("a log")
+            .iter().map(|file| fs::read_to_string(file).unwrap()).collect::<Vec<_>>();
+        assert_eq!(read(&Console::S), ["new", "new errors"]);
+        assert_eq!(read(&Console::X), ["other console"], "a file that is not there is left out");
         fs::write(&exe, "newer build").unwrap();
         assert_eq!(earlier_warmup_log(guard.path(), "my-build", &Console::S, &exe), None);
     }
@@ -2652,5 +2728,65 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(entries[1]["build"], json!("old"));
         assert_eq!(entries[1]["dir"], json!(old.display().to_string()));
         assert!(history(&guard.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_finished_flight_is_read_once_until_its_file_changes() {
+        let guard = TempDir::new("history-kept");
+        let dir = guard.path().join("20261222T101010Z");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("freecam.json");
+        let write = |build: &str, age: u64| {
+            fs::write(&file, json!({"build": build}).to_string()).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() - age);
+            fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+            time
+        };
+        let build = || history(guard.path())[0]["build"].as_str().unwrap().to_string();
+        // Just written: the rest of the flight can still come.
+        write("a", 0);
+        assert_eq!(build(), "a");
+        assert!(!KEPT.lock().unwrap().contains_key(&dir));
+        let time = write("b", 600);
+        assert_eq!(build(), "b");
+        // Another text of the same size and time is not looked at, so the file was not read again.
+        fs::write(&file, json!({"build": "c"}).to_string()).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        assert_eq!(build(), "b");
+        write("d", 500);
+        assert_eq!(build(), "d");
+        // A ZIP that comes later is found, and a deleted flight is gone from both.
+        fs::create_dir_all(guard.path().join("zips")).unwrap();
+        fs::write(guard.path().join("zips/20261222T101010Z.zip"), "PK").unwrap();
+        assert!(history(guard.path())[0]["zip"].is_string());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(history(guard.path()).is_empty());
+        assert!(!KEPT.lock().unwrap().contains_key(&dir));
+    }
+
+    /// The list reads the folder of the ZIPs once. Each flight still has the ZIP that it has when it is asked for alone.
+    #[test]
+    fn each_flight_of_the_list_has_its_own_zip() {
+        let guard = TempDir::new("history-zips");
+        let root = guard.path();
+        let zips = root.join("zips");
+        fs::create_dir_all(&zips).unwrap();
+        let flights = ["20261225T195847Z-demo-series-x", "20261225T195848Z-demo-series-s", "20261225T195849Z-demo-series-x", "20261225T195850Z-demo-series-s"];
+        for name in flights {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("freecam.json"), r#"{"build":"demo"}"#).unwrap();
+        }
+        // Named as v0.3 did, after another name of the build, and as today. The last flight has none that is whole.
+        let made = ["20261225T195847Z-demo-series-x.zip", "other-name-ss-freecam-20261225T195848Z.zip", "demo-sx-freecam-20261225T195849Z.zip"];
+        for name in made { fs::write(zips.join(name), "PK").unwrap(); }
+        fs::write(zips.join("demo-ss-freecam-20261225T195850Z.zip.part"), "PK").unwrap();
+        let listed = history(root);
+        assert_eq!(listed.len(), 4);
+        for (at, name) in flights.iter().enumerate() {
+            let flight = listed.iter().find(|flight| flight["dir"] == json!(root.join(name).display().to_string())).unwrap();
+            let zip = made.get(at).map_or(Value::Null, |zip| json!(zips.join(zip).display().to_string()));
+            assert_eq!(flight["zip"], zip, "{name}");
+            assert_eq!(Some(flight), past_flight(&root.join(name)).as_ref(), "{name}");
+        }
     }
 }

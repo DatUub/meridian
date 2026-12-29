@@ -53,10 +53,20 @@ function Reset-BenchAttemptState {
     $script:failFast = $false
     $script:compileRetries = 0
     $script:oom = $null
-    # The results folder is used again for the same build: an old "ran out of memory" must not stand in for this run.
-    Get-ChildItem -LiteralPath $out -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -eq 'OUT-OF-MEMORY.json' -or $_.Name -like '*.OOM-KILL.txt' } |
-        Remove-Item -Force -ErrorAction SilentlyContinue
+    # The results folder is used again for the same build, and for the second try with a larger heap: what an
+    # earlier try wrote must not stand in for this run. A pass that is not reached this time kept its old result
+    # (and an old "ran out of memory" its marker), and site.json and the ZIP carried it as this run's.
+    # The save copies (data_*) stay: each pass mirrors its own before it starts.
+    $earlier = {
+        Get-ChildItem -LiteralPath $out -Force -ErrorAction SilentlyContinue |
+            Where-Object { -not $_.PSIsContainer -or $_.Name -like 'shots_*' }
+    }
+    & $earlier | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    # What cannot be removed stays and is packed, such as the log of a game that an earlier try left running.
+    $left = @(& $earlier | ForEach-Object { $_.Name })
+    if ($left.Count -gt 0) {
+        Write-Warning ("{0} file(s) of an earlier run could not be removed from the results folder (a program may still have them open). They stay in this run's folder and ZIP: {1}" -f $left.Count, (($left | Select-Object -First 10) -join ', '))
+    }
 }
 function Pre {
     if ($Preload -and -not $script:oom) {
@@ -223,7 +233,9 @@ function Register-DeviceRemoved([object]$j) {
     $script:deviceRemovedHits++
     if (-not $script:failFast -and $script:deviceRemovedHits -ge 2) {
         $script:failFast = $true
-        "$(Get-Date -Format HH:mm:ss) FAIL-FAST: repeated 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) - skipping remaining probes/stages for this console"
+        # Write-Host: Bench calls this, and what it writes as output is part of what Bench gives back. The line was never
+        # shown, and with it the answer "failed" counted as true.
+        Write-Host "$(Get-Date -Format HH:mm:ss) FAIL-FAST: repeated 0x887A0005 (DXGI_ERROR_DEVICE_REMOVED) - skipping remaining probes/stages for this console"
     }
 }
 
@@ -234,11 +246,9 @@ function Assert-Frames([string]$tag, [string]$outDir) {
     $csv = Join-Path $outDir "$tag.frames.csv"
     $rows = 0
     if (Test-Path -LiteralPath $csv) {
-        try { $rows = @(Import-Csv -LiteralPath $csv -ErrorAction Stop).Count } catch { $rows = 0 }
-        if ($rows -lt 2) {
-            $lines = @(Get-Content -LiteralPath $csv -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
-            if ($lines.Count -ge 3) { $rows = $lines.Count - 1 }
-        }
+        # The header and two frames are enough to know. The file has a line for every frame of the pass.
+        $lines = @(Get-Content -LiteralPath $csv -TotalCount 50 -ErrorAction SilentlyContinue | Where-Object { $_.Trim() })
+        $rows = [math]::Max(0, $lines.Count - 1)
     }
     if ($rows -lt 2) {
         $j = Get-Content (Join-Path $outDir "$tag.json") -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
@@ -635,3 +645,6 @@ try {
 } finally {
     Restore-NvidiaHeapDefault
 }
+# The run came to its end. Start-Bench.ps1 reads this number: without it, it would be the exit code of the last
+# program that the run started, and a run that stopped with "exit 1" above could not be told from a finished one.
+exit 0

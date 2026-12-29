@@ -110,7 +110,10 @@ struct PreparedRun {
 
 struct FinishedRun {
     exit_code: i32,
+    /// The last results ZIP the kit named: the run's result in the record.
     zip_marker: Option<String>,
+    /// The ZIPs it named before that one. The kit packs one per console, so "both consoles" names two.
+    earlier_zips: Vec<String>,
     cancel_marker: Option<String>,
     guard_reason: Option<String>,
     elevated_handoff: Option<String>,
@@ -168,8 +171,25 @@ fn mime_for_path(path: &Path) -> Option<&'static str> {
 
 fn file_to_data_url(path: &Path) -> Option<String> {
     let mime = mime_for_path(path)?;
+    // As it was made last, as long as the file has the size and the time it had then. The page asks for the whole
+    // state after most commands, and a background image of some MB was read and encoded again each time.
+    type Made = std::collections::HashMap<PathBuf, ((u64, SystemTime), String)>;
+    static MADE: Mutex<Option<Made>> = Mutex::new(None);
+    let stamp = fs::metadata(path).ok().and_then(|info| Some((info.len(), info.modified().ok()?)));
+    if let (Some(stamp), Ok(made)) = (stamp, MADE.lock()) {
+        if let Some((_, url)) = made.as_ref().and_then(|made| made.get(path)).filter(|(was, _)| *was == stamp) {
+            return Some(url.clone());
+        }
+    }
     let bytes = fs::read(path).ok()?;
-    Some(format!("data:{};base64,{}", mime, STANDARD.encode(bytes)))
+    let url = format!("data:{};base64,{}", mime, STANDARD.encode(bytes));
+    if let (Some(stamp), Ok(mut made)) = (stamp, MADE.lock()) {
+        let made = made.get_or_insert_with(Made::new);
+        // Only the images that are in use are worth their memory: a handful at most.
+        if made.len() >= 8 { made.clear(); }
+        made.insert(path.to_path_buf(), (stamp, url.clone()));
+    }
+    Some(url)
 }
 
 fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
@@ -418,13 +438,10 @@ fn current_theme_id(state: &Value, themes: &[Value]) -> String {
     resolve_theme_id(stored, themes)
 }
 
+/// The SHA-256 of a file in lowercase hex, or nothing when it cannot be read. It is read in pieces: the exe of a
+/// build or a source zip of some hundred MB was held whole in memory only to be hashed.
 fn sha256_file(path: &Path) -> String {
-    let mut hasher = Sha256::new();
-    if let Ok(bytes) = fs::read(path) {
-        hasher.update(&bytes);
-        return format!("{:x}", hasher.finalize());
-    }
-    String::new()
+    receipt::sha256_file(path).unwrap_or_default()
 }
 
 /// The kit's key in saved settings, its folder name in the assets and beside Meridian.exe, and its name in the app.
@@ -475,7 +492,8 @@ fn select_freecam_on_launch(state: &mut Value) -> bool {
 }
 
 fn normalize_profile(value: &str) -> String {
-    let text = value.trim().to_lowercase();
+    // Any x chose Series X, also the one in "Xbox Series S". The word "xbox" names no console, so it does not count.
+    let text = value.trim().to_lowercase().replace("xbox", "");
     if text.contains("x") || text == "series-x" || text == "seriesx" {
         "series-x".to_string()
     } else {
@@ -589,6 +607,12 @@ fn write_build_config_to_state(state: &mut Value, idx: usize, slug: &str, config
             }
         }
     }
+    // A record is made only for a build of this project: one that is queued, local, in the list of builds, or that
+    // has a record. Any other name got a record too, so the answer was "saved" for a build that does not exist.
+    let known = changed
+        || project.get("build_registry").and_then(|v| v.as_object()).is_some_and(|registry| registry.keys().any(|k| k.eq_ignore_ascii_case(slug)))
+        || project_builds(project).iter().any(|card| card["slug"].as_str().is_some_and(|s| s.eq_ignore_ascii_case(slug)));
+    if !known { return false; }
     if !project.get("build_registry").map(|v| v.is_object()).unwrap_or(false) {
         project["build_registry"] = json!({});
     }
@@ -788,6 +812,9 @@ fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String>
 
 /// Set in a state that stands in for saved settings Meridian could not read. Such a state is never saved.
 const LOAD_ERROR: &str = "load_error";
+/// Set in the empty state that stands in for a settings file with something else in it than settings. It is not saved,
+/// but the state is: from then on there are settings again.
+const SETTINGS_LOST: &str = "settings_lost";
 
 fn read_state() -> Value {
     read_state_from(&state_path())
@@ -797,6 +824,7 @@ fn read_state_from(path: &Path) -> Value {
     let text = fs::read(path);
     let load_error = text.as_ref().err().filter(|err| err.kind() != std::io::ErrorKind::NotFound)
         .map(|err| settings_blocked_message(path, err));
+    let mut lost = None;
     if let Ok(text) = text {
         if let Ok(mut state) = serde_json::from_slice::<Value>(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text)) {
             if state.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
@@ -807,7 +835,9 @@ fn read_state_from(path: &Path) -> Value {
             }
         }
         // The next save replaces this file, so keep what was in it.
-        let _ = fs::write(path.with_extension("json.broken"), &text);
+        let copy = path.with_extension("json.broken");
+        let kept = fs::write(&copy, &text).map_or(String::new(), |()| format!(" What was in the file is kept in {}.", display_path(&copy)));
+        lost = Some(format!("Meridian could not use its saved settings in {}, so it started with empty ones.{kept}", display_path(path)));
     }
     let mut state = json!({
         "active": 0,
@@ -833,6 +863,7 @@ fn read_state_from(path: &Path) -> Value {
         QUEUE_ON_FREECAM: true
     });
     if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
+    if let Some(message) = lost { state[SETTINGS_LOST] = json!(message); }
     state
 }
 
@@ -850,6 +881,7 @@ fn state_for_save(state: &Value) -> Value {
     let mut clean = state.clone();
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("telemetry_allowed");
+        obj.remove(SETTINGS_LOST);
     }
     if let Some(projects) = clean.get_mut("projects").and_then(|v| v.as_array_mut()) {
         for project in projects {
@@ -872,10 +904,36 @@ fn write_state_to(path: &Path, state: &Value) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(blocked)?;
     }
     let text = serde_json::to_string_pretty(&state_for_save(state)).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, text).map_err(blocked)?;
-    fs::rename(&tmp, path).map_err(blocked)?;
-    Ok(())
+    // Its own name for each save: two that write at one time must not share the file they write to.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = path.with_extension(format!("json.{}-{}.tmp", std::process::id(), SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    let saved = fs::write(&tmp, text).and_then(|()| fs::rename(&tmp, path));
+    if saved.is_err() { let _ = fs::remove_file(&tmp); }
+    saved.map_err(blocked)
+}
+
+/// Held from the read of the saved settings to their write. Without it a run that ends while a page saves reads
+/// the same file as the page, and the one that writes last takes the other's change away.
+static STATE_CHANGES: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Whether this thread holds `STATE_CHANGES`: a change inside a change does not wait for itself.
+    static CHANGES_STATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See `changing_state`. It cannot go to another thread, so it cannot be held over an `await`.
+struct StateChange(Option<std::sync::MutexGuard<'static, ()>>);
+
+impl Drop for StateChange {
+    fn drop(&mut self) {
+        if self.0.is_some() { CHANGES_STATE.with(|held| held.set(false)); }
+    }
+}
+
+/// Call it before `read_state` wherever `write_state` follows, and keep what it gives until after the write.
+fn changing_state() -> StateChange {
+    if CHANGES_STATE.with(|held| held.replace(true)) { return StateChange(None); }
+    StateChange(Some(STATE_CHANGES.lock().unwrap_or_else(|err| err.into_inner())))
 }
 
 fn active_index(state: &Value) -> usize {
@@ -943,7 +1001,7 @@ fn carry_over_kit_settings(exe_dir: &Path) {
     let configs = OLD_KIT_DIRS.iter().map(|dir| exe_dir.join(dir).join("config.ps1"));
     let new = exe_dir.join(KIT_DIR).join("config.ps1");
     let Ok(current) = fs::read_to_string(&new) else { return; };
-    let merged = configs.filter_map(|old| fs::read_to_string(old).ok()).fold(current.clone(), |text, old| merge_kit_config(&text, &old));
+    let merged = marked_kit_config(&configs.filter_map(|old| fs::read_to_string(old).ok()).fold(current.clone(), |text, old| merge_kit_config(&text, &old)));
     if merged != current {
         if let Err(err) = fs::write(&new, merged) { eprintln!("[kit-sync] Could not write {}: {}", new.display(), err); }
     }
@@ -985,6 +1043,17 @@ fn catalog_source_for_root(root: &Path, slug: &str) -> String {
 }
 
 fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
+    build_source_in(project, item, slug, || {
+        let root = project_root(project);
+        let work = kit_builds_dir(project, &root);
+        (root, work)
+    })
+}
+
+/// `build_source_for` with the kit folder and the work folder of the project from `places`, which is asked only
+/// when neither the item nor the build's record names the address. The list of builds found both folders again
+/// for each of its cards, and the work folder is read from the kit's config.ps1.
+fn build_source_in(project: &Value, item: &Value, slug: &str, places: impl FnOnce() -> (PathBuf, PathBuf)) -> String {
     if let Some(source) = item.get("source").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
         return source.to_string();
     }
@@ -993,7 +1062,7 @@ fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
             return source.to_string();
         }
     }
-    let work = work_dir(project);
+    let (root, work) = places();
     if !work.as_os_str().is_empty() {
         let info_path = work.join("build-info").join(format!("{}.json", slug));
         if let Ok(text) = fs::read_to_string(&info_path) {
@@ -1004,10 +1073,20 @@ fn build_source_for(project: &Value, item: &Value, slug: &str) -> String {
             }
         }
     }
-    catalog_source_for_root(&project_root(project), slug)
+    catalog_source_for_root(&root, slug)
 }
 
 fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
+    bundled_assets_places(project, cfg!(debug_assertions)).into_iter().find(|assets| {
+        assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() || assets.join(KIT_ZIP).is_file()
+    }).or_else(embedded_assets_root)
+}
+
+/// Where the kit's files may be, the first place first. `from_source` adds the places of a source checkout: the
+/// folder Meridian was built in, and `assets` in the folders above the exe and the working folder. A released
+/// Meridian does not look there. Without a kit beside it, it would take the scripts that it runs from a folder
+/// such as `C:\assets`, which any account of the PC can make, instead of the kit that is inside the exe.
+fn bundled_assets_places(project: &Value, from_source: bool) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(value) = std::env::var("BENCH_STUDIO_ASSETS") {
         if !value.trim().is_empty() {
@@ -1031,6 +1110,7 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
             candidates.push(repo.join("assets"));
         }
     }
+    if !from_source { return candidates; }
     if let Some(repo) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         candidates.push(repo.join("assets"));
     }
@@ -1046,9 +1126,7 @@ fn find_bundled_assets_root(project: &Value) -> Option<PathBuf> {
             }
         }
     }
-    candidates.into_iter().find(|assets| {
-        assets.join(KIT_DIR).join("Start-Bench.ps1").is_file() || assets.join(KIT_ZIP).is_file()
-    }).or_else(embedded_assets_root)
+    candidates
 }
 
 /// The kit compiled into the exe, so a downloaded Meridian works without an assets folder next to it.
@@ -1223,17 +1301,58 @@ fn free_disk_bytes(path: &Path) -> Option<u64> {
 #[cfg(not(windows))]
 fn free_disk_bytes(_path: &Path) -> Option<u64> { None }
 
-/// Says why a run has to stop: a drive is nearly full, or the watched folders grew past the limit.
-fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
+/// When the disk guard measures the watched folders. That is a walk over every file of the kit, the builds and
+/// their caches: every 15 s it was seconds of disk work beside a run that is being measured. What the folders
+/// take, their drive loses, so the walk waits until a drive has lost `step` bytes of free space since the last one.
+/// Files that another program removes from the same drive can hide that, so it is also made every five minutes.
+struct GuardWalks {
+    free: Vec<Option<u64>>,
+    at: Instant,
+    step: u64,
+}
+
+impl GuardWalks {
+    const AT_LEAST_EVERY: Duration = Duration::from_secs(300);
+
+    /// `growth_limit_gb`: the growth that stops the run. A small limit gets a small step.
+    fn new(roots: &[PathBuf], growth_limit_gb: f64) -> Self {
+        let step = ((growth_limit_gb * (1u64 << 30) as f64) as u64 / 8).clamp(64 << 20, 1 << 30);
+        Self { free: Self::free_now(roots), at: Instant::now(), step }
+    }
+
+    fn free_now(roots: &[PathBuf]) -> Vec<Option<u64>> {
+        roots.iter().map(|root| free_disk_bytes(root)).collect()
+    }
+
+    /// True when the folders are to be measured now. `free` is then what the next walk is counted from.
+    fn due(&mut self, free: Vec<Option<u64>>, now: Instant) -> bool {
+        let lost = self.free.iter().zip(&free).any(|(then, now)| match (then, now) {
+            (Some(then), Some(now)) => then.saturating_sub(*now) >= self.step,
+            // A drive that does not say what is free is measured every time, as before.
+            _ => true,
+        });
+        let due = lost || now.duration_since(self.at) >= Self::AT_LEAST_EVERY;
+        if due { (self.free, self.at) = (free, now); }
+        due
+    }
+}
+
+/// Says that a drive with one of `roots` is nearly full.
+fn nearly_full_drive(roots: &[PathBuf], min_free_gb: f64) -> Option<String> {
     const GB: f64 = (1u64 << 30) as f64;
-    let nearly_full = roots.iter().find_map(|root| {
+    roots.iter().find_map(|root| {
         let free = free_disk_bytes(root)? as f64 / GB;
         (free < min_free_gb).then(|| format!(
             "Run stopped: only {free:.1} GB is free on the drive with {}. Meridian keeps at least {min_free_gb:.0} GB free.",
             display_path(root)
         ))
-    });
-    nearly_full.or_else(|| {
+    })
+}
+
+/// Says why a run has to stop: a drive is nearly full, or the watched folders grew past the limit.
+fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_free_gb: f64) -> Option<String> {
+    const GB: f64 = (1u64 << 30) as f64;
+    nearly_full_drive(roots, min_free_gb).or_else(|| {
         let size: u64 = roots.iter().map(|root| folder_bytes(root)).sum();
         let grown = size.saturating_sub(baseline) as f64 / GB;
         (grown > growth_limit_gb).then(|| format!(
@@ -1248,7 +1367,7 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
 #[cfg_attr(not(windows), allow(dead_code))]
 fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     let folders: Vec<String> = roots.iter()
-        .map(|root| format!("'{}\\'", display_path(root).trim_end_matches('\\').replace('\'', "''")))
+        .map(|root| powershell_quoted(&format!("{}\\", display_path(root).trim_end_matches('\\'))))
         .collect();
     format!(
         "$since = (Get-Date).AddSeconds(-{seconds}); $folders = @({}); \
@@ -1453,7 +1572,7 @@ fn sync_kit_tree(src: &Path, dst: &Path) -> Result<(), String> {
 fn sync_kit_config(src: &Path, dst: &Path) -> Result<(), String> {
     let read = |path: &Path| fs::read_to_string(path).map_err(|e| format!("Could not read {}: {}", path.display(), e));
     let installed = read(dst)?;
-    let merged = merge_kit_config(&read(src)?, &installed);
+    let merged = marked_kit_config(&merge_kit_config(&read(src)?, &installed));
     if merged == installed { return Ok(()); }
     fs::write(dst, merged).map_err(|e| format!("Could not write {}: {}", dst.display(), e))
 }
@@ -1489,7 +1608,9 @@ fn sync_kit_from_assets(assets: &Path, root: &Path) -> Result<(), String> {
     sync_kit_tree(&src, root)
 }
 
-fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_override: &str) -> String {
+/// `roots` holds the kit folders of the project from the first time they are needed: the list of builds found
+/// them again for each card without a program.
+fn resolve_build_folder(project: &Value, roots: &std::cell::OnceCell<Vec<PathBuf>>, slug: &str, exe_path: &str, folder_override: &str) -> String {
     if !exe_path.is_empty() {
         let exe = Path::new(exe_path);
         if exe.is_file() {
@@ -1509,7 +1630,7 @@ fn resolve_build_folder(project: &Value, slug: &str, exe_path: &str, folder_over
     if slug.is_empty() || slug.contains(['/', '\\']) || slug == ".." {
         return String::new();
     }
-    for root in kit_roots(project) {
+    for root in roots.get_or_init(|| kit_roots(project)) {
         let candidate = root.join("builds").join(slug);
         if candidate.is_dir() {
             return display_path(&candidate);
@@ -1545,6 +1666,36 @@ fn own_account() -> Option<String> {
         .or_else(|| std::env::var("USERNAME").ok().map(|user| user.trim().to_string()).filter(|user| !user.is_empty()))
 }
 
+/// Makes the account that runs it the owner of a folder and of all in it. takeown takes only the letter for
+/// "yes" of the language of this Windows, and refuses another one before it does anything: a German Windows wants
+/// J and says "invalid syntax" to Y. So after a refused Y the letter is asked from choice.exe, which prints the two
+/// of this Windows as "[J,N]?". `$LASTEXITCODE` is that of takeown, not that of the question.
+const TAKE_OWNERSHIP_PS: &str = r#"function Take-Ownership([string]$p) {
+    takeown /F $p /R /D Y 2>&1 | Out-Null
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        $yes = if ((cmd /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+        if ($yes -ne 'Y') { takeown /F $p /R /D $yes 2>&1 | Out-Null; $code = $LASTEXITCODE }
+    }
+    $global:LASTEXITCODE = $code
+}
+"#;
+
+/// `text` as a single-quoted PowerShell string. PowerShell ends such a string at `'` and also at the four
+/// typographic single quotes, so each of them is doubled. With only `'` doubled, a folder or an account named with
+/// one of the others ended the string, and the rest of the name ran as a command of the script.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn powershell_quoted(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('\'');
+    for letter in text.chars() {
+        quoted.push(letter);
+        if matches!(letter, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}') { quoted.push(letter); }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 /// The inline PowerShell script the non-elevated reset runs: takeown without /A (only when
 /// the process is already elevated, so a non-elevated call stays quiet) plus an explicit
 /// full-control grant to this process's account. takeown /A hands ownership to the
@@ -1555,11 +1706,12 @@ fn own_account() -> Option<String> {
 fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths.iter()
         .filter(|path| path.exists() && may_repair_permissions(path))
-        .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
+        .map(|path| powershell_quoted(&path.to_string_lossy()))
         .collect();
     if existing.is_empty() { return String::new(); }
     format!(
-        "$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ takeown /F $p /R /D Y 2>&1 | Out-Null; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        "{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        TAKE_OWNERSHIP_PS,
         existing.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1645,6 +1797,26 @@ fn permission_repair_targets() -> Vec<PathBuf> {
     targets
 }
 
+/// The folders in which a permission repair may be asked for: the kit folders of the project, its work folder, and
+/// where Meridian keeps its own data and the results of a kit that it cannot write to.
+fn permission_repair_scope(project: &Value) -> Vec<PathBuf> {
+    let kits = kit_roots(project);
+    let mut scope: Vec<PathBuf> = kits.iter().filter_map(|root| Some(results_fallback_root(root).parent()?.to_path_buf())).collect();
+    scope.extend(kits);
+    scope.extend([project_root(project), work_dir(project), app_data_dir()]);
+    scope.extend(persisted_results_fallback(project));
+    scope.retain(|folder| folder.is_absolute());
+    scope
+}
+
+/// Whether `folder` is one of `scope` or inside one of them, with links and `..` followed.
+fn inside_scope(folder: &Path, scope: &[PathBuf]) -> bool {
+    let real = |path: &Path| fs::canonicalize(path).ok();
+    // A folder that denies everything cannot be resolved itself, but the one above it can.
+    let Some(folder) = real(folder).or_else(|| Some(real(folder.parent()?)?.join(folder.file_name()?))) else { return false };
+    scope.iter().filter_map(|root| real(root)).any(|root| folder.starts_with(root))
+}
+
 /// The folders of these that deny access and that a permission repair may change.
 fn locked_folders(folders: &[PathBuf]) -> Vec<PathBuf> {
     folders.iter()
@@ -1691,7 +1863,7 @@ fn utf16le_base64(text: &str) -> String {
 fn elevated_repair_grant_line(account: Option<&str>) -> String {
     match account {
         Some(user) if !user.trim().is_empty() => {
-            format!("icacls $p /grant '{}:(OI)(CI)F' /T /C /Q 2>&1 | Out-Null", user.trim().replace('\'', "''"))
+            format!("icacls $p /grant {} /T /C /Q 2>&1 | Out-Null", powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
         }
         _ => "icacls $p /reset /T /C /Q 2>&1 | Out-Null".to_string(),
     }
@@ -1703,10 +1875,11 @@ fn elevated_repair_grant_line(account: Option<&str>) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let quoted: Vec<String> = paths.iter()
-        .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "''")))
+        .map(|path| powershell_quoted(&path.to_string_lossy()))
         .collect();
     format!(
-        "foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    takeown /F $p /R /D Y 2>&1 | Out-Null\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        "{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        TAKE_OWNERSHIP_PS,
         quoted.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1782,6 +1955,7 @@ fn persisted_results_fallback(project: &Value) -> Option<PathBuf> {
 
 /// Records the fallback results root for the active project so later runs reuse it.
 fn persist_results_fallback(fallback: &Path) {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["results_fallback_dir"] = json!(fallback.to_string_lossy().to_string());
@@ -1840,7 +2014,27 @@ fn resolve_results_root(kit_root: &Path, project: &Value) -> (ResultsRoot, Vec<S
 /// reset, then re-probes every folder. With no `paths`, it covers the current project's
 /// kit roots. Returns per-folder results so the UI can show what is still blocked.
 #[tauri::command]
-fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
+async fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
+    // The repair waits for the answer to a Windows prompt and for the reset itself. A command that is not async
+    // runs on the thread of the window, which would not answer for that long.
+    tokio::task::spawn_blocking(move || repair_permissions(paths)).await
+        .unwrap_or_else(|err| json!({"ok": false, "message": err.to_string()}))
+}
+
+/// Set while a permission repair runs. Several views have a button for it, and the window answers during one.
+static PERMISSION_REPAIR_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn repair_permissions(paths: Option<Vec<String>>) -> Value {
+    use std::sync::atomic::Ordering;
+    struct Running;
+    impl Drop for Running {
+        fn drop(&mut self) { PERMISSION_REPAIR_RUNNING.store(false, Ordering::SeqCst); }
+    }
+    // A second one would ask Windows again and reset the same folders at the same time.
+    if PERMISSION_REPAIR_RUNNING.swap(true, Ordering::SeqCst) {
+        return json!({"ok": false, "message": "A permission repair is already running. Answer the Windows prompt, or wait until it has ended."});
+    }
+    let _running = Running;
     let mut requested: Vec<PathBuf> = paths.into_iter().flatten()
         .map(|path| PathBuf::from(path.trim()))
         .filter(|path| !path.as_os_str().is_empty())
@@ -1851,6 +2045,13 @@ fn repair_results_permissions(paths: Option<Vec<String>>) -> Value {
     let existing: Vec<PathBuf> = requested.into_iter().filter(|path| path.is_dir()).collect();
     if existing.is_empty() {
         return json!({"ok": false, "message": "No existing kit folders were found to repair."});
+    }
+    // The page reads the folder names from a STOP message, and a build can print such a line with any folder in it.
+    let scope = permission_repair_scope(active_project(&read_state()));
+    if let Some(outside) = existing.iter().find(|path| !inside_scope(path, &scope)) {
+        return json!({"ok": false, "message": format!(
+            "Meridian repairs permissions only in the kit and work folders of this project. {} is not one of them, so nothing was changed.",
+            display_path(outside))});
     }
     if let Err(message) = run_elevated_permission_reset(&existing) {
         return json!({"ok": false, "message": message});
@@ -1884,6 +2085,19 @@ fn add_log_user_script(account_sid: &str) -> String {
     )
 }
 
+/// The exit code of `ask_windows_script` when its prompt was not accepted.
+#[cfg_attr(not(windows), allow(dead_code))]
+const PROMPT_CANCELLED: i32 = 1223;
+
+/// Runs `script` with administrator rights and ends with its exit code.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn ask_windows_script(script: &str) -> String {
+    format!(
+        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+        utf16le_base64(script), PROMPT_CANCELLED
+    )
+}
+
 /// Lets the user's account record frame times without administrator rights. Windows asks once, and the
 /// new right counts from the next sign-in.
 #[tauri::command]
@@ -1897,17 +2111,13 @@ async fn allow_without_admin() -> Value {
         let Some(sid) = current_user_account().and_then(|account| session_user::sid_of(&account)) else {
             return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
         };
-        const CANCELLED: i32 = 1223;
-        let outer = format!(
-            "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
-            utf16le_base64(&add_log_user_script(&sid)), CANCELLED
-        );
+        let outer = ask_windows_script(&add_log_user_script(&sid));
         let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
             Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Meridian can run benchmarks without administrator rights."),
             Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Meridian still asks for administrator rights."),
-            Ok(Some(CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
+            Ok(Some(PROMPT_CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
             _ => (false, "Windows could not add your account to the \"Performance Log Users\" group. Nothing was changed."),
         };
         json!({"ok": ok, "message": message})
@@ -1928,25 +2138,31 @@ fn kit_extra_env(own: &str) -> String {
 
 /// True when this kit can only start the build after it is compiled again with the mod hook. The Builds page
 /// shows a Repair launcher action then.
-fn launcher_repair_needed(project: &Value, slug: &str, source: &str) -> bool {
-    let build = build_files::BuildFiles::open(&work_dir(project), slug);
-    kit_runner::needs_repair(&project_root(project), &build, source)
+fn launcher_repair_needed(root: &Path, work: &Path, slug: &str, source: &str) -> bool {
+    let build = build_files::BuildFiles::open(work, slug);
+    kit_runner::needs_repair(root, &build, source)
 }
 
 fn project_builds(project: &Value) -> Vec<Value> {
-    let work = work_dir(project);
+    // The kit folder and the work folder are found once for the list. Each card found them again, twice, and the
+    // work folder is read from the kit's config.ps1.
+    let root = project_root(project);
+    let work = kit_builds_dir(project, &root);
+    let kit_folders = std::cell::OnceCell::new();
     let mut cards = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let mut add_card = |seen: &mut HashSet<String>, slug: &str, name: &str, revision: &str, exe_path: &str, status: &str, status_class: &str,
                         queued: bool, queue_id: &str, folder_override: &str, nvidia_heap_mb: Option<u32>| {
         if slug.is_empty() || !seen.insert(slug.to_string()) { return; }
-        let folder = resolve_build_folder(project, slug, exe_path, folder_override);
+        let folder = resolve_build_folder(project, &kit_folders, slug, exe_path, folder_override);
         let folder_available = !folder.is_empty();
         let has_exe = !exe_path.is_empty() && Path::new(exe_path).is_file();
         let final_status = if has_exe { status } else { "NOT_BUILT" };
         let final_class = if has_exe { status_class } else { "not-built" };
-        let source = build_source_for(project, &json!({"slug": slug}), slug);
+        // The address of an older queue row stands only in the row.
+        let row = queue.iter().find(|row| row["slug"] == slug).unwrap_or(&Value::Null);
+        let source = build_source_in(project, row, slug, || (root.clone(), work.clone()));
         let unsafe_reason = blocked_build_reason(slug, name, &source);
         let blocked = unsafe_reason.is_some();
         let unsafe_reason_text = unsafe_reason.unwrap_or_default();
@@ -1966,7 +2182,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
             "queueItem": queue_id,
             "blocked": blocked,
             "unsafeReason": unsafe_reason_text,
-            "needsLauncherRepair": launcher_repair_needed(project, slug, &source),
+            "needsLauncherRepair": launcher_repair_needed(&root, &work, slug, &source),
             "nvidia_heap_mb": nvidia_heap_mb,
         }));
     };
@@ -2043,7 +2259,9 @@ fn project_builds(project: &Value) -> Vec<Value> {
                             }
                         }
                         if ready {
-                            let name = info.get("display").and_then(|v| v.as_str()).unwrap_or(&slug);
+                            // Edit build saves a new name in the registry. The build info has the name it was made with.
+                            let name = project["build_registry"][slug.as_str()]["name"].as_str().filter(|name| !name.trim().is_empty())
+                                .or_else(|| info.get("display").and_then(|v| v.as_str())).unwrap_or(&slug);
                             let rev = info.get("version").and_then(|v| v.as_str()).unwrap_or("latest");
                             let has_exe = !exe_path.is_empty() && Path::new(&exe_path).is_file();
                             let heap = resolve_build_config(project, &json!({"slug": slug}), &slug).nvidia_heap_mb;
@@ -2350,7 +2568,9 @@ fn normalize_results_screen(screen: &mut Value) {
     let gpu_model = spec.get("GPU Model").and_then(Value::as_str).map(str::to_string);
     // An ambiguous GPU Model names several adapters; probing would pick one arbitrarily.
     let ambiguous = gpu_model.as_deref().is_some_and(|model| model.starts_with("Multiple adapters"));
-    let needs_probe = !ambiguous
+    // Without a GPU Model the probe answers for the only card of this PC, whatever card the run was made on: a
+    // result from a PC with 4 GB showed the memory of the PC that it was looked at on.
+    let needs_probe = !ambiguous && gpu_model.is_some()
         && match mem {
             None => true,
             Some(v) => v <= 0.0 || v == 4095.0 || v == 4096.0,
@@ -2512,7 +2732,7 @@ struct PassData {
 }
 
 /// JSON read from one imported result ZIP or results folder of the kit. Missing files stay Null.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ResultZip {
     screen: Value,
     gate: Value,
@@ -2719,10 +2939,19 @@ fn finish_result_data(data: &mut ResultZip, discovered: Vec<PassData>) {
     receipt::apply_parity(&mut data.gate, &data.fair);
 }
 
+/// The most that is read of one JSON file of a result. The kit's own files have some hundred KB at the most. A ZIP
+/// from someone else can hold one of many GB, and it was read whole into memory at every start of Meridian.
+const RESULT_JSON_MOST_BYTES: u64 = 64 << 20;
+
 fn read_result_zip(path: &Path) -> Option<ResultZip> {
+    read_result_zip_within(path, RESULT_JSON_MOST_BYTES)
+}
+
+/// `read_result_zip` that leaves out a JSON file of more than `most` bytes, like one that cannot be read.
+fn read_result_zip_within(path: &Path, most: u64) -> Option<ResultZip> {
     let file = fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let names: Vec<String> = (0..archive.len()).filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string())).collect();
+    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
     let mut data = ResultZip::default();
     let mut discovered: Vec<PassData> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -2733,13 +2962,37 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
             continue;
         }
         if !base.to_ascii_lowercase().ends_with(".json") { continue; }
-        let Ok(mut entry) = archive.by_name(&name) else { continue; };
+        let Ok(entry) = archive.by_name(&name) else { continue; };
+        if entry.size() > most { continue; }
+        // The size above is what the maker of the ZIP wrote into its list, so the read has the limit too.
+        let mut entry = std::io::Read::take(entry, most.saturating_add(1));
         let mut text = String::new();
-        if std::io::Read::read_to_string(&mut entry, &mut text).is_err() { continue; }
+        if std::io::Read::read_to_string(&mut entry, &mut text).is_err() || text.len() as u64 > most { continue; }
         let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
         apply_result_json(&mut data, base, val, &mut discovered, &mut seen);
     }
     finish_result_data(&mut data, discovered);
+    Some(data)
+}
+
+/// A result ZIP as it was read last, as long as the file has the size and the time it had then. The page asks for
+/// the whole state after most commands, and every imported ZIP was opened and read again each time: with a long
+/// history that is seconds of work, also beside a run that is being measured. A ZIP that cannot be read is not kept.
+fn read_result_zip_once(path: &Path) -> Option<ResultZip> {
+    type Read = std::collections::HashMap<PathBuf, ((u64, SystemTime), ResultZip)>;
+    static READ: Mutex<Option<Read>> = Mutex::new(None);
+    let info = fs::metadata(path).ok()?;
+    let Ok(modified) = info.modified() else { return read_result_zip(path) };
+    let stamp = (info.len(), modified);
+    if let Ok(read) = READ.lock() {
+        if let Some((_, data)) = read.as_ref().and_then(|read| read.get(path)).filter(|(was, _)| *was == stamp) {
+            return Some(data.clone());
+        }
+    }
+    let data = read_result_zip(path)?;
+    if let Ok(mut read) = READ.lock() {
+        read.get_or_insert_with(Read::new).insert(path.to_path_buf(), (stamp, data.clone()));
+    }
     Some(data)
 }
 
@@ -2758,6 +3011,7 @@ fn read_result_folder(path: &Path) -> Option<ResultZip> {
             continue;
         }
         if !base.to_ascii_lowercase().ends_with(".json") { continue; }
+        if fs::metadata(&file).is_ok_and(|info| info.len() > RESULT_JSON_MOST_BYTES) { continue; }
         let Ok(text) = fs::read_to_string(&file) else { continue; };
         let Ok(val) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) else { continue; };
         apply_result_json(&mut data, base, val, &mut discovered, &mut seen);
@@ -3255,7 +3509,7 @@ fn results_data(project: &Value) -> Value {
         // A ZIP parses from the archive; a results folder parses from its JSON files. Anything
         // else becomes a visible unavailable entry below instead of a silent skip.
         let parsed = if p.is_file() && is_zip_path(&p) {
-            read_result_zip(&p)
+            read_result_zip_once(&p)
         } else if p.is_dir() {
             read_result_folder(&p)
         } else {
@@ -3406,7 +3660,7 @@ fn kept_failed_runs(kit_roots: &[PathBuf]) -> Vec<Value> {
     rows
 }
 
-fn settings_data(state: &Value, project: &Value) -> Value {
+fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
     let kit_root = project_root(project).to_string_lossy().to_string();
     let fields = [
         ("build_dir", "Build destination", "Build output folder"),
@@ -3435,7 +3689,6 @@ fn settings_data(state: &Value, project: &Value) -> Value {
     };
     let background_dim = project.get("background_dim").and_then(|v| v.as_f64()).unwrap_or(0.90);
     let background_blur = project.get("background_blur").and_then(|v| v.as_f64()).unwrap_or(0.0);
-    let themes = load_themes();
     let theme_names: Vec<String> = themes.iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
         .collect();
@@ -3444,7 +3697,7 @@ fn settings_data(state: &Value, project: &Value) -> Value {
         "kitRoot": kit_root,
         "projectRoot": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
         "testKit": kit_label(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY)),
-        "theme": current_theme_id(state, &themes),
+        "theme": current_theme_id(state, themes),
         "themeOptions": theme_names,
         "background_image": background_image,
         "background_image_data": background_image_data,
@@ -3470,51 +3723,64 @@ fn kit_run_folders(kit_roots: &[PathBuf]) -> Vec<(PathBuf, &'static str)> {
 }
 
 fn latest_live_gate(project: &Value) -> Value {
-    let mut best: Option<(SystemTime, Value)> = None;
-    for (base, sub) in kit_run_folders(&kit_roots(project)) {
+    latest_gate_in(&kit_roots(project))
+}
+
+/// The newest gate receipt that can be read, of the run folders in these kit folders. The newest is found by the
+/// time of the files, and only that one is read. Before, the receipt and the fair.json of every run that the kits
+/// still hold were read and parsed for each state, to keep one of them.
+fn latest_gate_in(kit_roots: &[PathBuf]) -> Value {
+    let mut receipts: Vec<(SystemTime, PathBuf, &'static str)> = Vec::new();
+    for (base, sub) in kit_run_folders(kit_roots) {
         let Ok(entries) = fs::read_dir(&base) else { continue; };
         for entry in entries.flatten() {
             let dir = entry.path();
-            if !dir.is_dir() { continue; }
-            let receipt_path = dir.join("gate_receipt.json");
-            let Some(mut receipt) = fs::read_to_string(&receipt_path).ok()
-                .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) else { continue; };
-            let mtime = fs::metadata(&receipt_path).and_then(|m| m.modified())
+            let Ok(info) = fs::metadata(dir.join("gate_receipt.json")) else { continue; };
+            let mtime = info.modified()
                 .or_else(|_| dir.metadata().and_then(|m| m.modified()))
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let run_dir = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
-            let fair = fs::read_to_string(dir.join("fair.json")).ok()
-                .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
-                .unwrap_or(Value::Null);
-            receipt::apply_parity(&mut receipt, &fair);
-            let held = receipt::console_values_held(&receipt, &fair);
-            let generated = receipt.get("generatedUtc").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let run_status = receipt.get("runStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let overall = receipt.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let path_str = receipt_path.to_string_lossy().to_string();
-            let candidate = json!({
-                "label": run_dir,
-                "runDir": receipt.get("runDir").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| path_str.clone()),
-                "path": path_str,
-                "source": sub,
-                "overall": overall,
-                "runStatus": run_status,
-                "gates": receipt.get("gates").cloned().unwrap_or(json!({})),
-                "generatedUtc": generated,
-                "consoleValuesHeld": held,
-                "parity": receipt.get("parity").cloned().unwrap_or(Value::Null),
-            });
-            if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
-                best = Some((mtime, candidate));
-            }
+            receipts.push((mtime, dir, sub));
         }
     }
-    best.map(|(_, value)| value).unwrap_or(Value::Null)
+    // The newest first. Receipts of one time stay in the order they were found in, so the first of them wins as before.
+    receipts.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, dir, sub) in receipts {
+        let receipt_path = dir.join("gate_receipt.json");
+        // A receipt that cannot be read does not count: the next one is the newest then.
+        let Some(mut receipt) = fs::read_to_string(&receipt_path).ok()
+            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) else { continue; };
+        let run_dir = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        let fair = fs::read_to_string(dir.join("fair.json")).ok()
+            .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
+            .unwrap_or(Value::Null);
+        receipt::apply_parity(&mut receipt, &fair);
+        let held = receipt::console_values_held(&receipt, &fair);
+        let generated = receipt.get("generatedUtc").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let run_status = receipt.get("runStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let overall = receipt.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let path_str = receipt_path.to_string_lossy().to_string();
+        return json!({
+            "label": run_dir,
+            "runDir": receipt.get("runDir").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| path_str.clone()),
+            "path": path_str,
+            "source": sub,
+            "overall": overall,
+            "runStatus": run_status,
+            "gates": receipt.get("gates").cloned().unwrap_or(json!({})),
+            "generatedUtc": generated,
+            "consoleValuesHeld": held,
+            "parity": receipt.get("parity").cloned().unwrap_or(Value::Null),
+        });
+    }
+    Value::Null
 }
 
 fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Value {
     let kit_key = normalize_kit(project.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
     let test_kit = kit_label(&kit_key);
+    // Read once, for the list and for the settings. Each of the two read the theme folder, with every file in it
+    // and the background image of every theme.
+    let themes = load_themes();
     json!({
         "project": {
             "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Meridian"),
@@ -3528,13 +3794,13 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
             "buildDir": project.get("build_dir").and_then(|v| v.as_str()).unwrap_or(""),
             "game": project.get("game").and_then(|v| v.as_str()).unwrap_or(""),
         },
-        "themes": load_themes(),
+        "themes": themes,
         "builds": project_builds(project),
         "queue": queue_rows(project),
         "results": results_data(project),
         "latestGateReceipt": latest_live_gate(project),
         "failedRuns": failed_runs(project),
-        "settings": settings_data(state, project),
+        "settings": settings_data(state, project, &themes),
         "live": live,
         "status": status,
         "presentmonProblem": presentmon_problem(project),
@@ -3563,13 +3829,24 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
     if !file.is_file() {
         return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
     }
-    if sha256_file(file) == PRESENTMON_SHA256 { return None; }
+    // The file that was found right last, with its size and its time. The page asks for the whole state after most
+    // commands, and each time the program was read whole and hashed, and one of another version was started too.
+    // A file that was found wrong is not kept, so it is looked at again each time.
+    static RIGHT: Mutex<Option<(PathBuf, u64, SystemTime)>> = Mutex::new(None);
+    let stamp = fs::metadata(file).ok().and_then(|info| Some((file.to_path_buf(), info.len(), info.modified().ok()?)));
+    if stamp.is_some() && RIGHT.lock().is_ok_and(|kept| *kept == stamp) { return None; }
+    let found_right = || {
+        if let Ok(mut kept) = RIGHT.lock() { *kept = stamp.clone(); }
+        None
+    };
+    if sha256_file(file) == PRESENTMON_SHA256 { return found_right(); }
     // Another version: the kit accepts each 2.x by the first line of its help.
     let help = no_window(Command::new(file).arg("--help").stdin(std::process::Stdio::null())).output();
     let is_2x = help.is_ok_and(|out| [out.stderr, out.stdout].iter().any(|text| {
         String::from_utf8_lossy(text).lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("PresentMon 2."))
     }));
-    (!is_2x).then(|| format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
+    if is_2x { return found_right(); }
+    Some(format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
 }
 
 /// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
@@ -3653,12 +3930,11 @@ fn collect_process_tree(root: u32, edges: &[(u32, u32)]) -> Vec<u32> {
     order
 }
 
+/// A process that Windows says nothing about counts as alive: a run that is taken for ended has no Abort any
+/// more, and a second run can start beside it.
 #[cfg(windows)]
 fn is_process_alive(pid: u32) -> bool {
-    let output = no_window(&mut Command::new("tasklist"))
-        .args(["/FI", &format!("PID eq {}", pid), "/NH"])
-        .output();
-    output.map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string())).unwrap_or(false)
+    memguard::process_runs(pid).unwrap_or(true)
 }
 
 #[cfg(not(windows))]
@@ -3721,12 +3997,15 @@ fn load_project_state(state: State<'_, AppState>) -> Value {
     let st = read_state();
     let project = active_project(&st);
     let mut loaded = full_state(project, &st, live_status(&state), "Ready");
-    if let Some(message) = st.get(LOAD_ERROR) { loaded[LOAD_ERROR] = message.clone(); }
+    for key in [LOAD_ERROR, SETTINGS_LOST] {
+        if let Some(message) = st.get(key) { loaded[key] = message.clone(); }
+    }
     loaded
 }
 
 #[tauri::command]
 fn save_project_settings(payload: Value, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let ok_msg = apply_project_settings(&mut st, &payload);
     write_state(&st)?;
@@ -3792,6 +4071,7 @@ fn save_build_settings(slug: String, payload: Value, state: State<'_, AppState>)
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
     let config = build_config_from_value(&payload);
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     if !write_build_config_to_state(&mut st, idx, &slug, &config) {
@@ -3813,6 +4093,7 @@ fn get_telemetry_enabled() -> Value {
 
 #[tauri::command]
 fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["telemetry_enabled"] = json!(enabled);
     write_state(&st)?;
@@ -3828,6 +4109,7 @@ pub(crate) fn beta_updates_enabled(state: &Value) -> bool {
 
 #[tauri::command]
 fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["beta_updates"] = json!(enabled);
     write_state(&st)?;
@@ -3839,6 +4121,7 @@ fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, 
 
 #[tauri::command]
 fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     st["mcp_flights"] = json!(enabled);
     write_state(&st)?;
@@ -3850,6 +4133,7 @@ fn set_mcp_flights(enabled: bool, state: State<'_, AppState>) -> Result<Value, S
 
 #[tauri::command]
 fn reuse_saved_paths(state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let offer = st["projects"].as_array().and_then(|projects| saved_paths::suggestion(projects, idx));
@@ -3895,8 +4179,6 @@ fn slug_from_url(url: &str, ref_part: &str) -> String {
     let clean = url.trim_end_matches('/').trim_end_matches(".git");
     let tail = clean.rsplit('/').next().unwrap_or("build");
     let base: String = tail.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
-    let short = sha256_file(Path::new(url));
-    let _ = &short;
     let mut hasher = Sha256::new();
     hasher.update(url.as_bytes());
     hasher.update(ref_part.as_bytes());
@@ -3934,6 +4216,25 @@ fn normalize_build_entry(entry: &str) -> (String, String) {
     (url, reference)
 }
 
+/// A new item of the run queue. Its shader heap is the one that was chosen for this build before, from the build's
+/// record. An explicit `null` says "Default was chosen" and hid that record: a build that was added again ran with
+/// the default heap, although its record still had the 2048 MB.
+fn new_queue_item(project: &Value, slug: &str, name: &str, revision: &str, kit: &str, source: &str, exe_path: &str) -> Value {
+    json!({
+        "id": next_id(),
+        "slug": slug,
+        "name": name,
+        "revision": revision,
+        "test_kit": kit,
+        "source": source,
+        "exe_path": exe_path,
+        "paused": false,
+        "status": "queued",
+        "last_result": "",
+        "nvidia_heap_mb": resolve_build_config(project, &json!({}), slug).nvidia_heap_mb,
+    })
+}
+
 /// Browser tags are sent separately from the URL; never reinterpret a tag as a
 /// second pasted build or as a moving HEAD/latest reference. Keep refs safe for
 /// the Windows kit's catalog and command-line argument handling.
@@ -3957,6 +4258,7 @@ fn browser_build_entry(url: &str, tag: &str) -> Result<(String, String), String>
 
 #[tauri::command]
 fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let entries: Vec<(String, String)> = if let Some(tag) = tag {
         match browser_build_entry(&text, &tag) {
@@ -3993,19 +4295,7 @@ fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> 
             let name = url.trim_end_matches('/').rsplit('/').next().unwrap_or(&slug).trim_end_matches(".git").to_string();
             let revision = if reference.is_empty() { "latest" } else { &reference };
             remember_added_build(project, &slug, &name, &url, revision);
-            let item = json!({
-                "id": next_id(),
-                "slug": slug,
-                "name": name,
-                "revision": revision,
-                "test_kit": kit,
-                "source": url,
-                "exe_path": "",
-                "paused": false,
-                "status": "queued",
-                "last_result": "",
-                "nvidia_heap_mb": null,
-            });
+            let item = new_queue_item(project, &slug, &name, revision, &kit, &url, "");
             if let Some(queue) = project["run_queue"].as_array_mut() {
                 queue.push(item);
                 added += 1;
@@ -4019,6 +4309,24 @@ fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> 
     Ok(json!({"ok": true, "added": added, "state": state_data, "message": msg}))
 }
 
+/// The program of a folder that is added as a local build. The first .exe that Windows listed was taken, whatever
+/// it was, so a helper beside the build became the build, and a folder without any was added as the program
+/// itself. Launchers and installers do not count, as for a run. With several programs the user names the one.
+fn local_build_program(folder: &Path) -> Result<PathBuf, String> {
+    let mut programs: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
+        .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+        .collect();
+    programs.sort();
+    let names = |programs: &[PathBuf]| programs.iter().filter_map(|path| path.file_name()).map(|name| name.to_string_lossy()).collect::<Vec<_>>().join(", ");
+    let (launchers, engines): (Vec<PathBuf>, Vec<PathBuf>) = programs.into_iter().partition(|path| family::is_gui_launcher(&path.to_string_lossy()));
+    match engines.as_slice() {
+        [one] => Ok(one.clone()),
+        [] if launchers.is_empty() => Err(format!("There is no .exe in {}. Enter the path of the build's .exe.", display_path(folder))),
+        [] => Err(format!("{} has only a launcher or an installer ({}). Enter the path of the build's .exe.", display_path(folder), names(&launchers))),
+        _ => Err(format!("{} has several programs ({}). Enter the path of the one that is the build.", display_path(folder), names(&engines))),
+    }
+}
+
 #[tauri::command]
 fn import_local_build(path: String) -> Result<Value, String> {
     let target = PathBuf::from(path.trim());
@@ -4026,18 +4334,12 @@ fn import_local_build(path: String) -> Result<Value, String> {
         return Ok(json!({"ok": false, "message": format!("Path not found: {}", target.display())}));
     }
     let exe = if target.is_dir() {
-        let native_sh = ["linux/run.sh", "run.sh"]
-            .into_iter()
-            .map(|rel| target.join(rel))
-            .find(|p| p.is_file());
-        native_sh.or_else(|| {
-            fs::read_dir(&target).ok().and_then(|mut entries| {
-                entries.find_map(|e| {
-                    let p = e.ok()?.path();
-                    if p.extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("exe")).unwrap_or(false) { Some(p) } else { None }
-                })
-            })
-        }).unwrap_or_else(|| target.clone())
+        // A release can have both. Only Linux can start the script.
+        let script = ["linux/run.sh", "run.sh"].into_iter().map(|rel| target.join(rel)).find(|path| cfg!(not(windows)) && path.is_file());
+        match script.map_or_else(|| local_build_program(&target), Ok) {
+            Ok(exe) => exe,
+            Err(message) => return Ok(json!({"ok": false, "message": message})),
+        }
     } else {
         target.clone()
     };
@@ -4058,7 +4360,12 @@ fn import_local_build(path: String) -> Result<Value, String> {
     }
     let slug_base: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
     let digest = sha256_file(&exe);
+    // A file that cannot be read has no hash: the name of its build ended with "-", with nothing to tell it by.
+    if digest.is_empty() {
+        return Ok(json!({"ok": false, "message": format!("Meridian could not read {}, so it was not added.", display_path(&exe))}));
+    }
     let slug = format!("{}-{}", slug_base.trim_matches('-'), &digest[..digest.len().min(6)]);
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4083,13 +4390,12 @@ fn import_local_build(path: String) -> Result<Value, String> {
     let msg = format!("Local build registered: {}", slug);
     let proj = active_project(&st);
     let kit = normalize_kit(proj.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY));
-    let item = json!({
-        "id": next_id(), "slug": slug, "name": name, "revision": "local",
-        "test_kit": kit, "source": "", "exe_path": exe.to_string_lossy(),
-        "paused": false, "status": "queued", "last_result": "",
-        "nvidia_heap_mb": null
-    });
+    let item = new_queue_item(proj, &slug, &name, "local", &kit, "", &exe.to_string_lossy());
     let idx2 = active_index(&st);
+    // Settings without a run queue: the build was added but not queued, and the answer did not say so.
+    if !st["projects"][idx2]["run_queue"].is_array() {
+        st["projects"][idx2]["run_queue"] = json!([]);
+    }
     if let Some(queue) = st["projects"][idx2]["run_queue"].as_array_mut() {
         queue.push(item);
     }
@@ -4105,6 +4411,7 @@ fn get_queue() -> Value {
 
 #[tauri::command]
 fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4123,6 +4430,7 @@ fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
 
 #[tauri::command]
 fn remove_queue_item(id: String) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
@@ -4147,6 +4455,7 @@ fn remove_build(slug: &str) -> Result<Value, String> {
     if slug.is_empty() { return Ok(json!({"ok": false, "message": "Select a build first."})); }
     let is_it = |id: &str| id.trim().eq_ignore_ascii_case(slug);
     let is_its_row = |row: &Value| row["slug"].as_str().is_some_and(is_it);
+    let change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let project = &mut st["projects"][idx];
@@ -4187,6 +4496,7 @@ fn remove_build(slug: &str) -> Result<Value, String> {
     }
     // First the list: when it cannot be written, no file goes.
     write_state(&st)?;
+    drop(change);
     let left = cache_clean::delete_build_files(&st, &work, slug);
     let message = if left.is_empty() { format!("Removed {name} with its build files and shader caches.") }
         else { format!("Removed {name}. These could not be deleted or are in use by another build: {}.", left.join(", ")) };
@@ -4202,22 +4512,25 @@ fn remove_catalog_rows(catalog: &Path, is_it: impl Fn(&str) -> bool) -> bool {
     kept != text && fs::write(catalog, kept).is_ok()
 }
 
+/// Pauses these rows, or resumes them when all of them are paused. Turned over one by one, a mixed selection only
+/// swapped its rows.
+fn pause_or_resume(queue: &mut [Value], ids: &[String]) {
+    let mut chosen: Vec<&mut Value> = queue.iter_mut().filter(|row| row["id"].as_str().is_some_and(|id| ids.iter().any(|one| one == id))).collect();
+    let pause = chosen.iter().any(|row| row["paused"] != true);
+    for row in &mut chosen { row["paused"] = json!(pause); }
+}
+
 #[tauri::command]
 fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
     if ids.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a queue item first"}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     {
         let idx = active_index(&st);
         if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-            for item in queue.iter_mut() {
-                let id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                if ids.iter().any(|x| x == id) {
-                    let cur = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-                    item["paused"] = json!(!cur);
-                }
-            }
+            pause_or_resume(queue, &ids);
         }
     }
     write_state(&st)?;
@@ -4228,12 +4541,21 @@ fn pause_resume_queue(ids: Vec<String>) -> Result<Value, String> {
 fn open_folder(path: String) -> Value {
     let opened = folder_to_open(&path).and_then(|(folder, note)| {
         start_explorer(&folder)?;
-        Ok(json!({"ok": true, "path": folder, "message": note.unwrap_or_else(|| "Opened folder".to_string())}))
+        Ok(opened_folder_answer(folder, note))
     });
     opened.unwrap_or_else(|message| {
         eprintln!("[open-folder] {}", message);
         json!({"ok": false, "message": message})
     })
+}
+
+/// What the page gets for a folder that was opened. It has a "message" only when another folder was opened than
+/// the one asked for: the page loads the whole state again for each answer with one, and "Opened folder" made it
+/// do that for every click on Open Folder.
+fn opened_folder_answer(folder: String, note: Option<String>) -> Value {
+    let mut answer = json!({"ok": true, "path": folder});
+    if let Some(note) = note { answer["message"] = json!(note); }
+    answer
 }
 
 /// The folder to show for `path`, with Windows separators: Explorer does not understand a path with
@@ -4357,16 +4679,39 @@ fn open_build_folder(slug: String) -> Value {
     }
 }
 
+/// A run, a build and a flight save what they made into the kit that is chosen when they end. A kit that was added
+/// or removed while one of them went on took its result, or was given the result of another kit.
+fn kit_list_may_change(job_pid: Option<u32>, build_active: bool, queue_running: bool) -> Result<(), &'static str> {
+    if job_pid.is_some() || build_active || queue_running {
+        return Err("A run, a build or a flight is active. Add or remove a kit when it has finished.");
+    }
+    Ok(())
+}
+
+fn kit_list_is_free(state: &AppState) -> Result<(), &'static str> {
+    kit_list_may_change(
+        state.job_pid.lock().ok().and_then(|pid| *pid),
+        state.build_active.lock().map(|active| *active).unwrap_or(false),
+        state.queue_running.lock().map(|queue| *queue).unwrap_or(false),
+    )
+}
+
 #[tauri::command]
-fn add_kit(path: Option<String>) -> Result<Value, String> {
+fn add_kit(state: State<'_, AppState>, path: Option<String>) -> Result<Value, String> {
+    add_kit_for(&state, path)
+}
+
+fn add_kit_for(state: &AppState, path: Option<String>) -> Result<Value, String> {
     let Some(path) = path else {
         return Ok(json!({"ok": false, "message": "Kit folder path required."}));
     };
+    if let Err(message) = kit_list_is_free(state) { return Ok(json!({"ok": false, "message": message})); }
     let p = PathBuf::from(path);
     if !p.is_dir() {
         return Ok(json!({"ok": false, "message": "Kit folder not found."}));
     }
     let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("Kit").to_string();
+    let _change = changing_state();
     let mut st = read_state();
     let had_projects = st.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false);
     let previous = active_project(&st).clone();
@@ -4388,7 +4733,13 @@ fn add_kit(path: Option<String>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-fn remove_kit() -> Result<Value, String> {
+fn remove_kit(state: State<'_, AppState>) -> Result<Value, String> {
+    remove_kit_for(&state)
+}
+
+fn remove_kit_for(state: &AppState) -> Result<Value, String> {
+    if let Err(message) = kit_list_is_free(state) { return Ok(json!({"ok": false, "message": message})); }
+    let _change = changing_state();
     let mut st = read_state();
     let len = st["projects"].as_array().map(|a| a.len()).unwrap_or(0);
     if len <= 1 {
@@ -4467,10 +4818,22 @@ fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String 
     String::new()
 }
 
+/// The project whose run queue has this item: the chosen kit, or else the kit the item's run began in. A kit that was
+/// added or removed before the run ended left the item on "running" there.
+fn queue_item_project(state: &Value, item_id: &str) -> usize {
+    let active = active_index(state);
+    let has_item = |index: &usize| state["projects"][*index]["run_queue"].as_array()
+        .is_some_and(|queue| queue.iter().any(|item| item.get("id").and_then(|v| v.as_str()) == Some(item_id)));
+    if has_item(&active) { return active; }
+    let count = state["projects"].as_array().map_or(0, |projects| projects.len());
+    (0..count).find(has_item).unwrap_or(active)
+}
+
 fn set_queue_status(item_id: Option<&str>, status: &str, last_result: &str) {
     let Some(item_id) = item_id.filter(|s| !s.is_empty()) else { return; };
+    let _change = changing_state();
     let mut st = read_state();
-    let idx = active_index(&st);
+    let idx = queue_item_project(&st, item_id);
     let mut changed = false;
     if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
         for item in queue.iter_mut() {
@@ -4487,6 +4850,28 @@ fn set_queue_status(item_id: Option<&str>, status: &str, last_result: &str) {
     if changed {
         let _ = write_state(&st);
     }
+}
+
+/// For the start of a window. A Meridian that was ended during a run left its row on "running" or "building" until the
+/// next run of it. With the lock taken, no other Meridian runs one.
+fn settle_interrupted_rows() {
+    let Ok(Some(_lock)) = run_record::lock_for_app() else { return; };
+    let _change = changing_state();
+    let mut state = read_state();
+    if mark_interrupted(&mut state) { let _ = write_state(&state); }
+}
+
+fn mark_interrupted(state: &mut Value) -> bool {
+    let mut changed = false;
+    for project in state["projects"].as_array_mut().into_iter().flatten() {
+        let Some(queue) = project.get_mut("run_queue").and_then(Value::as_array_mut) else { continue; };
+        for row in queue.iter_mut().filter(|row| matches!(row["status"].as_str(), Some("running" | "building"))) {
+            row["status"] = json!("error");
+            row["last_result"] = json!("Meridian was ended before this was done.");
+            changed = true;
+        }
+    }
+    changed
 }
 
 fn prepare_fail(item_id: Option<&str>, msg: String) -> Result<PreparedRun, String> {
@@ -4508,7 +4893,17 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
     $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
     $tools = [ordered]@{
-        takeown = { takeown.exe /F $folder /R /A /D Y }
+        takeown = {
+            takeown.exe /F $folder /R /A /D Y
+            $code = $LASTEXITCODE
+            if ($code -ne 0) {
+                # A Windows in another language takes only its own letter for "yes", and refuses Y before it does
+                # anything. choice.exe prints the two letters of this Windows, as in "[J,N]?".
+                $yes = if ((cmd.exe /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+                if ($yes -ne 'Y') { takeown.exe /F $folder /R /A /D $yes; $code = $LASTEXITCODE }
+            }
+            $global:LASTEXITCODE = $code
+        }
         icacls  = { icacls.exe $folder /reset /T /C /Q }
     }
     foreach ($folder in $Paths) {
@@ -4539,8 +4934,11 @@ fn marker_block<'a>(text: &'a str, role: &str) -> Option<&'a str> {
 }
 
 fn text_has_permission_reset(text: &str) -> bool {
+    // The function has to be the one of this version. A script that an older Meridian patched keeps the function of
+    // that time, and it is replaced like an older patch.
+    let text = &text.replace("\r\n", "\n");
     let function_ok = marker_block(text, "function")
-        .map(|block| block.contains("function Reset-KitPermissions"))
+        .map(|block| block.contains(RESET_KIT_PERMISSIONS_PS))
         .unwrap_or(false);
     let pre_ok = marker_block(text, "pre")
         .map(|block| block.contains("Reset-KitPermissions $doraResetPaths"))
@@ -4572,14 +4970,13 @@ fn strip_reset_blocks(text: &str) -> String {
             }
             continue;
         }
-        if trimmed.starts_with(PERM_RESET_V3_BEGIN) {
+        let known = [(PERM_RESET_V3_BEGIN, PERM_RESET_V3_END), (PERM_RESET_V2_BEGIN, PERM_RESET_V2_END)];
+        if let Some((_, end)) = known.into_iter().find(|(begin, _)| trimmed.starts_with(begin)) {
+            // The patch puts an empty line before its function. It goes with the function, or every new patch
+            // would leave one more of them in the script.
+            if trimmed.ends_with(" function") && out.ends_with("\n\n") { out.pop(); }
             skipping = true;
-            end_marker = PERM_RESET_V3_END.to_string();
-            continue;
-        }
-        if trimmed.starts_with(PERM_RESET_V2_BEGIN) {
-            skipping = true;
-            end_marker = PERM_RESET_V2_END.to_string();
+            end_marker = end.to_string();
             continue;
         }
         out.push_str(segment);
@@ -5120,6 +5517,7 @@ fn heap_retry_eligible(
     cancelled: bool,
     guard_reason: Option<&str>,
     elevated_handoff: Option<&str>,
+    kit_reason: Option<&str>,
     already_retried: bool,
     nvidia_gpu: bool,
 ) -> bool {
@@ -5128,21 +5526,41 @@ fn heap_retry_eligible(
     if !nvidia_gpu { return false; }
     if already_retried || aborted || cancelled || exit_code == 0 { return false; }
     if guard_reason.is_some() || elevated_handoff.is_some() { return false; }
+    if kit_reason.is_some_and(|reason| !heap_can_change(reason)) { return false; }
     configured_heap_mb.unwrap_or(0) < 2048
+}
+
+/// Whether a larger shader heap can help a run that the kit ended itself. Only when the game failed in a pass: it did
+/// not start, or it left no frame times. A stop by the memory watchdog, or for missing rights, comes again with any
+/// heap: the whole bench ran a second time, and the reason of the first run was lost.
+fn heap_can_change(kit_reason: &str) -> bool {
+    kit_reason.contains(" for pass '") && !kit_reason.contains("Windows lost")
+}
+
+/// The project a kit run belongs to, by the kit folder it ran in. A run reads the saved settings again when it ends,
+/// and the chosen kit can be another one by then: its results ZIP and its failed run went to that kit. The chosen
+/// kit is asked first, so nothing changes while it is still the run's own.
+fn run_project_index(state: &Value, kit_root: &Path) -> usize {
+    let active = active_index(state);
+    let runs_in = |index: &usize| state["projects"].get(*index).is_some_and(|project| run_kit_root(project) == kit_root);
+    if runs_in(&active) { return active; }
+    let count = state["projects"].as_array().map_or(0, |projects| projects.len());
+    (0..count).find(runs_in).unwrap_or(active)
 }
 
 /// Persists one kit heap retry in the project state so the Results screen can
 /// badge it: the kit's own result files carry no heap retry fields. The record
 /// is keyed by the results ZIP path the retry produced, when it produced one.
-fn record_heap_retry_metadata(zip_path: Option<&Path>, initial_exit_code: i32) {
+fn record_heap_retry_metadata(kit_root: &Path, zip_path: Option<&Path>, initial_exit_code: i32) {
     let entry = json!({
         "zip_path": zip_path.map(display_path).unwrap_or_default(),
         "heap_retry_used": true,
         "applied_nvidia_heap_mb": 2048,
         "initial_exit_code": initial_exit_code,
     });
+    let _change = changing_state();
     let mut st = read_state();
-    let idx = active_index(&st);
+    let idx = run_project_index(&st, kit_root);
     let project = &mut st["projects"][idx];
     if !project.get("heap_retries").map(|v| v.is_array()).unwrap_or(false) {
         project["heap_retries"] = json!([]);
@@ -5511,7 +5929,7 @@ fn linux_game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
 fn game_path_problem(game_exe: &str, kit_root: &Path) -> Option<String> {
     let config = fs::read(kit_root.join("config.ps1")).ok()?;
     let config = String::from_utf8_lossy(&config);
-    let own = config.lines().find_map(|line| line.trim().strip_prefix("$GameExe")?.trim_start().strip_prefix('='))?;
+    let own = config.trim_start_matches(BYTE_ORDER_MARK).lines().find_map(|line| line.trim().strip_prefix("$GameExe")?.trim_start().strip_prefix('='))?;
     let game = if game_exe.is_empty() { own.trim().trim_matches(['\'', '"']) } else { game_exe };
     if game.is_empty() {
         return Some("No game is chosen yet. Open Settings, set \"Game executable\" to your game's .exe file, save, then run again. The build is fine and does not need to be built again.".to_string());
@@ -5570,24 +5988,19 @@ fn bench_game_names(exe_path: &str, game_exe: &str) -> Vec<String> {
     names
 }
 
-fn parse_metric_after(line: &str, key: &str) -> Option<String> {
-    let lower = line.to_ascii_lowercase();
+/// The number that follows `key` in a console line, for the live numbers. `lower`: the line in lower case, which the
+/// reader has already. The number must follow the key at once: "fps=n/a (target 60)" gave 60, and a letter outside
+/// ASCII before the number could end the reading of the kit's output, so the run lost its result.
+fn parse_metric_after(lower: &str, key: &str) -> Option<String> {
     let pos = lower.find(key)?;
-    let after = line[pos + key.len()..].trim_start();
-    let mut value = String::new();
-    for ch in after.chars() {
-        if ch.is_ascii_digit() || ch == '.' {
-            value.push(ch);
-        } else if !value.is_empty() {
-            break;
-        }
-    }
-    if value.is_empty() { return None; }
-    let tail = after[value.len()..].trim_start().to_ascii_lowercase();
-    if tail.starts_with("mb") {
+    let after = lower[pos + key.len()..].trim_start();
+    let end = after.find(|ch: char| !(ch.is_ascii_digit() || ch == '.')).unwrap_or(after.len());
+    let value = &after[..end];
+    if !value.contains(|ch: char| ch.is_ascii_digit()) { return None; }
+    if after[end..].trim_start().starts_with("mb") {
         Some(format!("{} MB", value))
     } else {
-        Some(value)
+        Some(value.to_string())
     }
 }
 
@@ -5690,6 +6103,18 @@ fn record_failed_kit_run(project: &mut Value, slug: &str, reason: &str, folder: 
     }
 }
 
+/// The folder a kit run wrote its results and logs to: the one its command sent the kit to in BENCH_RESULTS_DIR,
+/// or the kit's own. A failed run that had used the other folder was listed with the kit's own, which it could not
+/// write to and where nothing of it is.
+fn kit_results_dir(command: &tokio::process::Command, kit_root: &Path) -> PathBuf {
+    command.as_std().get_envs()
+        .find(|(name, _)| *name == "BENCH_RESULTS_DIR")
+        .and_then(|(_, sent)| sent)
+        .filter(|sent| !sent.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| kit_root.join("results"))
+}
+
 /// Copies what the Live Console shows into the record, for other windows and programs.
 fn note_progress(record: &RunRecord, status: &Mutex<Value>) {
     let live = status.lock().map(|live| live.clone()).unwrap_or(Value::Null);
@@ -5700,10 +6125,72 @@ fn note_progress(record: &RunRecord, status: &Mutex<Value>) {
     record.save();
 }
 
+/// The text of one line of a child's output, without its line end. Windows PowerShell writes a redirected
+/// console in the OEM code page, so a line with a letter outside ASCII is often not UTF-8: it is read
+/// in that code page then, and as a last resort with the bad bytes replaced.
+fn decode_child_line(bytes: &[u8]) -> String {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => oem_text(bytes).unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned()),
+    }
+}
+
+#[cfg(windows)]
+fn oem_text(bytes: &[u8]) -> Option<String> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MultiByteToWideChar(code_page: u32, flags: u32, text: *const u8, text_len: i32, wide: *mut u16, wide_len: i32) -> i32;
+    }
+    const CP_OEMCP: u32 = 1;
+    let len = i32::try_from(bytes.len()).ok().filter(|len| *len > 0)?;
+    // No code page gives more UTF-16 units than it takes bytes.
+    let mut wide = vec![0u16; bytes.len()];
+    // SAFETY: both buffers are `len` long, and the call writes no more than `len` units.
+    let written = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), len) };
+    usize::try_from(written).ok().filter(|written| *written > 0).map(|written| String::from_utf16_lossy(&wide[..written]))
+}
+
+#[cfg(not(windows))]
+fn oem_text(_bytes: &[u8]) -> Option<String> {
+    None
+}
+
+/// The next line of a child's output, or `None` at its end. A line that is not UTF-8 does not end the
+/// reading: `Lines::next_line` fails on one, and everything the child says after it would be lost.
+async fn next_child_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R, line: &mut Vec<u8>) -> Option<String> {
+    use tokio::io::AsyncBufReadExt;
+    line.clear();
+    match reader.read_until(b'\n', line).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(decode_child_line(line)),
+    }
+}
+
+/// How long the readers of a child's output get to come to its end once the child is gone.
+const READERS_GRACE: Duration = Duration::from_secs(10);
+
+/// Waits for the tasks that read a child's output, but not for ever. The output ends when the last program that
+/// holds it is gone, and that can be one the child started and left behind: a game that outlived the kit, a helper
+/// of the compiler or of Wine. The readers waited for it, and the run or the build never ended in Meridian.
+/// False when a reader was given up.
+async fn join_readers(tasks: Vec<tokio::task::JoinHandle<()>>, grace: Duration) -> bool {
+    let until = tokio::time::Instant::now() + grace;
+    let mut all_ended = true;
+    for mut task in tasks {
+        if tokio::time::timeout_at(until, &mut task).await.is_err() {
+            task.abort();
+            all_ended = false;
+        }
+    }
+    all_ended
+}
+
 async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prepared: &PreparedRun, record: &RunRecord) -> FinishedRun {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let zip_marker = Arc::new(Mutex::new(None::<String>));
+    let zip_marker = Arc::new(Mutex::new(Vec::<String>::new()));
     let cancel_marker = Arc::new(Mutex::new(None::<String>));
     let elevated_handoff = Arc::new(Mutex::new(None::<String>));
     let kit_reason = Arc::new(Mutex::new(None::<String>));
@@ -5718,9 +6205,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         let handoff2 = elevated_handoff.clone();
         let reason2 = kit_reason.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(stdout), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 sink2.send("run:log", json!({"stream":"stdout","line":line}));
                 let lower_line = line.to_ascii_lowercase();
                 if lower_line.contains("elevated window opened") && lower_line.contains("this one ends") {
@@ -5732,7 +6218,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 }
                 if let Some(value) = line.strip_prefix("FAIRBENCH_ZIP=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
-                    if !path.is_empty() { if let Ok(mut g) = zip2.lock() { *g = Some(path); } }
+                    // One ZIP per console: every one is kept, the last one last.
+                    if !path.is_empty() { if let Ok(mut g) = zip2.lock() { g.retain(|named| *named != path); g.push(path); } }
                     sink2.send("run:status", json!({"event": line}));
                 } else if let Some(value) = line.strip_prefix("FAIRBENCH_CANCELLED=") {
                     let path = value.trim().trim_matches('"').trim_matches('\'').to_string();
@@ -5741,11 +6228,11 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                 }
                 let mut telemetry = serde_json::Map::new();
                 standard_bench_event(&line, &status2, &mut telemetry);
-                if let Some(fps) = parse_metric_after(&line, "fps=") {
+                if let Some(fps) = parse_metric_after(&lower_line, "fps=") {
                     update_job_metric(&status2, "fps", &fps);
                     telemetry.insert("fps".to_string(), json!(fps));
                 }
-                if let Some(vram) = parse_metric_after(&line, "vram=") {
+                if let Some(vram) = parse_metric_after(&lower_line, "vram=") {
                     update_job_metric(&status2, "vram", &vram);
                     telemetry.insert("vram".to_string(), json!(vram));
                 }
@@ -5758,9 +6245,8 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     if let Some(stderr) = stderr {
         let sink3 = sink.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(stderr), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 sink3.send("run:log", json!({"stream":"stderr","line":line}));
             }
         }));
@@ -5792,6 +6278,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
         prepared.guard_roots.iter().map(|root| folder_bytes(root)).sum()
     } else { 0 };
     let guard_started = Instant::now();
+    let mut guard_walks = GuardWalks::new(&prepared.guard_roots, prepared.disk_guard_gb);
     let mut guard_tick = tokio::time::interval(RUN_GUARD_INTERVAL);
     guard_tick.tick().await;
     let mut record_tick = tokio::time::interval(Duration::from_secs(1));
@@ -5820,7 +6307,13 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
             }
             _ = guard_tick.tick() => {
                 if guard_enabled {
-                    if let Some(reason) = check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB) {
+                    // The free space is asked every time; the folders are measured when it has fallen.
+                    let stop = if guard_walks.due(GuardWalks::free_now(&prepared.guard_roots), Instant::now()) {
+                        check_disk_guard(&prepared.guard_roots, guard_baseline, prepared.disk_guard_gb, RUN_MIN_FREE_GB)
+                    } else {
+                        nearly_full_drive(&prepared.guard_roots, RUN_MIN_FREE_GB)
+                    };
+                    if let Some(reason) = stop {
                         guard_reason = Some(reason.clone());
                         sink.send("run:log", json!({"stream":"stderr","line": format!("Disk guard: {}", reason)}));
                         sink.send("run:status", json!({"event": "DISK_GUARD", "line": reason}));
@@ -5847,14 +6340,19 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     if guard_reason.is_none() {
         guard_reason = memguard_reason.lock().ok().and_then(|g| g.clone());
     }
-    reset_kit_permissions(&prepared.reset_paths);
-    for task in tasks { let _ = task.await; }
-    let zip = zip_marker.lock().ok().and_then(|g| g.clone());
+    // PowerShell works for seconds here: not on one of the threads that the readers and the page's commands run on.
+    let reset_paths = prepared.reset_paths.clone();
+    let _ = tokio::task::spawn_blocking(move || reset_kit_permissions(&reset_paths)).await;
+    if !join_readers(tasks, READERS_GRACE).await {
+        sink.send("run:log", json!({"stream":"stderr","line": "A program that the kit started is still open and holds the kit's output. Meridian reads no more of it."}));
+    }
+    let mut earlier_zips = zip_marker.lock().map(|g| g.clone()).unwrap_or_default();
+    let zip = earlier_zips.pop();
     let cancel = cancel_marker.lock().ok().and_then(|g| g.clone());
     let handoff = elevated_handoff.lock().ok().and_then(|g| g.clone());
     let _ = prepared;
     let kit_reason = kit_reason.lock().ok().and_then(|g| g.clone());
-    FinishedRun { exit_code, zip_marker: zip, cancel_marker: cancel, guard_reason, elevated_handoff: handoff, kit_reason }
+    FinishedRun { exit_code, zip_marker: zip, earlier_zips, cancel_marker: cancel, guard_reason, elevated_handoff: handoff, kit_reason }
 }
 
 /// True when the kit runs its own memory watchdog during a bench.
@@ -5880,10 +6378,21 @@ fn kit_builds_dir(project: &Value, kit_root: &Path) -> PathBuf {
     kit_root.ancestors().last().unwrap_or(kit_root).join("activity-bench-work")
 }
 
+/// What a config.ps1 with a letter outside ASCII starts with. See `marked_kit_config`.
+const BYTE_ORDER_MARK: char = '\u{feff}';
+
+/// A config.ps1 as it is saved: with a byte order mark when it has a letter outside ASCII, as the kit's Setup
+/// saves it. Windows PowerShell reads a script without the mark in the code page of the PC, so a game path
+/// with such a letter would come back as other letters, and the bench would not find the game.
+fn marked_kit_config(text: &str) -> String {
+    let text = text.trim_start_matches(BYTE_ORDER_MARK);
+    if text.is_ascii() { text.to_string() } else { format!("{BYTE_ORDER_MARK}{text}") }
+}
+
 /// The non-empty value of a `$Name = '...'` line in the kit's config.ps1.
 fn kit_config_value(config: &str, name: &str) -> Option<String> {
     let prefix = format!("${} = '", name);
-    config.lines()
+    config.trim_start_matches(BYTE_ORDER_MARK).lines()
         .find_map(|line| line.strip_prefix(prefix.as_str())?.trim_end().strip_suffix('\''))
         .map(|value| value.replace("''", "'"))
         .filter(|value| !value.trim().is_empty())
@@ -5892,7 +6401,7 @@ fn kit_config_value(config: &str, name: &str) -> Option<String> {
 /// The bundled config.ps1 with the values Setup saved in the installed one (game path, work
 /// folder), so a kit sync does not forget them.
 fn merge_kit_config(bundled: &str, installed: &str) -> String {
-    let mut merged = bundled.to_string();
+    let mut merged = bundled.trim_start_matches(BYTE_ORDER_MARK).to_string();
     for name in ["GameExe", "BuildsDir"] {
         let empty = format!("${} = ''", name);
         let at = if merged.starts_with(&empty) { Some(0) } else { merged.find(&format!("\n{}", empty)).map(|i| i + 1) };
@@ -6022,8 +6531,8 @@ fn append_hw_meta(zip_path: &Path) -> Result<bool, String> {
 
 /// Last step for a valid results ZIP: add hw-meta.json, then write `<stem>.ready` and
 /// `<zip>.sha256` with the gate verdict. The hash is taken after the append so it covers
-/// the final ZIP. Returns Live Console lines; nothing here fails the run.
-fn finalize_result_zip(zip_path: &Path) -> Vec<String> {
+/// the final ZIP. Returns Live Console lines, and what the ZIP says about the run; nothing here fails the run.
+fn finalize_result_zip(zip_path: &Path) -> (Vec<String>, Option<Value>) {
     let mut notes = Vec::new();
     match append_hw_meta(zip_path) {
         Ok(true) => notes.push("Hardware metadata added to the results ZIP (hw-meta.json).".to_string()),
@@ -6055,27 +6564,27 @@ fn finalize_result_zip(zip_path: &Path) -> Vec<String> {
         }
         Err(err) => notes.push(format!("Could not write the ready marker: {}", err)),
     }
-    notes
+    (notes, data.map(|data| kit_run_result(zip_path, data)))
 }
 
 /// The result and the gate receipt of a kit run, for its record. The kit writes over the ZIP the next time it runs
 /// this build, so the ZIP cannot answer for this run later.
-fn kit_run_result(zip: &Path) -> Option<Value> {
-    let data = read_result_zip(zip)?;
+fn kit_run_result(zip: &Path, data: ResultZip) -> Value {
     let row = result_run_entry("", zip, &data, &json!([]));
     let receipt = data.gate.as_object().is_some_and(|gate| !gate.is_empty());
-    Some(json!({
+    json!({
         "result": {
             "outcome": row["outcome"], "status": row["status"], "gate": row["gateOverall"], "console_values_held": row["consoleValuesHeld"],
             "fps": row["avgFps"], "low_1pct_fps": row["low1Fps"], "low_01pct_fps": row["low01Fps"],
             "zip": zip.file_name().map(|name| name.to_string_lossy()), "has_parity_report": receipt,
         },
         "gate_receipt": if receipt { data.gate } else { Value::Null },
-    }))
+    })
 }
 
-/// Takes the results ZIP of a run into the project and its result into the record. False when there is no usable ZIP.
-async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRecord, raw_path: String) -> bool {
+/// Takes the results ZIP of a run in `kit_root` into its project and its result into the record. False when there is no
+/// usable ZIP.
+async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRecord, kit_root: &Path, raw_path: String) -> bool {
     record.set(json!({"phase": "saving"}));
     record.save();
     let mut final_path = PathBuf::from(raw_path.trim());
@@ -6101,15 +6610,16 @@ async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRe
     }
     if valid {
         let finalize_path = final_path.clone();
-        let notes = tokio::task::spawn_blocking(move || finalize_result_zip(&finalize_path)).await.unwrap_or_default();
+        let (notes, result) = tokio::task::spawn_blocking(move || finalize_result_zip(&finalize_path)).await.unwrap_or_default();
         for line in notes {
             sink.send("run:log", json!({"stream":"stdout","line": line}));
         }
         let absolute = fs::canonicalize(&final_path).unwrap_or(final_path);
-        if let Some(result) = kit_run_result(&absolute) { record.set(result); }
+        if let Some(result) = result { record.set(result); }
         let path_str = absolute.to_string_lossy().to_string();
+        let _change = changing_state();
         let mut st = read_state();
-        let idx = active_index(&st);
+        let idx = run_project_index(&st, kit_root);
         if !st["projects"][idx].get("imports").map(|v| v.is_array()).unwrap_or(false) {
             st["projects"][idx]["imports"] = json!([]);
         }
@@ -6134,12 +6644,32 @@ async fn process_zip_marker(sink: &dyn flight_backend::EventSink, record: &RunRe
     }
 }
 
+/// Takes every results ZIP of a run in. `last` is taken in last, so the record keeps its result. False when one
+/// of them is not usable.
+async fn process_zip_markers(sink: &dyn flight_backend::EventSink, record: &RunRecord, kit_root: &Path, earlier: Vec<String>, last: String) -> bool {
+    let mut all = true;
+    for marker in earlier {
+        all &= process_zip_marker(sink, record, kit_root, marker).await;
+    }
+    process_zip_marker(sink, record, kit_root, last).await && all
+}
+
+/// How a kit run ended, for a caller with a queue of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RunEnd {
+    /// It is complete and left a results ZIP.
+    Complete,
+    Failed,
+    /// An Abort, the disk or memory guard, or a run that goes on in an elevated window: nothing else may start now.
+    EndsQueue,
+}
+
 /// Runs a prepared build to its end, then the rest of the queue in `queue_mode`. `first_record`: the record of the first
-/// run when the caller has made it. True when the last run is complete and left a results ZIP.
-async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> bool {
+/// run when the caller has made it. Returns how the last run ended.
+async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, first_prepared: PreparedRun, queue_mode: bool, mut first_record: Option<RunRecord>) -> RunEnd {
     let mut child = first_child;
     let mut prepared = first_prepared;
-    let mut complete;
+    let mut end;
     loop {
         let record = first_record.take()
             .unwrap_or_else(|| begin_record("kit", &prepared.target_slug, &prepared.name, prepared.console));
@@ -6148,10 +6678,12 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         let mut aborted = ctx.abort_flag.lock().ok().map(|g| *g).unwrap_or(false);
         let mut guard_reason = finished.guard_reason.clone();
         let mut elevated_handoff = finished.elevated_handoff.clone();
+        let kit_root = prepared.guard_stop_root.clone();
+        let mut results_dir = kit_results_dir(&prepared.command, &kit_root);
         let mut had_zip = finished.zip_marker.is_some();
         let mut zip_ok = true;
         if let Some(marker) = finished.zip_marker.take() {
-            zip_ok = process_zip_marker(&*ctx.sink, &record, marker).await;
+            zip_ok = process_zip_markers(&*ctx.sink, &record, &kit_root, std::mem::take(&mut finished.earlier_zips), marker).await;
         }
         let mut had_cancel = finished.cancel_marker.is_some();
         if let Some(marker) = finished.cancel_marker.take() {
@@ -6163,14 +6695,18 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         // Heap retry: when the first attempt failed without a heap profile
         // configured, re-run it once with a forced 2048 MB profile.
         let mut heap_retried = false;
+        // An Abort that came while the ZIP was taken in found no process to end: only the flag knows of it.
+        let stop_asked = || ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false) || record.cancel_requested();
+        aborted = aborted || stop_asked();
         if heap_retry_eligible(
             finished.exit_code, prepared.configured_heap_mb,
-            aborted, had_cancel, guard_reason.as_deref(), elevated_handoff.as_deref(), false,
-            nvidia_gpu_detected(),
+            aborted, had_cancel, guard_reason.as_deref(), elevated_handoff.as_deref(),
+            finished.kit_reason.as_deref(), false, nvidia_gpu_detected(),
         ) {
             heap_retried = true;
             let initial_exit_code = finished.exit_code;
-            let slug = prepared.item_id.clone().unwrap_or_else(|| prepared.target_slug.clone());
+            // Without the window the build is looked up by its slug only, see `kit_item`.
+            let slug = prepared.item_id.clone().filter(|_| ctx.app.is_some()).unwrap_or_else(|| prepared.target_slug.clone());
             ctx.sink.send("run:log", json!({"stream":"stderr","line": format!(
                 "Build run failed (exit {}); retrying once with a 2048 MB NVIDIA shader heap (initial -NvidiaHeapMb 0).",
                 initial_exit_code
@@ -6193,8 +6729,13 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     for note in retry_prepared.pre_run_notes.iter() {
                         ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
-                    match retry_prepared.command.spawn() {
-                        Ok(mut retry_child) => {
+                    // Asked once more: getting the second try ready takes its time too.
+                    match (!stop_asked()).then(|| retry_prepared.command.spawn()) {
+                        None => {
+                            aborted = true;
+                            ctx.sink.send("run:log", json!({"stream":"stderr","line": "Abort: the 2048 MB heap retry is not started."}));
+                        }
+                        Some(Ok(mut retry_child)) => {
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = retry_child.id(); }
                             // What a ZIP of the first try said is not about this one.
                             record.set(json!({"result": null, "gate_receipt": null}));
@@ -6202,12 +6743,13 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             aborted = ctx.abort_flag.lock().map(|flag| *flag).unwrap_or(false);
                             if let Ok(mut guard) = ctx.job_pid.lock() { *guard = None; }
                             let retry_zip_ok = match retry_finished.zip_marker.clone() {
-                                Some(marker) => process_zip_marker(&*ctx.sink, &record, marker).await,
+                                Some(marker) => process_zip_markers(&*ctx.sink, &record, &kit_root, retry_finished.earlier_zips.clone(), marker).await,
                                 None => true,
                             };
                             let zip_path = retry_finished.zip_marker.as_ref()
                                 .and_then(|marker| fs::canonicalize(marker).ok());
-                            record_heap_retry_metadata(zip_path.as_deref(), initial_exit_code);
+                            record_heap_retry_metadata(&kit_root, zip_path.as_deref(), initial_exit_code);
+                            results_dir = kit_results_dir(&retry_prepared.command, &retry_prepared.guard_stop_root);
                             ctx.sink.send("run:log", json!({
                                 "stream": if retry_finished.exit_code == 0 && retry_zip_ok { "stdout" } else { "stderr" },
                                 "line": format!("2048 MB heap retry for {} finished with exit {}.",
@@ -6227,17 +6769,17 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                             had_cancel = had_cancel || finished.cancel_marker.is_some();
                             zip_ok = retry_zip_ok;
                         }
-                        Err(err) => {
+                        Some(Err(err)) => {
                             let line = format!("Could not start the 2048 MB heap retry: {}", err);
                             ctx.sink.send("run:log", json!({"stream":"stderr","line": line}));
-                            record_heap_retry_metadata(None, initial_exit_code);
+                            record_heap_retry_metadata(&kit_root, None, initial_exit_code);
                         }
                     }
                 }
                 Err(err) => {
                     let line = format!("Could not prepare the 2048 MB heap retry: {}", err);
                     ctx.sink.send("run:log", json!({"stream":"stderr","line": line}));
-                    record_heap_retry_metadata(None, initial_exit_code);
+                    record_heap_retry_metadata(&kit_root, None, initial_exit_code);
                 }
             }
         }
@@ -6256,7 +6798,9 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             "error"
         };
         let kit_reason = finished.kit_reason.clone();
-        complete = final_status == "completed" && had_zip;
+        end = if final_status == "completed" && had_zip { RunEnd::Complete }
+            else if aborted || guard_reason.is_some() || handoff_waiting { RunEnd::EndsQueue }
+            else { RunEnd::Failed };
         match final_status {
             "completed" if !had_zip => record.finish(final_status, "The kit ended without a results ZIP."),
             "completed" | "cancelled" => record.finish(final_status, ""),
@@ -6266,10 +6810,11 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
         if final_status == "error" && !had_zip {
             let reason = guard_reason.clone().or_else(|| kit_reason.clone())
                 .unwrap_or_else(|| format!("The run failed with exit {}. The Live Console and the log folder show more.", finished.exit_code));
+            let _change = changing_state();
             let mut st = read_state();
-            let idx = active_index(&st);
+            let idx = run_project_index(&st, &kit_root);
             record_failed_kit_run(&mut st["projects"][idx], &prepared.target_slug, &reason,
-                &prepared.guard_stop_root.join("results"), &memguard::utc_now_rfc3339());
+                &results_dir, &memguard::utc_now_rfc3339());
             let _ = write_state(&st);
         }
         if let Some(id) = prepared.item_id.as_deref() {
@@ -6307,7 +6852,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
             }
         }
         ctx.sink.send("run:status", finished_event);
-        if !queue_mode || aborted || guard_reason.is_some() || handoff_waiting {
+        if !queue_mode || end == RunEnd::EndsQueue {
             break;
         }
         let still_queue = ctx.queue_running.lock().ok().map(|g| *g).unwrap_or(false);
@@ -6332,7 +6877,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                 match freecam_run::start_selected_flight(app.clone(), &*state, next_item, true, benchmark_console(project)).await {
                     Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
                         // The flight continues the queue when it ends.
-                        return complete;
+                        return end;
                     }
                     Ok(started) => {
                         let message = started.get("message").and_then(|v| v.as_str()).unwrap_or("Freecam could not start.").to_string();
@@ -6350,17 +6895,17 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
                     if let Some(refresh) = stale_setup(&next_prepared, None, true) {
                         let state = app.state::<AppState>();
                         // The queue goes on from the run this Build starts.
-                        if start_setup_refresh(app, &state, &next_prepared, refresh).await.is_some() { return complete; }
+                        if start_setup_refresh(app, &state, &next_prepared, refresh).await.is_some() { return end; }
                     }
                     for note in next_prepared.pre_run_notes.iter() {
                         ctx.sink.send("run:log", json!({"stream":"stderr","line": note.clone()}));
                     }
-                    let spawned = spawn_run_under_lock(&ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
+                    let spawned = spawn_run_under_lock(&ctx.abort_flag, &ctx.build_active, &ctx.job_pid, &mut next_prepared.command);
                     match spawned {
                         Ok(next_child) => { next = Some((next_child, next_prepared)); break; }
                         Err(message) => {
                             if let Some(id) = next_prepared.item_id.as_deref() {
-                                set_queue_status(Some(id), "error", &message);
+                                set_queue_status(Some(id), not_started_status(&message), &message);
                             }
                             ctx.sink.send("run:log", json!({"stream":"stderr","line": message}));
                         }
@@ -6388,7 +6933,7 @@ async fn run_task_loop(ctx: RunContext, first_child: tokio::process::Child, firs
     if queue_mode {
         if let Ok(mut q) = ctx.queue_running.lock() { *q = false; }
     }
-    complete
+    end
 }
 
 /// Removes the STOP file an earlier run left in the kit, such as the one the disk guard writes: with it the kit
@@ -6421,18 +6966,36 @@ fn may_start(job_pid: Option<u32>, build_active: bool) -> Result<(), &'static st
     }
 }
 
-/// Spawns a kit run while holding `build_active` through the check, spawn and pid store.
-fn spawn_run_under_lock(build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
+/// The message of a run or a Build that an Abort ended before it started.
+const CANCELLED: &str = "Cancelled.";
+
+/// Starts a program and notes it in `place`, where Abort looks for it. None after an Abort. An Abort sets its flag
+/// before it looks: with the place held it is either seen here, or it finds the program.
+fn spawn_unless_aborted(abort_flag: &Mutex<bool>, place: &Mutex<Option<u32>>, command: &mut tokio::process::Command) -> std::io::Result<Option<tokio::process::Child>> {
+    let mut place = place.lock().unwrap_or_else(|broken| broken.into_inner());
+    if abort_flag.lock().map(|flag| *flag).unwrap_or(false) { return Ok(None); }
+    let child = command.spawn()?;
+    *place = child.id();
+    Ok(Some(child))
+}
+
+/// Spawns a kit run while holding `build_active` through the check, spawn and pid store. `CANCELLED` after an Abort:
+/// getting a run ready takes seconds, and an Abort on the way finds no program that it could end.
+fn spawn_run_under_lock(abort_flag: &Mutex<bool>, build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
     let active = build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
     let running = job_pid.lock().ok().and_then(|pid| *pid);
     may_start(running, *active).map_err(|message| message.to_string())?;
-    let child = command.spawn().map_err(|err| format!("Failed to start run: {}", err))?;
-    if let Ok(mut guard) = job_pid.lock() { *guard = child.id(); }
-    Ok(child)
+    spawn_unless_aborted(abort_flag, job_pid, command).map_err(|err| format!("Failed to start run: {}", err))?
+        .ok_or_else(|| CANCELLED.to_string())
+}
+
+/// What the queue says of an item that did not start.
+fn not_started_status(message: &str) -> &'static str {
+    if message == CANCELLED { "cancelled" } else { "error" }
 }
 
 async fn spawn_run(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool) -> Result<Value, String> {
-    spawn_run_inner(app, state, slug, queue_mode, true).await
+    spawn_run_inner(app, state, slug, queue_mode, true, true).await
 }
 
 /// Starts the run once Build has refreshed a stale setup. Boxed so the run and build
@@ -6441,7 +7004,7 @@ fn spawn_run_after_build(app: AppHandle, slug: Option<String>, queue_mode: bool)
     -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         let state = app.state::<AppState>();
-        let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false).await;
+        let _ = spawn_run_inner(app.clone(), &state, slug, queue_mode, false, false).await;
     })
 }
 
@@ -6460,7 +7023,7 @@ fn spawn_run_queue_after_flight(app: AppHandle)
             };
             let Ok(item) = next else { break };
             if !tried.insert(item.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string()) { break; }
-            let started = spawn_run_inner(app.clone(), &state, None, true, true).await;
+            let started = spawn_run_inner(app.clone(), &state, None, true, true, false).await;
             if started.is_ok_and(|answer| answer.get("ok").and_then(|v| v.as_bool()) == Some(true)) { return; }
         }
         if let Ok(mut q) = state.queue_running.lock() { *q = false; };
@@ -6480,15 +7043,19 @@ async fn start_setup_refresh(app: &AppHandle, state: &State<'_, AppState>, prepa
         if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
         return Some(json!({"ok": true, "message": format!("Updating the setup of {} first; the run starts after it.", prepared.name)}));
     }
-    let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
-        "Could not update the setup ({}). Running with the setup it has.",
-        result.get("message").and_then(|v| v.as_str()).unwrap_or("Build did not start"))}));
+    // After an Abort the caller does not start the run either.
+    let message = result.get("message").and_then(|v| v.as_str()).unwrap_or("Build did not start");
+    if message != CANCELLED {
+        let _ = app.emit("run:log", json!({"stream":"stderr","line": format!(
+            "Could not update the setup ({}). Running with the setup it has.", message)}));
+    }
     None
 }
 
 /// `refresh_setup`: see `start_setup_refresh`. False for the run that follows such a Build, so a
-/// build never refreshes twice.
-async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool) -> Result<Value, String> {
+/// build never refreshes twice. `by_user`: false for a run that goes on from a Build or a flight. An Abort of that
+/// is meant for this run too, so only a run that the user starts forgets the Abort of before.
+async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Option<String>, queue_mode: bool, refresh_setup: bool, by_user: bool) -> Result<Value, String> {
     let early_pid = state.job_pid.lock().ok().and_then(|pid| *pid);
     let early_active = state.build_active.lock().map(|active| *active).unwrap_or(false);
     if let Err(message) = may_start(early_pid, early_active) {
@@ -6502,6 +7069,7 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
             return Ok(json!({"ok": false, "message": message}));
         }
     };
+    if by_user { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let st = read_state();
     let selected = {
         let project = active_project(&st);
@@ -6518,7 +7086,6 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     };
     if kit == "freecam" {
         if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
-        if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
         let console = benchmark_console(active_project(&st));
         match freecam_run::start_selected_flight(app.clone(), &*state, item, queue_mode, console).await {
             Ok(started) if started.get("ok").and_then(|v| v.as_bool()) == Some(true) => {
@@ -6555,7 +7122,6 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
         return Ok(json!({"ok": false, "message": problem}));
     }
     if let Ok(mut q) = state.queue_running.lock() { *q = queue_mode; }
-    if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; }
     let mut prepared = match prepare_run_for(slug.clone(), queue_mode) {
         Ok(prepared) => prepared,
         Err(message) => {
@@ -6583,11 +7149,11 @@ async fn spawn_run_inner(app: AppHandle, state: &State<'_, AppState>, slug: Opti
     for note in prepared.pre_run_notes.iter() {
         let _ = app.emit("run:log", json!({"stream":"stderr","line": note.clone()}));
     }
-    let child = match spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command) {
+    let child = match spawn_run_under_lock(&state.abort_flag, &state.build_active, &state.job_pid, &mut prepared.command) {
         Ok(child) => child,
         Err(message) => {
             if let Some(id) = prepared.item_id.as_deref() {
-                set_queue_status(Some(id), "error", &message);
+                set_queue_status(Some(id), not_started_status(&message), &message);
             }
             if queue_mode { if let Ok(mut q) = state.queue_running.lock() { *q = false; } }
             let _ = app.emit("run:log", json!({"stream":"stderr","line": message}));
@@ -6638,6 +7204,7 @@ fn set_benchmark_console(state: State<'_, AppState>, console: String) -> Result<
         || *state.build_active.lock().map_err(|_| "Build unavailable")? {
         return Err("Wait for the current build or queue to finish.".into());
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["benchmark_console"] = if console.is_empty() {
@@ -6672,41 +7239,43 @@ fn check_queue_storage(project: &Value, unbuilt_count: usize) -> Result<(), Stri
     Ok(())
 }
 
+/// The builds of the items that will run and that can be built but are not, each once and in the order of the queue.
+fn unbuilt_queue_slugs(project: &Value) -> Vec<String> {
+    let mut slugs: Vec<String> = Vec::new();
+    for item in project["run_queue"].as_array().into_iter().flatten() {
+        let slug = item["slug"].as_str().unwrap_or("").trim();
+        if item["paused"] == true || slug.is_empty() || slugs.iter().any(|known| known.eq_ignore_ascii_case(slug)) { continue; }
+        // The Queue button of an installed build writes no address into the item.
+        if resolve_executable_path(project, item, slug).is_empty() && !build_source_for(project, item, slug).trim().is_empty() {
+            slugs.push(slug.to_string());
+        }
+    }
+    slugs
+}
+
 #[tauri::command]
 async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    // Reset every unpaused item to queued so the sequential runner processes the whole queue.
-    let mut st = read_state();
-    let idx = active_index(&st);
-    let mut unbuilt_slugs: Vec<String> = Vec::new();
-    {
-        let project = &mut st["projects"][idx];
-        if let Some(queue) = project["run_queue"].as_array_mut() {
-            for item in queue.iter_mut() {
-                let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-                if !paused {
-                    item["status"] = json!("queued");
-                    item["last_result"] = json!("");
-                }
-            }
-        }
-        if let Some(queue) = project["run_queue"].as_array() {
-            for item in queue {
-                let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
-                let slug = item.get("slug").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let source = item.get("source").and_then(|v| v.as_str()).unwrap_or("").trim();
-                if !paused && !slug.is_empty() && !source.is_empty() && resolve_executable_path(project, item, slug).is_empty() {
-                    if !unbuilt_slugs.iter().any(|s| s.eq_ignore_ascii_case(slug)) {
-                        unbuilt_slugs.push(slug.to_string());
-                    }
-                }
-            }
-        }
-        if let Err(msg) = check_queue_storage(project, unbuilt_slugs.len()) {
+    // First the question whether it may start: the items of a queue that runs keep what they have done.
+    let running = state.job_pid.lock().ok().and_then(|pid| *pid);
+    let active = state.build_active.lock().map(|active| *active).unwrap_or(false);
+    let queued = state.queue_running.lock().map(|queue| *queue).unwrap_or(false);
+    if let Err(message) = queue_may_start(running, active, queued) {
+        return Ok(json!({"ok": false, "message": message}));
+    }
+    let unbuilt_slugs = {
+        // Reset every unpaused item to queued so the sequential runner processes the whole queue.
+        let _change = changing_state();
+        let mut st = read_state();
+        let idx = active_index(&st);
+        let unbuilt_slugs = unbuilt_queue_slugs(&st["projects"][idx]);
+        if let Err(msg) = check_queue_storage(&st["projects"][idx], unbuilt_slugs.len()) {
             let _ = app.emit("run:log", json!({"stream":"stderr","line": format!("Queue blocked: {}", msg)}));
             return Ok(json!({"ok": false, "message": msg}));
         }
-    }
-    let _ = write_state(&st);
+        requeue_unpaused(&mut st["projects"][idx]);
+        let _ = write_state(&st);
+        unbuilt_slugs
+    };
     if !unbuilt_slugs.is_empty() {
         let count = unbuilt_slugs.len();
         let _ = app.emit("run:log", json!({"stream":"stdout","line": format!("Queue pre-build: storage check passed; building {} unbuilt item(s) first...", count)}));
@@ -6728,27 +7297,47 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
                     return;
                 }
                 let _ = app_bg.emit("run:log", json!({"stream":"stdout","line": format!("Queue pre-build ({}/{}): building {}...", i + 1, unbuilt_slugs.len(), slug)}));
-                let res = start_build(app_bg.clone(), &st_handle, slug.clone(), None).await;
+                // With `done` the Build leaves an Abort alone that came before it, and tells when it has ended.
+                let (done, finished) = tokio::sync::oneshot::channel();
+                let res = start_build_with_sink(Arc::new(app_bg.clone()), &st_handle, slug.clone(), None, Some(done)).await;
                 let started = res.as_ref().ok().and_then(|v| v.get("ok")).and_then(|v| v.as_bool()).unwrap_or(false);
                 if !started {
                     let detail = res.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from)).unwrap_or_else(|| "Build failed to start".into());
                     let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build: skipping {} ({})", slug, detail)}));
                     continue;
                 }
-                while st_handle.build_active.lock().map(|b| *b).unwrap_or(false) {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
+                let _ = finished.await;
             }
             if st_handle.abort_flag.lock().map(|a| *a).unwrap_or(false) {
                 if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
                 return;
             }
             let _ = app_bg.emit("run:log", json!({"stream":"stdout","line":"Queue pre-build finished; starting queued runs..."}));
-            let _ = spawn_run(app_bg.clone(), &st_handle, None, true).await;
+            // An item whose Build failed cannot start. It is marked and skipped, and the others run.
+            spawn_run_queue_after_flight(app_bg.clone()).await;
         });
         return Ok(json!({"ok": true, "message": format!("Building {} unbuilt queue item(s) first, then running queue...", count)}));
     }
     spawn_run(app, &state, None, true).await
+}
+
+/// Decides whether Run Queue may start from the top. A queue that runs has no job between two of its items.
+fn queue_may_start(job_pid: Option<u32>, build_active: bool, queue_running: bool) -> Result<(), &'static str> {
+    may_start(job_pid, build_active)?;
+    if queue_running { return Err("The queue is already running."); }
+    Ok(())
+}
+
+/// Puts every item that is not paused back to "queued", without its last result.
+fn requeue_unpaused(project: &mut Value) {
+    let Some(queue) = project["run_queue"].as_array_mut() else { return };
+    for item in queue.iter_mut() {
+        let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
+        if !paused {
+            item["status"] = json!("queued");
+            item["last_result"] = json!("");
+        }
+    }
 }
 
 /// Ends a process and everything it started.
@@ -6810,6 +7399,11 @@ async fn abort_active_run(state: State<'_, AppState>) -> Result<Value, String> {
     freecam_run::abort_flight(&state).await
 }
 
+/// Whether what runs is a flight of the freecam kit, from its live status. Its loop looks for an Abort once a second.
+fn flight_is_stopped_by_itself(status: &Value) -> bool {
+    status["running"] == true && matches!(status["state"].as_str(), Some("WARM-UP" | "FREECAM"))
+}
+
 #[tauri::command]
 fn get_live_status(state: State<'_, AppState>) -> Value {
     live_status(&state)
@@ -6821,6 +7415,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -6844,19 +7439,7 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
     }
     let exe_path = card.get("path").and_then(|v| v.as_str())
         .filter(|p| Path::new(p).is_file()).unwrap_or("").to_string();
-    let item = json!({
-        "id": next_id(),
-        "slug": slug,
-        "name": name,
-        "revision": revision,
-        "test_kit": kit,
-        "source": "",
-        "exe_path": exe_path,
-        "paused": false,
-        "status": "queued",
-        "last_result": "",
-        "nvidia_heap_mb": resolve_build_config(&project, &json!({}), &slug).nvidia_heap_mb,
-    });
+    let item = new_queue_item(&project, &slug, &name, &revision, &kit, "", &exe_path);
     if !st["projects"][idx].get("run_queue").map(|v| v.is_array()).unwrap_or(false) {
         st["projects"][idx]["run_queue"] = json!([]);
     }
@@ -6955,9 +7538,8 @@ async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child:
         let app_out = app.clone();
         let log_out = log.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(out), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 if let Ok(mut g) = log_out.lock() { g.push_str(&line); g.push('\n'); }
                 app_out.send("run:log", json!({"stream":"stdout","line":line}));
             }
@@ -6967,9 +7549,8 @@ async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child:
         let app_err = app.clone();
         let log_err = log.clone();
         tasks.push(tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, BufReader};
-            let mut reader = BufReader::new(err_out).lines();
-            while let Ok(Some(line)) = reader.next_line().await {
+            let (mut reader, mut bytes) = (tokio::io::BufReader::new(err_out), Vec::new());
+            while let Some(line) = next_child_line(&mut reader, &mut bytes).await {
                 if let Ok(mut g) = log_err.lock() { g.push_str(&line); g.push('\n'); }
                 app_err.send("run:log", json!({"stream":"stderr","line":line}));
             }
@@ -6977,8 +7558,10 @@ async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child:
     }
     let status = child.wait().await;
     let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-    for task in tasks { let _ = task.await; }
-    let text = log.lock().ok().map(|g| g.clone()).unwrap_or_default();
+    if !join_readers(tasks, READERS_GRACE).await {
+        app.send("run:log", json!({"stream":"stderr","line": "A program that the build started is still open and holds its output. Meridian reads no more of it."}));
+    }
+    let text = log.lock().ok().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default();
     (code, text)
 }
 
@@ -6997,16 +7580,15 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
     if slug.is_empty() {
         return Ok(json!({"ok": false, "message": "Select a build first."}));
     }
-    if let Ok(active) = state.build_active.lock() {
-        if *active { return Ok(json!({"ok": false, "message": "A build or a freecam flight is already running."})); }
-    }
-    if let Ok(pid) = state.job_pid.lock() {
-        if pid.is_some() { return Ok(json!({"ok": false, "message": "A benchmark run is active. Wait for it to finish before building."})); }
-    }
-    let lock = match run_record::lock_for_app() {
-        Ok(lock) => lock,
+    // Checked and taken in one step, as every other start does. The way from here to setup.ps1 is long, and a second
+    // Build that came in on it found nothing taken yet. `busy` gives the place back wherever this returns.
+    let (busy, lock) = match cache_clean::hold(state) {
+        Ok(held) => held,
         Err(message) => return Ok(json!({"ok": false, "message": message})),
     };
+    // Only a Build that the user starts forgets the Abort of before. The others belong to a run or a queue, and an
+    // Abort of that is meant for them too.
+    if completion.is_none() && refresh.is_none() { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
     let st = read_state();
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
@@ -7139,23 +7721,20 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         let cmd = setup_build_command(&script_path, &setup_cwd, &work_dir, &slug, &ref_text, &queue_path, None);
         (cmd, script_path, stage_cleanup, queue_path, setup_cwd, ref_text)
     };
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
+    let child = match spawn_unless_aborted(&state.abort_flag, &state.build_pid, &mut cmd) {
+        Ok(Some(child)) => child,
+        failed => {
             let _ = fs::remove_file(&script_path);
             if let Some(stage) = &stage_cleanup { let _ = fs::remove_dir_all(stage); }
-            return Ok(json!({"ok": false, "message": format!("Could not start build worker: {}", err)}));
+            let message = match failed { Err(err) => format!("Could not start build worker: {}", err), _ => CANCELLED.to_string() };
+            return Ok(json!({"ok": false, "message": message}));
         }
     };
-    if let Ok(mut active) = state.build_active.lock() { *active = true; }
-    if completion.is_none() { if let Ok(mut ab) = state.abort_flag.lock() { *ab = false; } }
-    let build_active = state.build_active.clone();
     let build_pid = state.build_pid.clone();
     let abort_flag = state.abort_flag.clone();
     let job_status = state.job_status.clone();
     let started_at = state.started_at.clone();
     let pid = child.id();
-    if let Ok(mut guard) = build_pid.lock() { *guard = pid; }
     if let Ok(mut started) = started_at.lock() { *started = Some(Instant::now()); }
     if let Ok(mut status) = job_status.lock() {
         *status = json!({
@@ -7194,11 +7773,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 app_task.send("run:log", json!({"stream":"stderr","line":note}));
                 let _ = fs::remove_file(&queue_path_task);
                 let mut again = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, variable);
-                match again.spawn() {
-                    Ok(child) => {
-                        if let Ok(mut guard) = build_pid.lock() { *guard = child.id(); }
-                        code = monitor_setup_child(app_task.clone(), child).await.0;
-                    }
+                match spawn_unless_aborted(&abort_flag, &build_pid, &mut again) {
+                    Ok(Some(child)) => code = monitor_setup_child(app_task.clone(), child).await.0,
+                    Ok(None) => {}
                     Err(err) => {
                         app_task.send("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
                     }
@@ -7266,7 +7843,7 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         }));
         if let Ok(mut status) = job_status.lock() { *status = json!({}); }
         if let Ok(mut started) = started_at.lock() { *started = None; }
-        if let Ok(mut active) = build_active.lock() { *active = false; }
+        drop(busy);
         if let Some(done) = completion {
             let _ = done.send(if ok { Ok(()) } else { Err(message.clone()) });
         }
@@ -7304,9 +7881,7 @@ fn export_results_png(path: Option<String>) -> Value {
         if !p.is_file() { continue; }
         let Ok(file) = fs::File::open(&p) else { continue; };
         let Ok(mut archive) = zip::ZipArchive::new(file) else { continue; };
-        let names: Vec<String> = (0..archive.len())
-            .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
-            .collect();
+        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
         for name in names {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some("results_screen.png") {
                 continue;
@@ -7372,6 +7947,7 @@ fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Valu
     if let Err(err) = fs::copy(&src, &dest) {
         return Ok(json!({"ok": false, "message": format!("Could not copy image: {}", err)}));
     }
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["background_image"] = json!(dest.to_string_lossy().to_string());
@@ -7390,6 +7966,7 @@ fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Valu
 
 #[tauri::command]
 fn clear_background_image(state: State<'_, AppState>) -> Result<Value, String> {
+    let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
     st["projects"][idx]["background_image"] = json!("");
@@ -7508,6 +8085,7 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
+            settle_interrupted_rows();
             let _ = seed_theme_files(&themes_dir());
             let themes = load_themes();
             if let Some(color) = startup_window_color(&read_state(), &themes) {
@@ -7689,7 +8267,7 @@ mod tests {
             ("build-info.json", json!({"name": "demo", "commit": "0123456789abcdef"}).to_string()),
         ]);
 
-        let notes = finalize_result_zip(&zip_path);
+        let (notes, _) = finalize_result_zip(&zip_path);
         assert!(notes.iter().any(|n| n.contains("hw-meta.json")), "{:?}", notes);
         assert!(notes.iter().any(|n| n.contains("gate HOLD")), "{:?}", notes);
         let data = read_result_zip(&zip_path).expect("zip still readable after append");
@@ -7905,6 +8483,104 @@ mod tests {
         assert_eq!(merge_kit_config(&bundled, "$GameExe = ''\r\n"), bundled);
     }
 
+    /// Setup saved config.ps1 as UTF-8 without a byte order mark, and Windows PowerShell reads such a script in the
+    /// code page of the PC. A game in a folder with a letter outside ASCII was "not found" by the bench although
+    /// Setup had just found it.
+    #[cfg(windows)]
+    #[test]
+    fn a_game_path_with_letters_outside_ascii_is_read_back_as_setup_saved_it() {
+        let tmp = TestDir::new("config-letters");
+        let kit = tmp.path().join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        let config = kit.join("config.ps1");
+        let setup = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/setup.ps1")).unwrap().replace("\r\n", "\n");
+        let start = setup.find("function Set-ConfigValue").unwrap();
+        let save = &setup[start..start + setup[start..].find("# Runs a program with its output in a log file").unwrap()];
+        fs::write(tmp.path().join("save.ps1"), format!("param($Kit, $Name, $Value)\nfunction Fail($m) {{ throw $m }}\n{save}\nSet-ConfigValue $Name $Value\n")).unwrap();
+        // The letters go out as numbers, so that the code page of the pipe does not count.
+        fs::write(tmp.path().join("read.ps1"),
+            "param($Kit)\n. (Join-Path $Kit 'config.ps1')\n(($GameExe + '|' + $BuildsDir).ToCharArray() | ForEach-Object { [int]$_ }) -join ' '\n").unwrap();
+        let powershell = |script: &str, args: &[&str]| {
+            let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                .arg(tmp.path().join(script)).arg(&kit).args(args).output().unwrap();
+            assert!(done.status.success(), "{script}: {}", String::from_utf8_lossy(&done.stderr));
+            String::from_utf8_lossy(&done.stdout).trim().to_string()
+        };
+        let read_back = || powershell("read.ps1", &[]).split(' ').map(|code| char::from_u32(code.parse().unwrap()).unwrap()).collect::<String>();
+        let marked = || fs::read(&config).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]);
+
+        fs::write(&config, "# kit\n$GameExe = ''\n$BuildsDir = ''\n").unwrap();
+        powershell("save.ps1", &["BuildsDir", "E:\\work"]);
+        assert_eq!(fs::read_to_string(&config).unwrap(), "# kit\n$GameExe = ''\n$BuildsDir = 'E:\\work'\n", "a file with ASCII only stays as it was");
+        // One letter that the code page of most PCs has, and some that it does not have.
+        let game = "D:\\Spiele\\J\u{f6}rg\\\u{438}\u{433}\u{440}\u{430}\\game.exe";
+        powershell("save.ps1", &["GameExe", game]);
+        assert!(marked());
+        assert_eq!(read_back(), format!("{game}|E:\\work"));
+        powershell("save.ps1", &["BuildsDir", "F:\\other"]);
+        assert_eq!(read_back(), format!("{game}|F:\\other"), "a second save reads the mark and keeps it");
+
+        // Meridian reads the same file, and its kit sync writes it again.
+        assert_eq!(kit_config_value(&fs::read_to_string(&config).unwrap(), "GameExe").as_deref(), Some(game));
+        assert!(game_path_problem("", &kit).is_some_and(|problem| problem.contains(game)));
+        let bundled = tmp.path().join("bundled.ps1");
+        fs::write(&bundled, "# a newer kit\n$GameExe = ''\n$BuildsDir = ''\n").unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert!(marked() && fs::read_to_string(&config).unwrap().contains("# a newer kit"));
+        assert_eq!(read_back(), format!("{game}|F:\\other"));
+        let synced = fs::read(&config).unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), synced, "a second sync changes nothing");
+        // What an older Setup saved without the mark gets it with the next sync.
+        fs::write(&config, format!("# a newer kit\n$GameExe = '{game}'\n$BuildsDir = ''\n")).unwrap();
+        sync_kit_config(&bundled, &config).unwrap();
+        assert!(marked());
+        assert_eq!(read_back(), format!("{game}|"));
+    }
+
+    /// "2 - Run bench.cmd" without administrator rights starts the bench elevated and shows its log. It waited only
+    /// for the completion marker of that run, so a run that was closed left the first window waiting for ever.
+    #[cfg(windows)]
+    #[test]
+    fn the_window_that_follows_an_elevated_bench_ends_when_that_bench_is_gone() {
+        let tmp = TestDir::new("elevated-gone");
+        let text = fs::read_to_string(repo_assets().join(KIT_DIR).join("Start-Bench.ps1")).unwrap().replace("\r\n", "\n");
+        let (from, to) = ("    $offset = 0L\n", "    exit $elevRc\n");
+        let start = text.find(from).unwrap();
+        let follow = &text[start..start + text[start..].find(to).unwrap() + to.len()];
+        // The stand-in for the elevated bench writes a line to the log, and then its marker or nothing.
+        let script = tmp.path().join("follow.ps1");
+        fs::write(&script, format!("param($Log, $Marker)\n$elevLog = $Log\n$donePath = $Log + '.done'\n\
+            $work = \"Add-Content -LiteralPath '$Log' -Value 'pass 1 of 2' -Encoding Unicode\"\n\
+            if ($Marker) {{ $work += \"; Set-Content -LiteralPath '$donePath' -Value $Marker -Encoding ascii\" }}\n\
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($work))\n\
+            $elevated = Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList '-NoProfile', '-EncodedCommand', $encoded\n{follow}")).unwrap();
+        let run = |marker: Option<&str>| {
+            let log = tmp.path().join(format!("elevated-{}.log", marker.unwrap_or("none")));
+            let mut child = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(&log).args(marker)
+                .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+            let begun = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if begun.elapsed() > Duration::from_secs(120) {
+                    let _ = child.kill();
+                    panic!("the window still waits for a bench that is gone");
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let done = child.wait_with_output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&done.stderr), "", "no PowerShell error dump");
+            (done.status.code(), String::from_utf8_lossy(&done.stdout).to_string())
+        };
+        let (code, shown) = run(Some("7"));
+        assert_eq!(code, Some(7), "the exit code of the bench: {shown}");
+        assert!(shown.contains("pass 1 of 2") && !shown.contains("STOP:"), "{shown}");
+        let (code, shown) = run(None);
+        assert_eq!(code, Some(1), "{shown}");
+        assert!(shown.contains("pass 1 of 2"), "what the bench wrote before it was gone is shown: {shown}");
+        let stop = shown.lines().find_map(kit_stop_reason).expect("a STOP line that Meridian reads as the reason");
+        assert!(stop.starts_with("STOP: the elevated run is gone") && !stop.to_lowercase().contains("cannot write"), "{stop}");
+    }
+
     #[test]
     fn builds_are_found_without_a_build_folder_setting() {
         let tmp = TestDir::new("default-work");
@@ -7919,6 +8595,25 @@ mod tests {
         let project = json!({"root": kit.to_string_lossy(), "build_dir": ""});
         assert_eq!(resolve_executable_path(&project, &json!({}), "a"), work.join("a-run").join("a.exe").to_string_lossy());
         assert!(project_builds(&project).iter().any(|card| card["slug"] == "a" && card["installed"] == true));
+    }
+
+    /// Import Local also puts the build into the queue. It was "Queued" and not installed from then on: the Freecam
+    /// page did not offer it, and the Builds page showed Build in place of Run.
+    #[test]
+    fn an_imported_program_can_run_while_it_is_in_the_queue() {
+        let tmp = TestDir::new("imported-queued");
+        let exe = tmp.path().join("mine.exe");
+        fs::write(&exe, "x").unwrap();
+        let mut project = json!({"root": tmp.path().join("kit"), "build_dir": tmp.path().join("work"),
+            "local_builds": [{"slug": "mine-1", "name": "mine", "exe": exe, "version": "local"}]});
+        project["run_queue"] = json!([new_queue_item(&project, "mine-1", "mine", "local", KIT_KEY, "", &exe.to_string_lossy()),
+            new_queue_item(&project, "other", "Other", "v1", KIT_KEY, "", &exe.to_string_lossy()),
+            new_queue_item(&project, "gone", "Gone", "v1", KIT_KEY, "", &tmp.path().join("gone.exe").to_string_lossy())]);
+        project["run_queue"][1]["source"] = json!("https://example.org/other.git");
+        let cards = project_builds(&project);
+        assert_eq!(cards.iter().map(|card| card["source"].as_str().unwrap()).collect::<Vec<_>>(), ["", "https://example.org/other.git", ""]);
+        let seen: Vec<Value> = cards.iter().map(|card| json!([card["slug"], card["status"], card["installed"], card["local"], card["queued"]])).collect();
+        assert_eq!(seen, [json!(["mine-1", "LOCAL", true, true, true]), json!(["other", "LOCAL", true, true, true]), json!(["gone", "NOT_BUILT", false, false, true])]);
     }
 
     #[test]
@@ -8445,7 +9140,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn an_old_out_of_memory_stop_is_not_kept_for_the_next_kit_run() {
+    fn what_an_earlier_try_wrote_is_not_kept_for_the_next_kit_run() {
         let tmp = TestDir::new("old-oom");
         let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/run_bench.ps1")).unwrap().replace("\r\n", "\n");
         let start = bundled.find("function Reset-BenchAttemptState").unwrap();
@@ -8453,9 +9148,18 @@ mod tests {
         // Brackets in the folder name are wildcards to PowerShell.
         let out = tmp.path().join("larp [1]-ss");
         fs::create_dir_all(&out).unwrap();
-        for name in ["OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "prologue-warm.json", "fair.json"] {
+        for name in ["OUT-OF-MEMORY.json", "prologue-warm.OOM-KILL.txt", "prologue-warm.json", "fair.json", "site.json", "city.frames.csv"] {
             fs::write(out.join(name), "{}").unwrap();
         }
+        // Pictures of a pass go with its result. The copy of the save stays: each pass mirrors its own.
+        for (folder, file) in [("shots_city", "0001.png"), ("data_city", "save.bin")] {
+            fs::create_dir_all(out.join(folder)).unwrap();
+            fs::write(out.join(folder).join(file), "x").unwrap();
+        }
+        // A file that a program still has open cannot be removed: it stays, and the kit says so.
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::write(out.join("city.stdout.log"), "x").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(out.join("city.stdout.log")).unwrap();
         let script = tmp.path().join("reset.ps1");
         fs::write(&script, format!(
             "param($out)\n$ErrorActionPreference = 'Stop'\n$restored = [System.Collections.Generic.List[string]]::new()\n\
@@ -8465,7 +9169,12 @@ mod tests {
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         let mut left: Vec<String> = fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        assert_eq!(left, ["fair.json", "prologue-warm.json"]);
+        drop(held);
+        assert_eq!(left, ["city.stdout.log", "data_city"]);
+        assert!(out.join("data_city").join("save.bin").is_file());
+        // PowerShell breaks a long warning into lines of its own width: the words are compared without the breaks.
+        let said: String = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr)).split_whitespace().collect();
+        assert!(said.contains("1file(s)ofanearlierruncouldnotberemoved") && said.contains("city.stdout.log"), "{said}");
     }
 
     /// QFV's temporary workaround. The kit records it like a switch that a crash search gave back.
@@ -8488,7 +9197,7 @@ mod tests {
              $value = @(Get-FairEnv $prefixes 'series-s' -Restore @($restored) | Where-Object {{ $_ -like 'VICTORY_ASYNC_PIPELINES=*' }})\n\
              \"$($row[0]) $($restores.Count) $value $($restores.why)\" }}\n")).unwrap();
         let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script).arg(kit.join("fair/fair.ps1")).arg(tmp.path()).output().unwrap();
+            .arg(&script).arg(kit.join("fair/fair.ps1")).arg(tmp.path().join("results")).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         let said = String::from_utf8_lossy(&done.stdout).replace("\r\n", "\n");
         let why = "temporary workaround: QFV freezes at the start of the world with it";
@@ -8611,7 +9320,11 @@ mod tests {
         assert_eq!(read_state_from(&path), saved);
 
         fs::write(&path, "{ half a fi").unwrap();
-        write_state_to(&path, &read_state_from(&path)).unwrap();
+        let empty = read_state_from(&path);
+        let said = empty[SETTINGS_LOST].as_str().unwrap();
+        assert!(said.contains("started with empty ones") && said.contains("projects.json.broken"), "{said}");
+        write_state_to(&path, &empty).unwrap();
+        assert!(read_state_from(&path).get(SETTINGS_LOST).is_none(), "said until there are settings again");
         assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ half a fi");
     }
 
@@ -8649,6 +9362,32 @@ mod tests {
         }
     }
 
+    /// Both scripts of "Allow without admin", with stand-ins for the two commands that would change something. The
+    /// account in it does not exist, so nothing could be added even without them.
+    #[cfg(windows)]
+    #[test]
+    fn allow_without_admin_adds_only_that_account_and_tells_what_windows_did() {
+        const NOBODY: &str = "S-1-5-21-0-0-0-1";
+        let run = |stand_in: &str, script: &str| {
+            let out = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
+                .arg(format!("{stand_in}; {script}")).stdin(std::process::Stdio::null()).output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let add = add_log_user_script(NOBODY);
+        let adding = |then: &str| run(&format!("function Add-LocalGroupMember {{ [CmdletBinding()] param($SID, $Member) [Console]::Out.Write(\"$SID $Member\"); {then} }}"), &add);
+        let named = format!("{} {NOBODY}", session_user::LOG_USERS_SID);
+        assert_eq!(adding(""), (Some(0), named.clone()));
+        assert_eq!(adding("Write-Error 'there' -ErrorId 'MemberExists'"), (Some(10), named.clone()));
+        assert_eq!(adding("Write-Error 'no' -ErrorId 'AccessDenied'"), (Some(3), named));
+        let ask = ask_windows_script(&add);
+        let asking = |then: &str| run(&format!("function Start-Process {{ [CmdletBinding()] param($FilePath, $Verb, [switch]$Wait, [switch]$PassThru, $WindowStyle, $ArgumentList) [Console]::Out.Write(\"$FilePath $Verb $Wait \" + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))); {then} }}"), &ask);
+        let asked = format!("powershell RunAs True {add}");
+        for code in [0, 3, 10] {
+            assert_eq!(asking(&format!("[pscustomobject]@{{ ExitCode = {code} }}")), (Some(code), asked.clone()));
+        }
+        assert_eq!(asking("throw 'The operation was canceled by the user.'"), (Some(PROMPT_CANCELLED), asked));
+    }
+
     #[test]
     fn permission_repair_never_reaches_system_folders_or_drives() {
         let system = PathBuf::from(std::env::var("SystemRoot").unwrap());
@@ -8662,6 +9401,56 @@ mod tests {
         }
         let tmp = TestDir::new("may-repair");
         assert!(may_repair_permissions(tmp.path()));
+    }
+
+    /// A Meridian without a kit beside it uses the kit inside its exe, not an `assets` folder that happens to be above it.
+    #[test]
+    fn a_released_meridian_does_not_look_for_kit_files_above_its_folder() {
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let above = [exe_dir.join("assets"), exe_dir.parent().unwrap().join("assets"), std::env::current_dir().unwrap().join("bench-studio-rs").join("assets")];
+        let (released, from_source) = (bundled_assets_places(&json!({}), false), bundled_assets_places(&json!({}), true));
+        assert!(released.contains(&exe_dir), "the kit of the release zip is beside the exe");
+        for place in above {
+            assert!(from_source.contains(&place), "{}", place.display());
+            assert!(!released.contains(&place), "{}", place.display());
+        }
+    }
+
+    /// The repair no longer holds the window, so a second click can come while Windows still asks for the first.
+    #[test]
+    fn a_second_permission_repair_does_not_start_beside_the_first() {
+        use std::sync::atomic::Ordering;
+        // A folder that does not exist: nothing is repaired and Windows asks nothing. Never an empty list, which
+        // means the folders of the project of this PC.
+        let nowhere = || Some(vec!["Z:\\no\\such\\folder".to_string()]);
+        let message = |reply: Value| reply["message"].as_str().unwrap_or_default().to_string();
+        let through_the_command = tokio::runtime::Runtime::new().unwrap().block_on(repair_results_permissions(nowhere()));
+        assert_eq!(message(through_the_command), "No existing kit folders were found to repair.");
+        PERMISSION_REPAIR_RUNNING.store(true, Ordering::SeqCst);
+        let second = repair_permissions(nowhere());
+        assert!(PERMISSION_REPAIR_RUNNING.swap(false, Ordering::SeqCst), "the refused one must not end the first");
+        assert_eq!(second["ok"], json!(false));
+        assert!(message(second).starts_with("A permission repair is already running."));
+        assert_eq!(message(repair_permissions(nowhere())), "No existing kit folders were found to repair.", "the first one has ended");
+    }
+
+    /// The folder for Fix Permissions comes from a line of the log, which a build can write.
+    #[test]
+    fn permission_repair_stays_in_the_folders_of_the_project() {
+        let tmp = TestDir::new("repair-scope");
+        let (kit, work, other) = (tmp.path().join("kit"), tmp.path().join("work"), tmp.path().join("kit-of-another"));
+        for folder in [kit.join("results"), work.clone(), other.clone()] { fs::create_dir_all(folder).unwrap(); }
+        let scope = [kit.clone(), work.clone(), tmp.path().join("not-there")];
+        for inside in [kit.clone(), kit.join("results"), kit.join("results").join("new"), work.join(".").join("demo")] {
+            assert!(inside_scope(&inside, &scope), "{}", inside.display());
+        }
+        for outside in [other, tmp.path().to_path_buf(), kit.join(".."), kit.join("results").join("..").join("..").join("kit-of-another"),
+            tmp.path().join("not-there").join("a").join("b")] {
+            assert!(!inside_scope(&outside, &scope), "{}", outside.display());
+        }
+        let project = json!({"root": kit.to_string_lossy(), "build_dir": work.to_string_lossy()});
+        let own = permission_repair_scope(&project);
+        assert!(inside_scope(&work.join("demo"), &own) && !inside_scope(tmp.path(), &own));
     }
 
     #[test]
@@ -8744,6 +9533,74 @@ mod tests {
         let fallback = reset_kit_permissions_script(&paths, None);
         assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
+    }
+
+    /// Runs a script in Windows PowerShell with stand-ins for takeown, choice and icacls. This takeown takes only
+    /// `wanted` as the letter for "yes", and choice prints `printed` as the letter of this Windows. Gives back the
+    /// calls of takeown and icacls, and what the script wrote, without the line ends that PowerShell wraps it with.
+    #[cfg(windows)]
+    fn with_a_takeown_that_wants(wanted: char, printed: char, name: &str, script: &str) -> (Vec<String>, String) {
+        use std::process::Command as TestCommand;
+        let dir = TestDir::new(&format!("takeown-{name}-{wanted}{printed}"));
+        let calls = dir.path().join("calls.txt");
+        let note = |tool: &str| format!("Add-Content -LiteralPath '{}' ('{tool} ' + ($args -join ' '))", calls.display());
+        let stand_ins = format!(
+            "function takeown {{ {}; $global:LASTEXITCODE = if ($args[-1] -eq '{wanted}') {{ 0 }} else {{ 1 }} }}\n\
+             function cmd {{ $global:LASTEXITCODE = 255; '[{printed},N]?' }}\n\
+             function icacls {{ {}; $global:LASTEXITCODE = 0 }}\n\
+             Set-Alias takeown.exe takeown; Set-Alias cmd.exe cmd; Set-Alias icacls.exe icacls\n",
+            note("takeown"), note("icacls")
+        );
+        let file = dir.path().join("script.ps1");
+        fs::write(&file, format!("{stand_ins}{script}\n")).expect("write the script");
+        let output = TestCommand::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file)
+            .output().expect("run Windows PowerShell");
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let calls = fs::read_to_string(&calls).unwrap_or_default().lines().map(str::to_string).collect();
+        (calls, said.replace("\r\n", "").replace('\n', ""))
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn the_owner_is_taken_with_the_letter_for_yes_of_this_windows() {
+        let dir = TestDir::new("takeown-folder");
+        let folder = dir.path().display().to_string();
+        let repair = elevated_repair_script(&[dir.path().to_path_buf()], Some(r"DESKTOP\tester"));
+        // The function that Meridian adds to the kit's script, without the line that ends it for a user who is no
+        // administrator.
+        let gate = "    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }\n";
+        assert!(RESET_KIT_PERMISSIONS_PS.contains(gate));
+        let kit = format!("{}\nReset-KitPermissions @('{folder}')", RESET_KIT_PERMISSIONS_PS.replace(gate, ""));
+
+        // A German Windows: Y is refused, choice names J, and with J the owner is taken.
+        let (calls, said) = with_a_takeown_that_wants('J', 'J', "repair", &repair);
+        assert_eq!(calls, [
+            format!("takeown /F {folder} /R /D Y"), format!("takeown /F {folder} /R /D J"),
+            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /Q"),
+        ], "{said}");
+        assert!(!said.contains("takeown failed"), "{said}");
+        let (calls, said) = with_a_takeown_that_wants('J', 'J', "kit", &kit);
+        assert_eq!(calls, [
+            format!("takeown /F {folder} /R /A /D Y"), format!("takeown /F {folder} /R /A /D J"),
+            format!("icacls {folder} /reset /T /C /Q"),
+        ], "{said}");
+        assert!(!said.contains("did not work"), "{said}");
+
+        // An English Windows takes Y, and nothing more is asked.
+        for (name, script) in [("repair", &repair), ("kit", &kit)] {
+            let (calls, said) = with_a_takeown_that_wants('Y', 'Y', name, script);
+            assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+            assert!(!said.contains("takeown failed") && !said.contains("did not work"), "{said}");
+        }
+
+        // A takeown that fails for a reason of its own is not run again, and the warning has its exit code, not
+        // that of the question for the letter.
+        let (calls, said) = with_a_takeown_that_wants('Q', 'Y', "repair", &repair);
+        assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+        assert!(said.contains(&format!("takeown failed for {folder} (exit 1)")), "{said}");
+        let (calls, said) = with_a_takeown_that_wants('Q', 'Y', "kit", &kit);
+        assert_eq!(calls.iter().filter(|call| call.starts_with("takeown ")).count(), 1, "{said}");
+        assert!(said.contains(&format!("Permission reset: takeown on {folder} did not work (exit code 1)")), "{said}");
     }
 
     #[test]
@@ -8955,7 +9812,7 @@ mod tests {
                      guard: bool, handoff: bool, already: bool| {
             heap_retry_eligible(
                 exit, heap, aborted, cancelled,
-                guard.then_some("disk guard"), handoff.then_some("elevated"), already, true,
+                guard.then_some("disk guard"), handoff.then_some("elevated"), None, already, true,
             )
         };
         // A failed kit run with the default heap profile is retried once.
@@ -8971,7 +9828,21 @@ mod tests {
         assert!(!retry(1, None, false, false, false, true, false));
         assert!(!retry(1, None, false, false, false, false, true));
         // No NVIDIA GPU: the kit skips the heap profile, so the run is not repeated.
-        assert!(!heap_retry_eligible(1, None, false, false, None, None, false, false));
+        assert!(!heap_retry_eligible(1, None, false, false, None, None, None, false, false));
+    }
+
+    #[test]
+    fn a_run_the_kit_ended_is_tried_again_only_when_the_heap_can_be_the_cause() {
+        let retry = |line: &str| {
+            let reason = kit_stop_reason(line).unwrap();
+            heap_retry_eligible(1, Some(1024), false, false, None, None, Some(&reason), false, true)
+        };
+        assert!(!retry("  prologue-warm STOPPED BY THE MEMORY WATCHDOG: 2026-12-22T19:21:44 | reason: under 1000 MB of memory free for 2 s | "));
+        assert!(!retry("STOP: frame times need administrator rights (or membership in \"Performance Log Users\")."));
+        assert!(!retry("STOP: no frame times for pass 'prologue': Windows lost 512 events before PresentMon could read them. Close other programs."));
+        // The driver can end the game for want of heap, before its first frame or soon after.
+        assert!(retry("STOP: the game did not start for pass 'prologue', so there is nothing to measure."));
+        assert!(retry("STOP: no frame times for pass 'prologue' (0 frame row(s) in x.csv). PresentMon recorded nothing."));
     }
 
     #[test]
@@ -8990,7 +9861,7 @@ mod tests {
         // A run whose unset profile defaulted to 2048 MB already ran at the retry size.
         let effective = effective_nvidia_heap_mb(None, true);
         assert!(!heap_retry_eligible(
-            1, effective, false, false, None, None, false, true,
+            1, effective, false, false, None, None, None, false, true,
         ));
     }
 
@@ -9178,13 +10049,14 @@ mod tests {
         let zip = dir.0.join("game-ss.zip");
         let summary = json!({"avg_fps": 58.5}).to_string();
         write_test_zip(&zip, &[("summary.json", summary.clone()), ("gate_receipt.json", json!({"overall": "HOLD", "gates": {}}).to_string())]);
-        let kept = kit_run_result(&zip).unwrap();
+        let result = |zip: &Path| read_result_zip(zip).map(|data| kit_run_result(zip, data));
+        let kept = result(&zip).unwrap();
         assert_eq!((&kept["result"]["gate"], &kept["result"]["zip"], &kept["result"]["has_parity_report"]), (&json!("HOLD"), &json!("game-ss.zip"), &json!(true)));
         assert_eq!(kept["gate_receipt"]["overall"], "HOLD");
         write_test_zip(&zip, &[("summary.json", summary)]);
-        let kept = kit_run_result(&zip).unwrap();
+        let kept = result(&zip).unwrap();
         assert_eq!((&kept["result"]["has_parity_report"], &kept["gate_receipt"]), (&json!(false), &Value::Null));
-        assert!(kit_run_result(&dir.0.join("none.zip")).is_none());
+        assert!(result(&dir.0.join("none.zip")).is_none());
     }
 
     #[test]
@@ -9228,6 +10100,65 @@ mod tests {
         );
         assert_eq!(may_start(Some(42), true), Err("A run is already active."));
         assert_eq!(may_start(None, false), Ok(()));
+    }
+
+    #[test]
+    fn the_list_of_kits_stays_as_it_is_while_something_runs() {
+        assert!(kit_list_may_change(None, false, false).is_ok());
+        // Between two items of a queue there is no job, and the next one saves into the chosen kit as well.
+        for (job, build, queue) in [(Some(4), false, false), (None, true, false), (None, false, true)] {
+            assert!(kit_list_may_change(job, build, queue).is_err(), "{job:?} {build} {queue}");
+        }
+    }
+
+    #[test]
+    fn abort_leaves_only_a_flight_to_end_by_itself() {
+        for state in ["WARM-UP", "FREECAM"] { assert!(flight_is_stopped_by_itself(&json!({"state": state, "running": true}))); }
+        for status in [json!({}), json!({"state": "FREECAM", "running": false}), json!({"state": "RECORDER", "running": true}), json!({"state": "RUNNING", "running": true})] {
+            assert!(!flight_is_stopped_by_itself(&status), "{status}");
+        }
+    }
+
+    /// Run Queue pressed during a queue must not put the item that runs, and the ones that are done, back to "queued".
+    #[test]
+    fn run_queue_starts_from_the_top_only_when_nothing_runs() {
+        assert_eq!(queue_may_start(None, false, false), Ok(()));
+        assert_eq!(queue_may_start(Some(42), false, true), Err("A run is already active."));
+        assert_eq!(queue_may_start(None, true, false), Err("A build or a freecam flight is running. Wait for it to finish, or press Abort."));
+        assert_eq!(queue_may_start(None, false, true), Err("The queue is already running."), "between two of its items a queue has no job");
+
+        let mut project = json!({"run_queue": [
+            {"id": "a", "status": "done", "last_result": "PASS"},
+            {"id": "b", "status": "error", "last_result": "failed", "paused": true},
+        ]});
+        requeue_unpaused(&mut project);
+        assert_eq!(project["run_queue"], json!([
+            {"id": "a", "status": "queued", "last_result": ""},
+            {"id": "b", "status": "error", "last_result": "failed", "paused": true},
+        ]));
+    }
+
+    /// A run that ends and a page that saves each read the settings, change their own part and write them.
+    #[test]
+    fn changes_to_the_saved_settings_do_not_take_each_other_away() {
+        let tmp = TestDir::new("state-changes");
+        let path = tmp.path().join("projects.json");
+        write_state_to(&path, &json!({"projects": [{"name": "one", "imports": []}], "active": 0})).unwrap();
+        let add = |name: String| {
+            let _change = changing_state();
+            // A change inside a change, as `set_queue_status` inside a command, does not wait for itself.
+            let _inner = changing_state();
+            let mut st = read_state_from(&path);
+            st["projects"][0]["imports"].as_array_mut().unwrap().push(json!(name));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            write_state_to(&path, &st).unwrap();
+        };
+        std::thread::scope(|scope| {
+            for thread in 0..4 { let add = &add; scope.spawn(move || for step in 0..10 { add(format!("{thread}-{step}")) }); }
+        });
+        assert_eq!(read_state_from(&path)["projects"][0]["imports"].as_array().unwrap().len(), 40);
+        let left: Vec<String> = fs::read_dir(tmp.path()).unwrap().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(left, ["projects.json"], "no file of a save stays behind");
     }
 
     #[test]
@@ -9464,6 +10395,24 @@ mod tests {
     }
 
     #[test]
+    fn a_script_that_an_older_meridian_patched_gets_the_reset_of_this_version() {
+        let patched = patch_start_bench_text(&unpatched_start_bench()).expect("patch Start-Bench.ps1");
+        // The function as it was before it asked for the letter: takeown with Y only.
+        let from = RESET_KIT_PERMISSIONS_PS.find("        takeown = {").expect("the takeown step");
+        let to = RESET_KIT_PERMISSIONS_PS.find("        icacls  = {").expect("the icacls step");
+        let older_function = format!(
+            "{}        takeown = {{ takeown.exe /F $folder /R /A /D Y }}\n{}",
+            &RESET_KIT_PERMISSIONS_PS[..from], &RESET_KIT_PERMISSIONS_PS[to..]
+        );
+        let older = patched.replace(RESET_KIT_PERMISSIONS_PS, &older_function);
+        assert_ne!(older, patched);
+        assert!(!text_has_permission_reset(&older), "the function of an older version is not this version's patch");
+        assert_eq!(patch_start_bench_text(&older).expect("patch it again"), patched);
+        // The same script with the line ends of Windows is the same patch.
+        assert!(text_has_permission_reset(&patched.replace("\r\n", "\n").replace('\n', "\r\n")));
+    }
+
+    #[test]
     fn telemetry_root_setting_and_legacy_project_keys_are_stripped_on_save() {
         let mut state = json!({
             "active": 0,
@@ -9569,6 +10518,8 @@ mod tests {
 
     #[test]
     fn launcher_repair_needed_matches_native_link_check_and_flags_cards() {
+        let launcher_repair_needed = |project: &Value, slug: &str, source: &str|
+            launcher_repair_needed(&project_root(project), &work_dir(project), slug, source);
         let (_tmp, _root, project) = setup_victory_kit(
             "repair-flag",
             "https://github.com/dagorhir-larpiest/dagorhir",
@@ -9639,6 +10590,52 @@ mod tests {
         assert_eq!(check_disk_guard(&roots, 0, 1.0, 0.0), None);
         assert!(check_disk_guard(&roots, 0, 0.000001, 0.0).unwrap().contains("grew by"));
         assert_eq!(check_disk_guard(&roots, 3500, 0.000001, 0.0), None);
+    }
+
+    #[test]
+    fn disk_guard_measures_the_folders_when_a_drive_has_lost_free_space() {
+        const GB: u64 = 1 << 30;
+        let start = Instant::now();
+        let later = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut walks = GuardWalks { free: vec![Some(100 * GB), Some(50 * GB)], at: start, step: GB };
+        assert!(!walks.due(vec![Some(100 * GB), Some(50 * GB)], later(15)));
+        assert!(!walks.due(vec![Some(100 * GB), Some(49 * GB + 1)], later(30)), "less than a step");
+        // More free space than before is not growth.
+        assert!(!walks.due(vec![Some(120 * GB), Some(50 * GB)], later(45)));
+        assert!(walks.due(vec![Some(100 * GB), Some(49 * GB)], later(60)), "the second drive lost a step");
+        assert!(!walks.due(vec![Some(100 * GB), Some(49 * GB)], later(75)), "counted from the last walk");
+        // Small losses add up: they are counted from the last walk.
+        assert!(!walks.due(vec![Some(100 * GB - GB / 2), Some(49 * GB)], later(90)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(105)));
+        // Without a loss it is made every five minutes.
+        assert!(!walks.due(vec![Some(99 * GB), Some(49 * GB)], later(404)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(405)));
+        // A drive that does not say what is free is measured every time.
+        assert!(walks.due(vec![Some(99 * GB), None], later(420)));
+        assert!(walks.due(vec![Some(99 * GB), Some(49 * GB)], later(435)), "it did not say it at the last walk");
+        // The step follows the limit: an eighth of it, between 64 MB and 1 GB.
+        let step = |limit_gb: f64| GuardWalks::new(&[], limit_gb).step;
+        assert_eq!((step(40.0), step(2.0), step(0.1)), (GB, GB / 4, 64 << 20));
+    }
+
+    #[test]
+    fn a_result_zip_is_read_again_only_when_its_file_has_changed() {
+        let tmp = TestDir::new("zip-once");
+        let zip_path = tmp.path().join("demo-ss.zip");
+        let pass = |fps: f64| json!({"reached_world": true, "crashed": false, "avg_fps": fps, "total_frames": 600, "world_seconds": 10.0}).to_string();
+        write_test_zip(&zip_path, &[("openworld.json", pass(55.0))]);
+        let fps = |data: &ResultZip| data.summary["avg_fps"].as_f64();
+        let first = read_result_zip_once(&zip_path).expect("read the zip");
+        assert_eq!(fps(&first), Some(55.0));
+        assert_eq!(fps(&read_result_zip_once(&zip_path).unwrap()), Some(55.0));
+        // A run that writes the ZIP again: another size.
+        write_test_zip(&zip_path, &[("openworld.json", pass(61.25)), ("city.json", pass(61.25))]);
+        assert_eq!(fps(&read_result_zip_once(&zip_path).unwrap()), Some(61.25));
+        // A file that is gone, or is no ZIP, is not answered from before.
+        fs::write(&zip_path, "not a zip").unwrap();
+        assert!(read_result_zip_once(&zip_path).is_none());
+        fs::remove_file(&zip_path).unwrap();
+        assert!(read_result_zip_once(&zip_path).is_none());
     }
 
     #[cfg(windows)]
@@ -9887,6 +10884,23 @@ exit 0
     }
 
     #[test]
+    fn a_build_that_is_added_again_keeps_the_heap_that_was_chosen_for_it() {
+        let project = json!({"run_queue": [], "build_registry": {"alpha": {"slug": "alpha", "nvidia_heap_mb": 2048}}});
+        let item = new_queue_item(&project, "alpha", "Alpha", "latest", "kit3", "https://example.test/alpha", "");
+        assert_eq!(item["nvidia_heap_mb"], json!(2048));
+        assert_eq!(resolve_build_config(&project, &item, "alpha").nvidia_heap_mb, Some(2048));
+        // As the item was made before: its explicit null hid the build's record.
+        let mut hidden = item.clone();
+        hidden["nvidia_heap_mb"] = Value::Null;
+        assert_eq!(resolve_build_config(&project, &hidden, "alpha").nvidia_heap_mb, None);
+
+        // A build without a record starts with the default heap, and a Default that was chosen stays one.
+        assert_eq!(new_queue_item(&project, "beta", "Beta", "latest", "kit3", "", "")["nvidia_heap_mb"], Value::Null);
+        let chosen = json!({"build_registry": {"alpha": {"nvidia_heap_mb": null}}, "bench_profile": {"nvidia_heap_mb": 1024}});
+        assert_eq!(new_queue_item(&chosen, "alpha", "Alpha", "latest", "kit3", "", "")["nvidia_heap_mb"], Value::Null);
+    }
+
+    #[test]
     fn runner_args_include_nvidia_heap_only_when_configured() {
         let strings = |items: &[&str]| items.iter().map(|item| item.to_string()).collect::<Vec<_>>();
         assert_eq!(runner_args_for_build("alpha", None), strings(&["-Only", "alpha"]));
@@ -10125,6 +11139,231 @@ exit 0
         ).unwrap();
         assert_eq!(linux_config_str(kit, "game_exe").as_deref(), Some(game.to_string_lossy().as_ref()));
         assert_eq!(linux_game_path_problem("", kit), None);
+    }
+
+    #[test]
+    fn a_live_number_is_read_only_right_behind_its_key() {
+        let fps = |line: &str| parse_metric_after(&line.to_ascii_lowercase(), "fps=");
+        assert_eq!(fps("FPS=58.4 vram=9000 MB").as_deref(), Some("58.4"));
+        assert_eq!(fps("fps= 60"), Some("60".into()));
+        assert_eq!(fps("fps=n/a (target 60)"), None);
+        assert_eq!(fps("fps=."), None);
+        assert_eq!(fps("fps="), None);
+        assert_eq!(parse_metric_after("vram=9000 mb", "vram=").as_deref(), Some("9000 MB"));
+        // Letters outside ASCII between the key and a number: the reader of the kit's output ended here.
+        assert_eq!(parse_metric_after("vram=\u{2014} 8 mb", "vram="), None);
+        assert_eq!(parse_metric_after("vram=8\u{e9} mb", "vram=").as_deref(), Some("8"));
+    }
+
+    #[test]
+    fn the_name_xbox_does_not_choose_series_x() {
+        for text in ["Xbox Series S", "series-s", "ss", "Series S"] { assert_eq!(normalize_profile(text), "series-s", "{text}"); }
+        for text in ["Xbox Series X", "series-x", "seriesx", "sx", "X"] { assert_eq!(normalize_profile(text), "series-x", "{text}"); }
+    }
+
+    #[test]
+    fn what_a_run_leaves_goes_to_the_kit_it_ran_in() {
+        let tmp = TestDir::new("run-project");
+        let kit = |name: &str| {
+            let root = tmp.path().join(name);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("Start-Bench.ps1"), "").unwrap();
+            root
+        };
+        let (first, second) = (kit("first"), kit("second"));
+        let mut state = json!({"active": 0, "projects": [
+            {"root": first.to_string_lossy(), "run_queue": [{"id": "q1"}]},
+            {"root": second.to_string_lossy(), "run_queue": [{"id": "q2"}]},
+        ]});
+        assert_eq!((run_project_index(&state, &first), queue_item_project(&state, "q1")), (0, 0));
+        // Another kit was chosen while the run went on.
+        state["active"] = json!(1);
+        assert_eq!((run_project_index(&state, &first), queue_item_project(&state, "q1")), (0, 0));
+        // Its own kit is gone from the list: the chosen one takes what is left, as before.
+        assert_eq!((run_project_index(&state, &tmp.path().join("gone")), queue_item_project(&state, "q9")), (1, 1));
+    }
+
+    #[test]
+    fn a_failed_run_is_listed_with_the_folder_its_kit_wrote_to() {
+        let kit = Path::new("kit");
+        let mut command = tokio::process::Command::new("powershell");
+        assert_eq!(kit_results_dir(&command, kit), kit.join("results"));
+        command.env("BENCH_RESULTS_DIR", "elsewhere");
+        assert_eq!(kit_results_dir(&command, kit), PathBuf::from("elsewhere"));
+    }
+
+    #[test]
+    fn a_program_that_keeps_the_output_open_does_not_keep_the_run_open() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let ended = || tokio::spawn(async {});
+            assert!(join_readers(vec![ended(), ended()], Duration::from_secs(30)).await);
+            let from = Instant::now();
+            let endless = tokio::spawn(std::future::pending::<()>());
+            assert!(!join_readers(vec![endless, ended()], Duration::from_millis(100)).await);
+            assert!(from.elapsed() < Duration::from_secs(10));
+        });
+    }
+
+    /// Writes `text` to a file and gives it an age, so that the order of two files does not hang on the clock.
+    fn write_aged(path: &Path, text: &str, seconds_old: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 - seconds_old);
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn the_newest_receipt_that_can_be_read_is_shown() {
+        let tmp = TestDir::new("latest-gate");
+        let run = |name: &str| tmp.path().join("results").join(name);
+        let receipt = |overall: &str| json!({"overall": overall, "gates": {}}).to_string();
+        write_aged(&run("old").join("gate_receipt.json"), &receipt("PASS"), 300);
+        write_aged(&run("new").join("gate_receipt.json"), &receipt("HOLD"), 200);
+        fs::create_dir_all(run("empty")).unwrap();
+        let shown = || latest_gate_in(&[tmp.path().to_path_buf()]);
+        assert_eq!((&shown()["label"], &shown()["overall"]), (&json!("new"), &json!("HOLD")));
+        // One that is being written does not hide the one before it.
+        write_aged(&run("cut").join("gate_receipt.json"), "{\"overall\":", 100);
+        assert_eq!(shown()["label"], "new");
+        assert_eq!(latest_gate_in(&[tmp.path().join("none")]), Value::Null);
+    }
+
+    #[test]
+    fn nothing_starts_after_an_abort_and_what_starts_is_where_abort_looks() {
+        let (aborted, active, place) = (Mutex::new(true), Arc::new(Mutex::new(false)), Arc::new(Mutex::new(None)));
+        let mut command = if cfg!(windows) { tokio::process::Command::new("cmd") } else { tokio::process::Command::new("true") };
+        if cfg!(windows) { command.args(["/C", "exit"]); }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            // The Abort came while the run was made ready.
+            let refused = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap_err();
+            assert_eq!((refused.as_str(), not_started_status(&refused)), (CANCELLED, "cancelled"));
+            assert_eq!(*place.lock().unwrap(), None);
+            *aborted.lock().unwrap() = false;
+            let mut child = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap();
+            assert!(child.id().is_some() && *place.lock().unwrap() == child.id());
+            let second = spawn_run_under_lock(&aborted, &active, &place, &mut command).unwrap_err();
+            assert_eq!(not_started_status(&second), "error");
+            child.wait().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_row_that_meridian_did_not_finish_says_so_at_the_next_start() {
+        let row = |id: &str, status: &str| json!({"id": id, "status": status, "last_result": "before"});
+        let mut state = json!({"projects": [{"run_queue": [row("a", "running"), row("b", "completed"), row("c", "waiting")]}, {"name": "empty"}, {"run_queue": [row("d", "building")]}]});
+        assert!(mark_interrupted(&mut state));
+        let seen = |project: usize, at: usize| { let row = &state["projects"][project]["run_queue"][at]; (row["status"].as_str().unwrap(), row["last_result"] == "before") };
+        assert_eq!([seen(0, 0), seen(0, 1), seen(0, 2), seen(2, 0)], [("error", false), ("completed", true), ("waiting", true), ("error", false)]);
+        assert!(state["projects"][1].get("run_queue").is_none());
+        assert!(!mark_interrupted(&mut state));
+    }
+
+    #[test]
+    fn pausing_a_mixed_selection_pauses_all_of_it_first() {
+        let mut queue = vec![json!({"id": "a", "paused": true}), json!({"id": "b"}), json!({"id": "other"})];
+        let states = |queue: &[Value]| queue.iter().map(|row| row["paused"].as_bool()).collect::<Vec<_>>();
+        pause_or_resume(&mut queue, &["a".into(), "b".into()]);
+        assert_eq!(states(&queue), [Some(true), Some(true), None]);
+        pause_or_resume(&mut queue, &["a".into(), "b".into()]);
+        assert_eq!(states(&queue), [Some(false), Some(false), None]);
+    }
+
+    #[test]
+    fn a_queue_builds_each_unbuilt_item_once_before_it_runs() {
+        let tmp = TestDir::new("unbuilt-queue");
+        let exe = tmp.path().join("done.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let project = json!({"build_dir": tmp.path(), "run_queue": [
+            {"slug": "beta", "source": "https://example.org/beta.git"},
+            {"slug": "BETA", "source": "https://example.org/beta.git"},
+            {"slug": "alpha", "source": "https://example.org/alpha.git"},
+            {"slug": "waits", "source": "https://example.org/waits.git", "paused": true},
+            {"slug": "local", "source": ""},
+            {"slug": "gone", "source": ""},
+            {"slug": "done", "source": "https://example.org/done.git", "exe_path": exe},
+        ], "build_registry": {"gone": {"source": "https://example.org/gone.git"}}});
+        assert_eq!(unbuilt_queue_slugs(&project), ["beta", "alpha", "gone"]);
+        assert!(unbuilt_queue_slugs(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_picture_that_changed_is_encoded_again() {
+        let tmp = TestDir::new("data-url");
+        let picture = tmp.path().join("back.png");
+        assert_eq!(file_to_data_url(&picture), None);
+        write_aged(&picture, "one", 300);
+        for _ in 0..2 { assert_eq!(file_to_data_url(&picture).unwrap(), format!("data:image/png;base64,{}", STANDARD.encode("one"))); }
+        write_aged(&picture, "two", 200);
+        assert_eq!(file_to_data_url(&picture).unwrap(), format!("data:image/png;base64,{}", STANDARD.encode("two")));
+        fs::remove_file(&picture).unwrap();
+        assert_eq!(file_to_data_url(&picture), None);
+    }
+
+    #[test]
+    fn a_name_with_a_typographic_quote_stays_a_powershell_string() {
+        assert_eq!(powershell_quoted("it's"), "'it''s'");
+        let name = "a\u{2019}; exit 7 #\u{2018}\u{201a}\u{201b}'b";
+        let script = stop_programs_script(&[PathBuf::from(name)], 1);
+        assert!(script.contains(&powershell_quoted(&format!("{name}\\"))), "{script}");
+        #[cfg(windows)]
+        {
+            let print = format!("(({}).ToCharArray() | ForEach-Object {{ [int]$_ }}) -join ' '", powershell_quoted(name));
+            let out = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-Command", &print]).output().unwrap();
+            let codes: Vec<String> = name.chars().map(|letter| (letter as u32).to_string()).collect();
+            assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stdout).trim()), (Some(0), codes.join(" ").as_str()));
+        }
+    }
+
+    #[test]
+    fn a_huge_file_in_a_result_is_left_out() {
+        let tmp = TestDir::new("huge-json");
+        let zip = tmp.path().join("run-ss.zip");
+        write_test_zip(&zip, &[
+            ("gate_receipt.json", json!({"overall": "HOLD", "gates": {}}).to_string()),
+            ("fair.json", json!({"filler": "x".repeat(2000)}).to_string()),
+        ]);
+        let all = read_result_zip(&zip).unwrap();
+        assert!(all.gate["overall"] == "HOLD" && all.fair["filler"].is_string());
+        let some = read_result_zip_within(&zip, 1000).unwrap();
+        assert!(some.gate["overall"] == "HOLD" && some.fair["filler"].is_null());
+    }
+
+    #[test]
+    fn a_folder_is_added_with_its_one_program() {
+        let tmp = TestDir::new("local-build");
+        let folder = tmp.path();
+        let refused = || local_build_program(folder).unwrap_err();
+        fs::write(folder.join("readme.txt"), "").unwrap();
+        assert!(refused().contains("no .exe"));
+        fs::write(folder.join("Setup.exe"), "").unwrap();
+        assert!(refused().contains("only a launcher or an installer (Setup.exe)"));
+        fs::write(folder.join("victory.EXE"), "").unwrap();
+        assert_eq!(local_build_program(folder).unwrap(), folder.join("victory.EXE"));
+        fs::write(folder.join("crash-report.exe"), "").unwrap();
+        assert!(refused().contains("several programs (crash-report.exe, victory.EXE)"));
+    }
+
+    #[test]
+    fn a_setting_is_not_saved_for_a_build_that_does_not_exist() {
+        let config = BuildConfig { nvidia_heap_mb: Some(1024) };
+        let mut state = json!({"active": 0, "projects": [{"build_dir": "none", "run_queue": [{"slug": "alpha"}], "build_registry": {"beta": {"slug": "beta"}}}]});
+        assert!(!write_build_config_to_state(&mut state, 0, "gamma", &config));
+        assert!(state["projects"][0]["build_registry"].get("gamma").is_none());
+        for slug in ["alpha", "BETA"] { assert!(write_build_config_to_state(&mut state, 0, slug, &config), "{slug}"); }
+        assert_eq!(state["projects"][0]["build_registry"]["beta"]["nvidia_heap_mb"], 1024);
+    }
+
+    #[test]
+    fn a_result_without_a_card_does_not_get_the_memory_of_this_pc() {
+        let mut screen = json!({"systemSpecification": {"GPU Memory (MB)": 4095}});
+        normalize_results_screen(&mut screen);
+        assert_eq!(screen["systemSpecification"]["GPU Memory (MB)"], 4095);
+    }
+
+    #[test]
+    fn only_another_folder_than_the_one_asked_for_is_told() {
+        assert!(opened_folder_answer("C:\\kit".into(), None).get("message").is_none());
+        assert_eq!(opened_folder_answer("C:\\".into(), Some("It is gone.".into()))["message"], "It is gone.");
     }
 
     #[test]

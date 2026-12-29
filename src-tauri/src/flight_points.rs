@@ -65,8 +65,9 @@ struct Pass {
     load: Vec<(i64, Vec<Option<f64>>)>,
 }
 
-/// Name and text of each file for the flight folder `flight`. `summary` is its freecam.json.
-pub(crate) fn of(flight: &Path, summary: &Value) -> Vec<(String, String)> {
+/// Name and text of each file for the flight folder `flight`. `summary` is its freecam.json, and `quality` is what
+/// `quality::of` gives for its measured round: the caller has it already, for the page of the same ZIP.
+pub(crate) fn of(flight: &Path, summary: &Value, quality: &Value) -> Vec<(String, String)> {
     let mut notes = Vec::new();
     let mut passes = Vec::new();
     for (round, warm) in [("warmup", true), ("measured", false)] {
@@ -76,7 +77,7 @@ pub(crate) fn of(flight: &Path, summary: &Value) -> Vec<(String, String)> {
     let receipt = read_json(&flight.join("gate_receipt.json"));
     let mut files = vec![
         ("run-info.json".to_string(), pretty(&run_info(summary))),
-        ("run_summary.json".to_string(), pretty(&run_summary(summary, &receipt, &crate::quality::of(&flight.join("measured")), &passes, &notes))),
+        ("run_summary.json".to_string(), pretty(&run_summary(summary, &receipt, quality, &passes, &notes))),
         ("fair.json".to_string(), pretty(&fair(summary))),
         ("site.json".to_string(), pretty(&site(summary, &passes))),
     ];
@@ -544,6 +545,9 @@ mod tests {
     }
 
     fn made_json(files: &[(String, String)], name: &str) -> Value { serde_json::from_str(&made(files, name)).unwrap() }
+
+    /// The files as the ZIP gets them.
+    fn of(flight: &Path, summary: &Value) -> Vec<(String, String)> { super::of(flight, summary, &crate::quality::of(&flight.join("measured"))) }
 
     #[test]
     fn each_zone_gets_the_files_of_a_kit_pass() {

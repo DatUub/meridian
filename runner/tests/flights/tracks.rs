@@ -10,8 +10,9 @@ use runner_camera::flight::Phase;
 use runner_camera::log::MAP_CELL_M;
 use runner_camera::starter::result::Status;
 use runner_camera::track::Track;
+use serde_json::Value;
 
-use crate::bench::{ROUTE, Test};
+use crate::bench::{Flown, ROUTE, Test};
 
 const ZONE1_ROUTE: &str = r#"{
     "schema": 1, "name": "alpha", "origin": "made up for track test",
@@ -110,6 +111,44 @@ fn a_track_with_two_zones_and_a_clock_change_passes() {
         p["zone"] == 2 && p["zones"] == 2 && p["zone_name"] == "beta" && p["phase"] == "route"
     });
     assert!(saw_z1 && saw_z2, "progress: {:?}", f.progress);
+}
+
+/// The game can stop its scripts for some seconds and go on, as after a pause.
+#[test]
+fn scripts_that_stop_for_a_while_are_told_once_and_the_track_goes_on() {
+    const STOP: &str = "the game runs none of its scripts";
+    const AGAIN: &str = "the game runs its scripts again, after ";
+    let told = |f: &Flown| {
+        assert_eq!((f.notes.matches(STOP).count(), f.notes.matches(AGAIN).count()), (1, 1));
+        let is_stop = |p: &&Value| p["text"].as_str().is_some_and(|s| s.starts_with(STOP));
+        let line = f.progress.iter().find(is_stop).unwrap();
+        (line["phase"].as_str().unwrap().to_string(), line["zone"].as_u64())
+    };
+    std::thread::scope(|s| {
+        // About 390 puts come in the first zone. In the second one the camera
+        // then stands at the start of the route for 3 s.
+        s.spawn(|| {
+            let t = Test::new("track-pause-z2", &["pause=500", "resume=4000"]);
+            let place = r#""z": 12.0}"#;
+            let json = TWO_ZONE_TRACK.replace(place, &format!(r#"{place}, "settle_s": 3.0"#));
+            let f = t.fly_track(&write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, &json));
+            f.ends(0, Status::Ok, "");
+            f.track_all_given_back();
+            f.says(&["zone 2 (beta): moving player", STOP, AGAIN, "flying beta"]);
+            assert_eq!(told(&f), ("moving".into(), Some(2)));
+        });
+        // On a route of 8 s. That such a flight fails is up to the judge.
+        s.spawn(|| {
+            let mut t = Test::new("pause-route", &["pause=200", "resume=4000"]);
+            t.route = ROUTE.replace("\"t\": 3.0", "\"t\": 8.0");
+            let f = t.fly();
+            f.ends(1, Status::Failed, "");
+            f.all_given_back();
+            f.says(&["flying short", STOP, AGAIN, "the route is flown", "one-second samples"]);
+            assert_eq!(told(&f), ("route".into(), None));
+            assert_eq!(f.phases(), ["starting", "loading", "moving", "route", "closing"]);
+        });
+    });
 }
 
 #[test]
@@ -244,6 +283,92 @@ fn scene_controls_are_applied_and_given_back() {
     assert!(line.contains("invincible_calls=") && !line.contains("invincible_calls=0"), "{line}");
     assert!(line.contains("wanted_cleared=") && !line.contains("wanted_cleared=0"), "{line}");
     assert!(line.contains("traffic_calls=") && !line.contains("traffic_calls=0"), "{line}");
+}
+
+const BLAST_TRACK: &str = r#"{
+    "schema": 1,
+    "name": "blast-test",
+    "origin": "made up for explosion test",
+    "zones": [
+        {
+            "name": "alpha",
+            "route": "alpha.json",
+            "place": {"x": 100.0, "y": 200.0, "z": 10.0},
+            "scene": {
+                "invincible": true,
+                "explosions": [
+                    {"t": 0.0, "east_m": 15.0, "north_m": 0.0},
+                    {"t": 1.0, "east_m": -12.0, "north_m": 9.5, "up_m": 1.0, "kind": 2},
+                    {"t": 1.0, "east_m": 20.0, "north_m": -20.0, "up_m": 1.0},
+                    {"t": 3.0, "east_m": 0.0, "north_m": 30.0}
+                ]
+            }
+        },
+        {"name": "beta", "route": "beta.json"}
+    ]
+}"#;
+
+#[test]
+fn the_explosions_of_a_scene_are_set_off_on_the_route() {
+    let t = Test::new("track-blast", &[]);
+    let track = write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, BLAST_TRACK);
+    let f = t.fly_track(&track);
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    let tlog = f.track_log();
+    let set_off = &tlog.zones[0].log.explosions;
+    let places: Vec<_> = set_off.iter().map(|e| (e.pos, e.kind)).collect();
+    assert_eq!(
+        places,
+        [
+            ([115.0, 200.0, 10.0], 0),
+            ([88.0, 209.5, 11.0], 2),
+            ([120.0, 180.0, 11.0], 0),
+            ([100.0, 230.0, 10.0], 0)
+        ]
+    );
+    // Each with the first frame from its time on; the last one is at the end of the route.
+    for (e, from) in set_off.iter().zip([0.0, 1.0, 1.0, 3.0]) {
+        assert!((from..from + 0.1).contains(&e.t), "{set_off:?}");
+    }
+    assert_eq!(set_off[1].t, set_off[2].t);
+    assert!(tlog.zones[1].log.explosions.is_empty());
+    // The game got each of them once, with the cells it knows, while the player could not die.
+    let stdout = std::fs::read_to_string(f.out.join("game-stdout.txt")).unwrap();
+    let line = stdout.lines().find(|l| l.starts_with("scene_summary ")).unwrap_or("");
+    assert!(line.ends_with(" explosions=4"), "{line}");
+}
+
+/// The files that ship, not ones made up for a test: every sample of the fast
+/// flight and every explosion of the plaza goes through the DLL and the judge.
+#[test]
+#[ignore = "five minutes: flies all of meridian-heavy in the stand-in game"]
+fn the_shipped_heavy_track_passes_in_the_stand_in_game() {
+    let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes");
+    let track = Track::load(&routes.join("meridian-heavy.json")).unwrap();
+    let f = Test::new("track-heavy", &["life=600"]).fly_track(&track);
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    let zones = f.report.zones.as_ref().unwrap();
+    assert!(zones.iter().all(|z| z.status == Some(Status::Ok)), "{zones:?}");
+    let tlog = f.track_log();
+    let set_off: Vec<usize> = tlog.zones.iter().map(|z| z.log.explosions.len()).collect();
+    assert_eq!(set_off, [0, 76, 0]);
+    let stdout = std::fs::read_to_string(f.out.join("game-stdout.txt")).unwrap();
+    let line = stdout.lines().find(|l| l.starts_with("scene_summary ")).unwrap_or("");
+    assert!(line.ends_with(" explosions=76"), "{line}");
+}
+
+#[test]
+fn a_game_without_the_explosion_command_fails_the_zone() {
+    let t = Test::new("track-blast-none", &["noscene=1"]);
+    let track = write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, BLAST_TRACK);
+    let f = t.fly_track(&track);
+    let zones = f.report.zones.as_ref().unwrap();
+    assert_eq!(zones[0].status, Some(Status::Failed), "{:?}", zones[0].reason);
+    let why = zones[0].reason.as_deref().unwrap_or("");
+    assert!(why.contains("a scene control command was not found"), "{why}");
+    assert!(f.track_log().zones[0].log.explosions.is_empty());
 }
 
 #[test]

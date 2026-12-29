@@ -24,8 +24,8 @@ use crate::log::Log;
 use crate::ready::{State, Waiting};
 use crate::route::{ClockChangeParam, Light, Route, Sample};
 use crate::shared::{
-    MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams, fault,
-    start_answer,
+    ExplosionParam, MAGIC, MODE_RECORD, MODE_ROUTE, MODE_TRACK, Shared, StartParams, ZoneParams,
+    fault, start_answer,
 };
 use crate::title::weather_text;
 use crate::track::{Track, Traffic, Zone};
@@ -51,8 +51,12 @@ pub struct Times {
     pub world_hard_limit_s: f64,
     /// Window over which process CPU usage is measured to detect compilation.
     pub compile_window_s: f64,
+    /// The share of all logical processors above which the game compiles shaders.
+    pub compile_share: f64,
     /// A count that has not risen for so long no longer counts as compiling.
     pub count_still_s: f64,
+    /// The same for a count of pipelines left that has not fallen.
+    pub held_still_s: f64,
     /// How often to emit a `loading` progress line while compiling shaders.
     pub compile_report_s: f64,
     /// The limits for the end of loading (see [`crate::ready`]) and for the
@@ -78,8 +82,11 @@ pub const TIMES: Times = Times {
     world_limit_s: 900.0,
     world_hard_limit_s: 10_800.0,
     compile_window_s: 5.0,
+    compile_share: 0.5,
     // In a run of 20 min with a warm cache the longest pause was 15 s.
     count_still_s: 30.0,
+    // In a start without a cache the longest pause was 95 s.
+    held_still_s: 180.0,
     compile_report_s: 60.0,
     ready_limit_s: 180.0,
     steady_limit_s: 300.0,
@@ -145,8 +152,15 @@ pub(super) enum Stop {
 
 /// Flies and measures. Fills in the report and answers with the exit code.
 pub fn run(job: &Job, report: &mut Report) -> i32 {
-    let game = match Game::start(job.target, job.out) {
-        Ok(g) => g,
+    // The DLL's functions and the path of its log need nothing from the game.
+    // An older DLL without all four functions, or a path that is too long,
+    // used to fail the flight only after the game had loaded for minutes.
+    let started = game::exports_all(job.dll).and_then(|exports| {
+        params(&job.task, 0, 0, &job.times, &job.out.join(CAMERA_LOG))?;
+        Ok((exports, Game::start(job.target, job.out)?))
+    });
+    let (exports, game) = match started {
+        Ok(started) => started,
         Err(e) => {
             (report.status, report.reason) = (Status::Failed, Some(e));
             return 2;
@@ -155,6 +169,7 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
     let mut r = Run {
         job,
         game,
+        exports,
         begun: Instant::now(),
         flown: 0.0,
         dll: None,
@@ -179,6 +194,9 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
 pub(super) struct Run<'a> {
     pub(super) job: &'a Job<'a>,
     pub(super) game: Game,
+    /// Where the DLL's functions are, from its start: `start`, `stop`,
+    /// `begin_zone`, `end_zone`.
+    exports: [u64; 4],
     pub(super) begun: Instant,
     /// How much of the route is flown, for the caller: from 0 to 1.
     pub(super) flown: f64,
@@ -205,6 +223,16 @@ pub(super) struct Run<'a> {
     pub(super) saved: Vec<String>,
     /// The length of a recording that was not saved.
     pub(super) lost_s: Option<f64>,
+}
+
+/// What the build printed since the last call. What was read before an error
+/// is not lost.
+fn news(printed: &mut Option<std::fs::File>) -> Vec<u8> {
+    let mut news = vec![];
+    if let Some(printed) = printed {
+        let _ = printed.read_to_end(&mut news);
+    }
+    news
 }
 
 impl Run<'_> {
@@ -320,10 +348,13 @@ impl Run<'_> {
         let cpus =
             std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1);
         let mut compiler = look::CompileTracker::new(cpus, t.compile_window_s);
+        compiler.share = t.compile_share;
         // What the build prints there is read as it comes.
         let mut stderr = std::fs::File::open(self.job.out.join(game::STDERR)).ok();
         let mut preparation = look::Preparation::default();
+        let mut held = look::Held::default();
         let (mut looked, mut pressed) = (-1.0, -1.0);
+        let mut told_compiling = false;
         // What has been there at least once.
         let mut seen: Vec<&str> = vec![];
         let mut now = None;
@@ -336,22 +367,35 @@ impl Run<'_> {
                 }
             }
             let rises = image.is_none() && preparation.rises(at_s, t.count_still_s);
+            compiler.held = held.falls(at_s, t.held_still_s);
             compiler.see(at_s, self.game.cpu_seconds().ok(), rises);
             if let Some(mins) = compiler.should_report(at_s, t.compile_report_s) {
                 self.enter("loading", &format!("compiling shaders ({mins} min since start)"));
+                told_compiling = true;
+            } else if told_compiling && !compiler.waits() {
+                // Else a game that hangs after it looks as if it still compiled.
+                self.enter("loading", "waiting for the game world");
+                told_compiling = false;
             }
             // The module list is not read more often than needed.
-            if image.is_none() && at_s - looked >= 0.5 {
+            let looks = at_s - looked >= 0.5;
+            if looks {
                 looked = at_s;
-                let printed = std::fs::read_to_string(&printed).unwrap_or_default();
+            }
+            if looks && image.is_some() {
+                held.see(at_s, &news(&mut stderr));
+            } else if looks {
+                // Only the tests' game prints where its image is. A build can
+                // print many megabytes while it loads, twice a second.
+                let printed = match self.job.target.image {
+                    Image::Printed => std::fs::read_to_string(&printed).unwrap_or_default(),
+                    Image::Module => String::new(),
+                };
                 image = look::find_game(&mut self.game, self.job.target.image, &printed)
                     .map_err(Stop::Failed)?;
-                let mut news = vec![];
-                if let Some(stderr) = &mut stderr {
-                    // What was read before an error stays in `news`.
-                    let _ = stderr.read_to_end(&mut news);
-                }
+                let news = news(&mut stderr);
                 preparation.see(at_s, &news);
+                held.see(at_s, &news);
                 // As long as the count rises, the title is not started.
                 if image.is_none()
                     && self.job.target.image == Image::Module
@@ -413,10 +457,10 @@ impl Run<'_> {
                      memory with its PE header){}",
                     preparation.text()
                 ),
-                Some(_) => steady.missing(now, t.world_steady_s),
+                Some(_) => steady.missing(now, t.world_steady_s) + &held.text(),
             };
             if at_s >= t.world_hard_limit_s {
-                let compiling = if compiler.is_compiling() { " (compiling shaders)" } else { "" };
+                let compiling = if compiler.waits() { " (compiling shaders)" } else { "" };
                 return Err(Stop::Failed(format!(
                     "the game world was not reached within the {} s total limit{compiling}; \
                      still missing: {}. {}",
@@ -455,8 +499,7 @@ impl Run<'_> {
         said.iter().for_each(|s| self.note(s));
         self.good(looked)?;
 
-        let [start, stop, begin_zone, end_zone] =
-            game::exports_all(self.job.dll).map_err(Stop::Failed)?;
+        let [start, stop, begin_zone, end_zone] = self.exports;
         let section = Section::new().map_err(Stop::Failed)?;
         let shared = section.shared();
         section.keep_alive();
@@ -508,7 +551,12 @@ impl Run<'_> {
         let answer = self.game.call_dll("stop", &dll, stop, &[], STOP_ANSWER);
         let bits = self.good(answer)?;
         if bits != 0 {
-            return self.good(Err(self.fault_text(bits, self.job.task.light())));
+            let mut why = self.fault_text(bits, self.job.task.light());
+            // What ended the flight before that is told nowhere else.
+            if let Err(Stop::Failed(first)) = begun {
+                why += &format!("; before that: {first}");
+            }
+            return self.good(Err(why));
         }
         begun?;
         let restored = look::entries(&self.game, &image);
@@ -613,8 +661,10 @@ impl Run<'_> {
         let mut captures = false;
         let mut route_from: Option<Instant> = None;
         let mut told = 0.0;
+        let mut scripts = look::Scripts::default();
         loop {
             self.tick()?;
+            self.watch_scripts(&mut scripts, shared, from);
             if shared.faults.load(SeqCst) != 0 {
                 return Ok(());
             }
@@ -650,12 +700,16 @@ impl Run<'_> {
             }
             if route_from.is_none() && from.elapsed().as_secs_f64() > t.steady_limit_s + between {
                 return Err(Stop::Failed(format!(
-                    "the frames at the start of the route were not steady within {} s",
-                    t.steady_limit_s
+                    "the frames at the start of the route were not steady within {} s{}",
+                    t.steady_limit_s,
+                    scripts.text(from.elapsed().as_secs_f64())
                 )));
             }
             if from.elapsed().as_secs_f64() > limit {
-                return Err(Stop::Failed(format!("the flight was not over within {limit:.0} s")));
+                return Err(Stop::Failed(format!(
+                    "the flight was not over within {limit:.0} s{}",
+                    scripts.text(from.elapsed().as_secs_f64())
+                )));
             }
         }
         self.flown = 1.0;
@@ -785,8 +839,10 @@ impl Run<'_> {
         let from = Instant::now();
         let mut route_from: Option<Instant> = None;
         let mut told = 0.0;
+        let mut scripts = look::Scripts::default();
         loop {
             self.tick()?;
+            self.watch_scripts(&mut scripts, shared, from);
             if shared.faults.load(SeqCst) != 0 || shared.zone_faults.load(SeqCst) != 0 {
                 return Ok(());
             }
@@ -824,17 +880,30 @@ impl Run<'_> {
             }
             if route_from.is_none() && from.elapsed().as_secs_f64() > pre_limit {
                 return Err(Stop::Failed(format!(
-                    "the frames at the start of the route were not steady within {} s",
-                    t.steady_limit_s
+                    "the frames at the start of the route were not steady within {} s{}",
+                    t.steady_limit_s,
+                    scripts.text(from.elapsed().as_secs_f64())
                 )));
             }
             if from.elapsed().as_secs_f64() > limit {
-                return Err(Stop::Failed(format!("the flight was not over within {limit:.0} s")));
+                return Err(Stop::Failed(format!(
+                    "the flight was not over within {limit:.0} s{}",
+                    scripts.text(from.elapsed().as_secs_f64())
+                )));
             }
         }
         self.flown = 1.0;
         self.enter("route", "the route is flown");
         self.idle(0.5)
+    }
+
+    /// Tells the caller when the game stops running its scripts, and when it
+    /// goes on. Meanwhile our camera stands still too.
+    fn watch_scripts(&self, scripts: &mut look::Scripts, shared: &Shared, from: Instant) {
+        let news = scripts.see(from.elapsed().as_secs_f64(), shared.frames.load(SeqCst));
+        if let Some(news) = news {
+            self.enter(self.phase.get(), &news);
+        }
     }
 
     pub(super) fn end_capture(&mut self) -> Result<(), String> {
@@ -868,6 +937,7 @@ pub(super) fn zone_asked(zone: &Zone, timing: Timing) -> Asked {
         fov: zone.route.fov_deg,
         clock_changes: zone.route.clock_changes.clone(),
         place: zone.place.map(|p| p.array()),
+        explosions: zone.explosions(),
     }
 }
 
@@ -929,7 +999,8 @@ pub fn params(
     Ok([head, tail, cc_bytes].concat())
 }
 
-/// The `ZoneParams` with samples and clock changes behind them, as bytes.
+/// The `ZoneParams` with samples, clock changes and explosions behind them, as
+/// bytes.
 pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
     let route = &zone.route;
     let samples = route.path.samples();
@@ -938,6 +1009,7 @@ pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
         Traffic::Natural => (0, 0.0),
         Traffic::Factor(f) => (1, f),
     };
+    let blasts = zone.explosions();
     let p = ZoneParams {
         magic: MAGIC,
         size: size_of::<ZoneParams>() as u32,
@@ -956,15 +1028,23 @@ pub fn zone_params(zone_index: u32, zone: &Zone) -> Vec<u8> {
         has_traffic,
         probe_ground: if zone.scene.map_ground { 2 } else { u32::from(zone.scene.probe_ground) },
         traffic_factor,
+        explosions: blasts.len() as u32,
+        unused: 0,
     };
     // SAFETY: plain `#[repr(C)]` numbers without uninitialized gaps.
-    let (head, tail, cc_bytes) = unsafe {
+    let (head, tail, cc_bytes, blast_bytes) = unsafe {
         (
             std::slice::from_raw_parts((&raw const p).cast::<u8>(), size_of::<ZoneParams>()),
             std::slice::from_raw_parts(samples.as_ptr().cast::<u8>(), size_of_val(samples)),
             std::slice::from_raw_parts(cc.as_ptr().cast::<u8>(), size_of_val(cc.as_slice())),
+            std::slice::from_raw_parts(
+                blasts.as_ptr().cast::<u8>(),
+                size_of_val(blasts.as_slice()),
+            ),
         )
     };
     const { assert!(size_of::<ZoneParams>().is_multiple_of(align_of::<Sample>())) };
-    [head, tail, cc_bytes].concat()
+    const { assert!(size_of::<Sample>().is_multiple_of(align_of::<ExplosionParam>())) };
+    const { assert!(size_of::<ClockChangeParam>().is_multiple_of(align_of::<ExplosionParam>())) };
+    [head, tail, cc_bytes, blast_bytes].concat()
 }

@@ -21,6 +21,8 @@ impl EventSink for AppHandle {
 pub(crate) struct Landed {
     pub report: freecam::Report,
     pub log: String,
+    /// The logs that are longer than what is read of them, so `log` has only their end.
+    pub cut: Vec<String>,
     pub exit_note: Option<&'static str>,
 }
 
@@ -38,6 +40,9 @@ pub(crate) trait FlightBackend: Send + Sync {
     fn prepare(&self, _plan: &freecam::Plan) -> Result<(), String> { Ok(()) }
     /// What an exit code other than 0 means.
     fn explain_exit(&self, exit: i32) -> Option<&'static str>;
+    /// The line for its stdin that ends it early the clean way: it gives the camera back, keeps what it has
+    /// measured and closes the game. `None` for a program that can only be ended from outside.
+    fn stop_line(&self) -> Option<&'static str> { None }
     /// Reads the newest run in `runs_dir`. `exit_note` is the meaning of the exit code, which the run can take back.
     fn read(&self, runs_dir: &Path, exit: i32, exit_note: Option<&'static str>) -> Result<Landed, String>;
     /// The build's log of the run that flies now, for the live frame rate.

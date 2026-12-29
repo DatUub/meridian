@@ -14,17 +14,22 @@
 //! a cut to the normal camera, a black picture and then the game. A camera put
 //! before the picture is back is a wrong call, and so is a key in the world.
 //!
-//! Options: lag=1 fps=60 entry=bad exit=0 fly=0 enter=0 window=0 (ms
-//! before there is a window), and with a number of
+//! Options: lag=1 (frames, 1 at the least) fps=60 entry=bad exit=0 fly=0
+//! enter=0 window=0 (ms before there is a window), and with a number of
 //! camera puts (or of engine frames for `outside`) after which it happens:
 //! stick= taken= pause= inside= outside= sky=
+//! With `resume=` and a number of ms the scripts that `pause` has stopped go on
+//! after so long.
 //! With `prepare=` and a number of ms it first compiles as XEL does: it counts
 //! up on stderr, and a key is a wrong call. With stuck=1 the count stands still.
+//! With `held=` and a number of ms there is no player for so long, and it counts
+//! down on stderr how many pipelines are left; stuck=1 is for this count too.
 //! image=stamp and image=size change the image's PE header, and image=twice
 //! makes a second header.
 //! With `hidden=` and a number a hidden window of its own takes the focus from
 //! its main window so many times; with hidden=child it belongs to a child.
 //! silent=1 does not tell where the image is, and deaf=1 never closes.
+//! It ends by itself with exit code 9 after 120 s, or after `life=` seconds.
 //!
 //! With `--session_name` it is PresentMon, see `present_mon.rs`. With `launch=`
 //! it is a build that starts the game as a second process, see `launcher.rs`.
@@ -68,6 +73,8 @@ static ENTERS: AtomicU32 = AtomicU32::new(0);
 static ENTERED_MS: AtomicU32 = AtomicU32::new(0);
 /// True while simulating shader compilation (`busy=<ms>`).
 static COMPILING: AtomicBool = AtomicBool::new(false);
+/// Its pipelines are not made yet, see `held=`.
+static HELD: AtomicBool = AtomicBool::new(false);
 
 type View = ([f32; 3], [f32; 3]);
 
@@ -113,6 +120,7 @@ struct SceneState {
     police_ignore: bool,
     traffic_calls: u32,
     traffic_this_frame: [f32; 5],
+    explosions: u32,
 }
 static SCENE_STATE: Mutex<SceneState> = Mutex::new(SceneState {
     max_wanted: 5,
@@ -121,6 +129,7 @@ static SCENE_STATE: Mutex<SceneState> = Mutex::new(SceneState {
     police_ignore: false,
     traffic_calls: 0,
     traffic_this_frame: [1.0; 5],
+    explosions: 0,
 });
 
 /// The clock in minutes of the day, when it was set last, and the weathers the
@@ -181,7 +190,7 @@ fn cut_ms() -> u32 {
 }
 
 fn in_start_screens() -> bool {
-    ENTERS.load(SeqCst) < number("enter", 0)
+    HELD.load(SeqCst) || ENTERS.load(SeqCst) < number("enter", 0)
 }
 
 /// The title still loads: the flight, or the black picture after it.
@@ -244,7 +253,10 @@ unsafe fn answer(a: *mut Args, v: [f32; 3]) {
 }
 
 fn seen() -> View {
-    let lag = number("lag", 1) as usize;
+    // A camera is shown one frame late at the least. lag=0 asked for the
+    // place behind the last frame, and the panic in this command of the title
+    // ended the dummy.
+    let lag = number("lag", 1).max(1) as usize;
     let h = &CAMERA.lock().unwrap().history;
     h[h.len().saturating_sub(lag)]
 }
@@ -471,6 +483,21 @@ unsafe extern "system" fn on_road(a: *mut Args) {
         *(*a).ret = u64::from((90.0..=110.0).contains(&at[0]));
     }
 }
+/// An explosion as VIper writes it, and only while the player cannot die.
+unsafe extern "system" fn add_explosion(a: *mut Args) {
+    unsafe {
+        let c = given_scanned(a, &title::ADD_EXPLOSION);
+        let full = u64::from(1.0f32.to_bits());
+        let at = cells_to_vec(c);
+        if !at.iter().all(|v| v.is_finite()) || c[2] > 255 || c[3..8] != [0, full, 1, 0, 0] {
+            wrong("ADD_EXPLOSION cells");
+        }
+        if !PLAYER_STATE.lock().unwrap().invincible {
+            wrong("an explosion while the player can die");
+        }
+        SCENE_STATE.lock().unwrap().explosions += 1;
+    }
+}
 /// Water at 0.5 m west of 0 only.
 unsafe extern "system" fn water_height(a: *mut Args) {
     unsafe {
@@ -678,7 +705,7 @@ unsafe fn lay_out() -> usize {
         word(sec + 36, 0x6000_0020); // IMAGE_SCN_MEM_EXECUTE | READ | CODE
         let text_sec = commit(base, 0x2000, 0x2000);
         std::ptr::write_bytes(text_sec, 0xCC, 0x2000);
-        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 14] = [
+        let scanned_cmds: [(title::ScannedCommand, unsafe extern "system" fn(*mut Args)); 15] = [
             (title::CLEAR_WANTED, clear_wanted),
             (title::GET_MAX_WANTED, get_max_wanted),
             (title::SET_MAX_WANTED, set_max_wanted),
@@ -693,6 +720,7 @@ unsafe fn lay_out() -> usize {
             (title::GROUND_Z, ground_z),
             (title::WATER_HEIGHT, water_height),
             (title::ON_ROAD, on_road),
+            (title::ADD_EXPLOSION, add_explosion),
         ];
         if option("noscene").as_deref() != Some("1") {
             for (i, (c, f)) in scanned_cmds.into_iter().enumerate() {
@@ -808,9 +836,11 @@ fn play() {
             });
         }
     }
+    let (held_ms, stuck) = (number("held", 0), option("stuck").is_some());
     let frame_s = 1.0 / f64::from(number("fps", 60));
     let (pause, inside, outside) =
         (number("pause", u32::MAX), number("inside", u32::MAX), number("outside", u32::MAX));
+    let (resume_ms, mut paused_ms) = (number("resume", u32::MAX), None);
     let mut flying = number("fly", 0) > 0;
     let mut gone = false;
     CAMERA.lock().unwrap().history.push(game_view(0));
@@ -819,6 +849,11 @@ fn play() {
         let ms = begun.elapsed().as_millis() as u32;
         if busy_ms > 0 && ms >= busy_ms {
             COMPILING.store(false, SeqCst);
+        }
+        HELD.store(ms < held_ms, SeqCst);
+        if ms < held_ms && frame % 6 == 0 {
+            let left = 5000 - if stuck { 0 } else { frame };
+            eprintln!("60.0 fps; dropped per frame: 0 without a host pipeline ({left} being made)");
         }
         let compiling = COMPILING.load(SeqCst);
         word(title::ENGINE_MS).store(ms, SeqCst);
@@ -846,7 +881,7 @@ fn play() {
             // SAFETY: none. This is the crash that the test asks for.
             unsafe { (std::hint::black_box(0) as *mut u32).write_volatile(0) };
         }
-        if PUTS.load(SeqCst) < pause {
+        if PUTS.load(SeqCst) < pause || ms - *paused_ms.get_or_insert(ms) >= resume_ms {
             // Per-frame density multipliers reset to natural (1.0) each frame.
             SCENE_STATE.lock().unwrap().traffic_this_frame = [1.0; 5];
             word(title::SCRIPTS_RUN).store(1, SeqCst);
@@ -886,8 +921,8 @@ fn exit_code() -> i32 {
     let ps = PLAYER_STATE.lock().unwrap();
     let sc = SCENE_STATE.lock().unwrap();
     println!(
-        "scene_summary invincible_calls={} wanted_cleared={} traffic_calls={}",
-        ps.invincible_on_calls, sc.wanted_cleared, sc.traffic_calls
+        "scene_summary invincible_calls={} wanted_cleared={} traffic_calls={} explosions={}",
+        ps.invincible_on_calls, sc.wanted_cleared, sc.traffic_calls, sc.explosions
     );
     let scene_back = !ps.invincible
         && !sc.wanted_disabled
@@ -948,7 +983,7 @@ fn main() {
 
         std::thread::spawn(|| {
             // Nothing is left behind if a test gives up.
-            std::thread::sleep(Duration::from_secs(120));
+            std::thread::sleep(Duration::from_secs(u64::from(number("life", 120))));
             std::process::exit(9);
         });
         std::thread::sleep(Duration::from_millis(u64::from(number("window", 0))));

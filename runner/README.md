@@ -7,7 +7,7 @@ One flight (`fly --route <file.json>` or `fly --track <file.json>`):
 1. All files, the right to capture, and whether another game or build runs are checked before the game starts. Tracks that ask for unsupported scene controls (`riot`, `gang_war`, `enemies`) are refused here.
 2. The build is started. If its program starts the game as a second process, the runner finds that process by the title that it has loaded, and works with it. From 25 s on, Enter is pressed every 12 s until the game world runs, only while the game's own window is in front. **Nobody should use the PC during this time.**
 3. `runner_camera.dll` is loaded into the game. It waits until loading is over, holds time of day and weather, and puts the camera at the start of the route.
-4. For each zone of a track: any supported scene controls (`invincible`, `no_wanted`, `traffic`) are applied, the player is teleported to the zone's `place` if given, the camera moves to the start, waits for steady frames and `settle_s`, measures the camera lag, flies the route (applying any `clock_changes`), and gives everything back before the next zone.
+4. For each zone of a track: any supported scene controls (`invincible`, `no_wanted`, `traffic`, `explosions`) are applied, the player is teleported to the zone's `place` if given, the camera moves to the start, waits for steady frames and `settle_s`, measures the camera lag, flies the route (applying any `clock_changes`), and gives everything back before the next zone.
 5. PresentMon captures only this game's process; for a track, `result.json` reports each zone and pools all route frames together at the top level.
 6. Camera, time of day, weather and scene controls are given back, the game is closed the normal way, and the camera log is judged.
 
@@ -27,6 +27,16 @@ Meridian moved the zones of `meridian-city` to real streets and renamed them:
 | `river-motorway` | **the fast zone**: over the river on the elevated motorway, down its ramp and along the city avenues | up to 45 m/s, 40 m/s or more for 61 % of the time | noon, night from the middle on; clear |
 
 The camera is about 5 m above the street. The map behind the paths has no trees, lamps or signs.
+
+`routes\meridian-heavy.json` (3 zones) is the heavy track. **It has not been flown in the game yet**: its two new paths were made from numbers (`tools\heavy_routes.py`), and its explosions were tried only against the stand-in game of the tests.
+
+| Zone | What it shows | Speed | Light and weather |
+|---|---|---|---|
+| `sky-run` | a flight like a plane's over the whole city, 250 to 310 m high, 12 km | 81 m/s | noon, night from the middle on; clear |
+| `blast-plaza` | one turn around a plaza with full traffic, while 76 explosions go off around the player, one every 0.7 s | 3 m/s | noon, night from the middle on; clear |
+| `river-motorway` | the fast zone of `meridian-city`, unchanged | up to 45 m/s | noon, night from the middle on; clear |
+
+The player cannot die and is not wanted in the first two zones. If the game does not have the explosion command, `blast-plaza` fails and says so; nothing is measured as if it had worked.
 
 ## Record a route
 

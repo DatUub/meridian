@@ -31,6 +31,7 @@ fn asked() -> Asked {
         fov: None,
         clock_changes: vec![],
         place: None,
+        explosions: vec![],
     }
 }
 
@@ -212,6 +213,31 @@ fn a_wrong_route_time_fails() {
     }
 }
 
+/// Windows held the program between its look at the clock and its put.
+#[test]
+fn a_short_pause_is_a_note_and_more_than_that_fails() {
+    let pause = |frames: &[u32], s: f64| {
+        with(|l| {
+            for n in frames {
+                let write = l.frames[(ROUTE_AT + n) as usize].write.as_mut().unwrap();
+                write.done += (s * TICKS as f64) as i64;
+            }
+        })
+    };
+    let noted = |v: &Verdict| v.notes.iter().any(|n| n.contains("route frames were late"));
+    // 20 s at 60 frames per second: 1200 frames, so two may be late.
+    assert!(!noted(&GOOD.judge()));
+    for frames in [&[100][..], &[100, 900], &[100, 101]] {
+        let v = pause(frames, 0.0084);
+        passes(&v);
+        assert!(noted(&v), "{:#?}", v.notes);
+    }
+    fails(&pause(&[100, 500, 900], 0.0084), "off the real clock");
+    passes(&pause(&[100], 0.019));
+    fails(&pause(&[100], 0.021), "off the real clock");
+    fails(&with(|l| l.frames[600].write.as_mut().unwrap().t = f64::NAN), "off the real clock");
+}
+
 #[test]
 fn a_put_that_is_not_the_plans_pose_fails() {
     let v = with(|l| l.frames[600].write.as_mut().unwrap().pos[2] += 0.01);
@@ -358,6 +384,35 @@ fn a_log_with_something_missing_fails() {
     fails(&with(|l| l.samples = 4), "of another route");
     fails(&with(|l| l.timing.steady_s = 9.0), "of other settings");
     fails(&with(|l| l.meant = Some((5, 5))), "of other settings");
+}
+
+#[test]
+fn every_explosion_of_the_scene_has_to_be_in_the_log() {
+    let blast = |t, x| ExplosionParam { t, pos: [x, 720.0, 36.0], kind: 0 };
+    let scene = Asked { explosions: vec![blast(2.0, 500.0), blast(9.0, 520.0)], ..asked() };
+    let good = GOOD.log();
+    let with = |set_off: &[ExplosionParam]| {
+        judge(&Log { explosions: set_off.to_vec(), ..good.clone() }, &scene)
+    };
+    // Each one with the first frame after its time.
+    let v = with(&[blast(2.01, 500.0), blast(9.01, 520.0)]);
+    passes(&v);
+    assert!(!v.notes.iter().any(|n| n.contains("explosion")), "{:?}", v.notes);
+    fails(&with(&[blast(2.01, 500.0)]), "1 explosions were set off, the scene has 2");
+    fails(&with(&[]), "0 explosions were set off");
+    // At another place, of another kind, or before its time.
+    fails(&with(&[blast(2.01, 500.0), blast(9.01, 521.0)]), "explosion 2 in the log");
+    let other_kind = ExplosionParam { kind: 1, ..blast(2.01, 500.0) };
+    fails(&with(&[other_kind, blast(9.01, 520.0)]), "explosion 1 in the log");
+    fails(&with(&[blast(1.9, 500.0), blast(9.01, 520.0)]), "explosion 1 in the log");
+    // A long frame holds one back. That is named, and it is no failure.
+    let v = with(&[blast(2.01, 500.0), blast(10.5, 520.0)]);
+    passes(&v);
+    let late = "an explosion came 1.50 s after its time";
+    assert!(v.notes.iter().any(|n| n == late), "{:?}", v.notes);
+    // A flight without a scene has none.
+    let v = judge(&Log { explosions: vec![blast(2.0, 500.0)], ..good.clone() }, &asked());
+    fails(&v, "1 explosions were set off, the scene has 0");
 }
 
 /// No flight counts if its log does not show the end of loading.

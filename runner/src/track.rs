@@ -10,11 +10,15 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha2::Digest as _;
 
 use crate::route::{MAX_PLACE_M, Route};
+use crate::shared::ExplosionParam;
 
 pub const MAX_ZONES: usize = 64;
 pub const MAX_SETTLE_S: f64 = 300.0;
 pub const MAX_ENEMIES: usize = 256;
 const MAX_ENEMY_OFFSET_M: f64 = 1000.0;
+pub const MAX_EXPLOSIONS: usize = 256;
+/// The title's table of explosions has no more entries than this.
+pub const MAX_EXPLOSION_KIND: u32 = 255;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +94,20 @@ struct EnemyFile {
     north_m: f64,
 }
 
+/// An explosion at a place given from the zone's `place`, when the route
+/// reaches `t`.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Explosion {
+    pub t: f64,
+    pub east_m: f64,
+    pub north_m: f64,
+    #[serde(default)]
+    pub up_m: f64,
+    #[serde(default)]
+    pub kind: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
     pub invincible: bool,
@@ -102,6 +120,8 @@ pub struct Scene {
     pub riot: bool,
     pub gang_war: bool,
     pub enemies: Vec<Enemy>,
+    /// In the order of their times.
+    pub explosions: Vec<Explosion>,
 }
 
 impl Scene {
@@ -145,6 +165,8 @@ struct SceneFile {
     gang_war: bool,
     #[serde(default)]
     enemies: Vec<EnemyFile>,
+    #[serde(default)]
+    explosions: Vec<Explosion>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +198,20 @@ pub struct Zone {
     pub place: Option<Place>,
     pub settle_s: Option<f64>,
     pub scene: Scene,
+}
+
+impl Zone {
+    /// The zone's explosions where they are in the world. The starter hands
+    /// these to the DLL, and the judge looks for the same ones in the log.
+    pub fn explosions(&self) -> Vec<ExplosionParam> {
+        let Some(at) = self.place else { return vec![] };
+        let world = |e: &Explosion| ExplosionParam {
+            t: e.t,
+            pos: [at.x + e.east_m, at.y + e.north_m, at.z + e.up_m].map(|v| v as f32),
+            kind: e.kind,
+        };
+        self.scene.explosions.iter().map(world).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -238,7 +274,7 @@ impl Track {
             if !names.insert(name.clone()) {
                 return Err(format!("zone {z_num}: duplicate zone name {name:?}"));
             }
-            let scene = parse_scene(z.scene, route.path.seconds())
+            let scene = parse_scene(z.scene, route.path.seconds(), z.place.is_some())
                 .map_err(|e| format!("zone {z_num} ({name}): {e}"))?;
             zones.push(Zone {
                 name,
@@ -264,10 +300,11 @@ impl Track {
     }
 }
 
-fn parse_scene(s: SceneFile, route_s: f64) -> Result<Scene, String> {
+fn parse_scene(s: SceneFile, route_s: f64, has_place: bool) -> Result<Scene, String> {
     if s.enemies.len() > MAX_ENEMIES {
         return Err(format!("more than {MAX_ENEMIES} enemies"));
     }
+    check_explosions(&s, route_s, has_place)?;
     let mut enemies = Vec::with_capacity(s.enemies.len());
     for (i, e) in s.enemies.into_iter().enumerate() {
         if !e.t.is_finite() || !(0.0..=route_s).contains(&e.t) {
@@ -303,7 +340,44 @@ fn parse_scene(s: SceneFile, route_s: f64) -> Result<Scene, String> {
         riot: s.riot,
         gang_war: s.gang_war,
         enemies,
+        explosions: s.explosions,
     })
+}
+
+/// Explosions are placed from the zone's `place`, where the player stands. So
+/// there has to be one, and the player must not die of them: a dead player
+/// ends the zone in a way that no check here sees.
+fn check_explosions(s: &SceneFile, route_s: f64, has_place: bool) -> Result<(), String> {
+    if s.explosions.is_empty() {
+        return Ok(());
+    }
+    if s.explosions.len() > MAX_EXPLOSIONS {
+        return Err(format!("more than {MAX_EXPLOSIONS} explosions"));
+    }
+    if !has_place {
+        return Err("explosions need a place: they are given in metres from it".into());
+    }
+    if !s.invincible {
+        return Err("explosions need invincible: the player stands among them".into());
+    }
+    let mut before = 0.0;
+    for (i, e) in s.explosions.iter().enumerate() {
+        if !e.t.is_finite() || !(0.0..=route_s).contains(&e.t) {
+            return Err(format!("explosions[{i}] t={} is outside 0..={route_s}", e.t));
+        }
+        if e.t < before {
+            return Err(format!("explosions[{i}] t={} is before the one ahead of it", e.t));
+        }
+        before = e.t;
+        let far = |v: f64| !v.is_finite() || v.abs() > MAX_ENEMY_OFFSET_M;
+        if far(e.east_m) || far(e.north_m) || far(e.up_m) {
+            return Err(format!("explosions[{i}] offset is out of range"));
+        }
+        if e.kind > MAX_EXPLOSION_KIND {
+            return Err(format!("explosions[{i}] kind {} is over {MAX_EXPLOSION_KIND}", e.kind));
+        }
+    }
+    Ok(())
 }
 
 fn check_relative_route(route: &str) -> Result<(), String> {
@@ -407,6 +481,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    const PLACE: &str = r#""place":{"x":100.0,"y":-200.0,"z":10.0},"#;
+
+    /// A track with one zone on `a.json` and these explosions.
+    fn blasts(place: &str, invincible: &str, explosions: &str) -> &'static str {
+        format!(
+            r#"{{"schema":1,"name":"x","origin":"o","zones":[{{"route":"a.json",{place}
+            "scene":{{"invincible":{invincible},"explosions":[{explosions}]}}}}]}}"#
+        )
+        .leak()
+    }
+
+    #[test]
+    fn explosions_are_placed_from_the_zones_place() {
+        let dir = temp_dir("blast");
+        std::fs::write(dir.join("a.json"), ROUTE_A).unwrap();
+        let tp = dir.join("t.json");
+        let two = r#"{"t":0.0,"east_m":12.5,"north_m":-3.0},
+            {"t":5.0,"east_m":-20.0,"north_m":8.0,"up_m":1.5,"kind":4}"#;
+        std::fs::write(&tp, blasts(PLACE, "true", two)).unwrap();
+        let track = Track::load(&tp).unwrap();
+        assert!(track.check_supported().is_ok());
+        let at = |t, pos, kind| ExplosionParam { t, pos, kind };
+        assert_eq!(
+            track.zones[0].explosions(),
+            [at(0.0, [112.5, -203.0, 10.0], 0), at(5.0, [80.0, -192.0, 11.5], 4)]
+        );
+        // The explosions are in the track file, and so in the hash of the track.
+        std::fs::write(&tp, blasts(PLACE, "true", &two.replace("12.5", "13.5"))).unwrap();
+        assert_ne!(Track::load(&tp).unwrap().sha256, track.sha256);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn bad_tracks_are_refused() {
         let dir = temp_dir("bad");
@@ -439,6 +545,28 @@ mod tests {
             (
                 r#"{"schema":1,"name":"x","origin":"o","zones":[{"route":"a.json","scene":{"traffic":"heavy"}}]}"#,
                 "natural",
+            ),
+            (blasts("", "true", r#"{"t":1.0,"east_m":20.0,"north_m":0.0}"#), "need a place"),
+            (blasts(PLACE, "false", r#"{"t":1.0,"east_m":20.0,"north_m":0.0}"#), "need invincible"),
+            // The route is 5 s long.
+            (blasts(PLACE, "true", r#"{"t":5.5,"east_m":20.0,"north_m":0.0}"#), "outside 0..=5"),
+            (blasts(PLACE, "true", r#"{"t":-1.0,"east_m":20.0,"north_m":0.0}"#), "outside 0..=5"),
+            (
+                blasts(
+                    PLACE,
+                    "true",
+                    r#"{"t":2.0,"east_m":20.0,"north_m":0.0},{"t":1.0,"east_m":20.0,"north_m":0.0}"#,
+                ),
+                "explosions[1] t=1 is before",
+            ),
+            (blasts(PLACE, "true", r#"{"t":1.0,"east_m":2000.0,"north_m":0.0}"#), "out of range"),
+            (
+                blasts(PLACE, "true", r#"{"t":1.0,"east_m":20.0,"north_m":0.0,"kind":300}"#),
+                "kind 300",
+            ),
+            (
+                blasts(PLACE, "true", r#"{"t":1.0,"east_m":20.0,"north_m":0.0,"size":2.0}"#),
+                "unknown field",
             ),
         ] {
             let tp = dir.join("t.json");
@@ -484,6 +612,31 @@ mod tests {
             ]
         );
         assert!(city.check_supported().is_ok());
+
+        let heavy = Track::load(&routes.join("meridian-heavy.json")).unwrap();
+        let names: Vec<&str> = heavy.zones.iter().map(|z| z.name.as_str()).collect();
+        assert_eq!(heavy.name, "meridian-heavy");
+        assert_eq!(names, ["sky-run", "blast-plaza", "river-motorway"]);
+        assert!(heavy.zones.iter().all(|z| z.place.is_some() && z.settle_s == Some(6.0)));
+        assert!(heavy.check_supported().is_ok());
+        let seconds: Vec<f64> = heavy.zones.iter().map(|z| z.route.path.seconds()).collect();
+        assert_eq!(seconds[..2], [150.0, 60.0]);
+        // The fast flight stays high, and far from the place where a fast flight once hung a GPU.
+        let sky = heavy.zones[0].route.path.samples();
+        assert!(sky.iter().all(|s| (250.0..=310.0).contains(&s.z)));
+        assert!(sky.iter().all(|s| (s.x + 4600.0).hypot(s.y + 2850.0) > 1500.0));
+        // The plaza has the explosions, and a player who lives through them.
+        let plaza = &heavy.zones[1];
+        assert!(plaza.scene.invincible && plaza.scene.no_wanted);
+        assert_eq!(plaza.scene.traffic, Traffic::Factor(1.0));
+        let blasts = plaza.explosions();
+        assert_eq!((blasts.len(), blasts[0].t, blasts[75].t), (76, 4.0, 56.5));
+        let (at, far) = (plaza.place.unwrap(), |v: f32, o: f64| (f64::from(v) - o).abs());
+        assert!(blasts.iter().all(|e| far(e.pos[0], at.x).hypot(far(e.pos[1], at.y)) >= 12.0));
+        // The third zone is the one of the city track, file and place.
+        let (third, sixth) = (&heavy.zones[2], &city.zones[5]);
+        assert_eq!((&third.route_sha256, third.place), (&sixth.route_sha256, sixth.place));
+        assert!(third.scene == Scene::default());
 
         let riot = Track::load(&routes.join("meridian-riot.json")).unwrap();
         assert_eq!(riot.name, "meridian-riot");

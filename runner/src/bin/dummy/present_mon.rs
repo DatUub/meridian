@@ -15,7 +15,8 @@ pub fn after(name: &str) -> Option<String> {
 /// What the runner asks of PresentMon: one session of a name, which another
 /// call ends, and then a file with one row per frame of the wanted process,
 /// 60 per second. A session named `...denied` fails like one without rights,
-/// and one named `...half` notes only the first half of the time.
+/// one named `...half` notes only the first half of the time, and one named
+/// `...nogpu` has `NA` for the time of the GPU.
 pub fn run(session: &str) -> i32 {
     let name: Vec<u16> = format!("Local\\{session}\0").encode_utf16().collect();
     let has = |option: &str| std::env::args().any(|a| a == option);
@@ -56,9 +57,10 @@ pub fn run(session: &str) -> i32 {
         "\u{feff}Application,ProcessID,SwapChainAddress,PresentRuntime,MsBetweenPresents,\
          CPUStartQPC,MsGPUBusy\n",
     );
+    let gpu = if session.ends_with("nogpu") { "NA" } else { "8.5000" };
     let mut at = from;
     while at < to {
-        csv += &format!("<unknown>,{pid},0x1,Other,16.6666666666667,{at},8.5000\n");
+        csv += &format!("<unknown>,{pid},0x1,Other,16.6666666666667,{at},{gpu}\n");
         at += ticks_per_s / 60;
     }
     std::fs::write(file, csv).unwrap();

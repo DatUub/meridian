@@ -167,7 +167,7 @@ Without these rights the flight still starts, with the heap that is active. The 
 
 A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **Tracks** have several zones, flown one after another in the same start of the game. `meridian-city` is the default. Its six zones are `waterfront-towers`, `beach-boulevard`, `stadium-blocks`, `canal-district`, `high-rise-street` and the fast `river-motorway`. The camera flies about 5 m above city streets, with noon, night, changes between them during the flight, and rain in two zones. A result has the numbers of every zone and of the whole track.
+- **Tracks** have several zones, flown one after another in the same start of the game. `meridian-city` is the default. Its six zones are `waterfront-towers`, `beach-boulevard`, `stadium-blocks`, `canal-district`, `high-rise-street` and the fast `river-motorway`. The camera flies about 5 m above city streets, with noon, night, changes between them during the flight, and rain in two zones. A result has the numbers of every zone and of the whole track. `meridian-heavy` is the heavy track, **not flown in the game yet**: `sky-run` flies like a plane over the whole city at 81 m/s, `blast-plaza` turns around a plaza with full traffic while 76 explosions go off, and `river-motorway` ends it.
 - **Routes** are single flights. `station-pan` comes with Meridian, and you can record your own on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination.
 
 The choice also counts for flights from the queue. Every result records the SHA-256 of its track or route, and results of different ones are never compared with each other.
@@ -249,6 +249,7 @@ A receipt of the kit can have more or fewer of these fields.
 | `parity` | `status` and `detail` |
 | `findings` | List of `what` and `evidence` |
 | `closest_values` | Settings the build refused: `key`, `want`, `used` |
+| `cut_logs` | A sentence for each log of the game that was longer than the 16 MB that the check reads, so that only its end was checked. Empty when all of it was read |
 | `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
 
 **Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `elevation_cancelled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
@@ -356,7 +357,7 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 Build the native Windows UI and companion tools with `cargo build --release --locked -p meridian-egui -p meridian --bins`.
 
-`python tools/package.py release target/release/meridian-egui.exe out` makes two zips with the same program:
+`python tools/package.py release target/release/meridian-egui.exe out` makes two zips with the same program. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
 
 - `Meridian-<version>-win-x64.zip` is the download.
 - `Meridian-<version>-update-win-x64.zip` is what the in-app updater installs. It keeps the `Dora Bench/Dora-Bench.exe` layout, because the updater of v0.2.0-rc3a refuses any other.

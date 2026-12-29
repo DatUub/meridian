@@ -16,6 +16,22 @@ fn stage(src: &Path, dest: &Path) {
     }
 }
 
+/// The flags for the runner's own build when the app is built with `--remap-path-prefix`, else none. The app's flags
+/// would replace the runner's, which ask for the static C runtime. Without them the runner carries the folders of
+/// this PC, and `tools/package.py` refuses it. So only what hides the folders goes along.
+fn runner_flags(app: &str) -> Option<String> {
+    let mut flags = vec!["-Ctarget-feature=+crt-static".to_string()];
+    let mut given = app.split('\x1f');
+    while let Some(flag) = given.next() {
+        if flag == "--remap-path-prefix" {
+            flags.extend(given.next().map(|what| format!("--remap-path-prefix={what}")));
+        } else if flag.starts_with("--remap-path-prefix=") {
+            flags.push(flag.to_string());
+        }
+    }
+    (flags.len() > 1).then(|| flags.join("\x1f"))
+}
+
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").unwrap() != "windows" {
         return;
@@ -47,6 +63,8 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={}", runner.join(file).display());
     }
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     // The runner is a standalone workspace with its own static CRT configuration.
     // Keep it optimized even for a debug frontend, as in the shipping package.
     let target = env::var("TARGET").unwrap();
@@ -65,6 +83,9 @@ fn main() {
             "--target-dir",
             "target",
         ]);
+    if let Some(flags) = runner_flags(&env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default()) {
+        cargo.env("CARGO_ENCODED_RUSTFLAGS", flags);
+    }
     let mut artifacts = runner.join("target");
     if target != env::var("HOST").unwrap() {
         cargo.args(["--target", &target]);

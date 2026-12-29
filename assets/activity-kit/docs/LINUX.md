@@ -71,7 +71,7 @@ sh run-linux.sh --only <name>
 
 One build takes about an hour for both consoles, plus the first shader compile. To test one console first, set
 `"consoles": ["series-s"]`. Don't use the PC while it runs: keys are only pressed while the game is in front. Ctrl+C
-stops it.
+stops it: the game is closed, and the build that was running is run again at the next start.
 
 Each build gets its own Proton folder in `builds_dir/proton/<name>`, so your games and their Proton folders stay as
 they are.

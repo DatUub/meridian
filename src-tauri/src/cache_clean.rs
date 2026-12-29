@@ -127,7 +127,11 @@ fn has_translated_modules(dir: &Path) -> bool {
 }
 
 /// All shader caches in the build folders, the largest first.
-fn find(known: &Known) -> Vec<Cache> {
+fn find(known: &Known) -> Vec<Cache> { find_of(known, None) }
+
+/// With `only`, the caches of that one build. The others are not measured: the size of a cache is a walk over all
+/// its files, and every cache of every build was walked to delete one build or to ask whether it has a cache.
+fn find_of(known: &Known, only: Option<&str>) -> Vec<Cache> {
     let mut owners: Vec<(&PathBuf, PathBuf, bool)> = Vec::new();
     for work in &known.works {
         for (owner, is_freecam) in [(work.join("cache"), false), (work.join("freecam").join("cache"), true)] {
@@ -151,6 +155,7 @@ fn find(known: &Known) -> Vec<Cache> {
                 if !known.had_build(work, &name) && !has_translated_modules(&dir) { continue; }
                 (name, None)
             };
+            if only.is_some_and(|only| !slug.eq_ignore_ascii_case(only)) { continue; }
             let size = measure(&dir);
             if size.files == 0 && !size.unreadable { continue; }
             let refused = if size.foreign || known.keep.iter().any(|keep| keep.starts_with(&dir)) {
@@ -171,14 +176,16 @@ fn gb(bytes: u64) -> f64 { (bytes as f64 / (1u64 << 30) as f64 * 100.0).round() 
 
 /// Whether a build of this name has a cache, also one that is no longer in Meridian.
 pub(crate) fn has_cache_of(state: &Value, slug: &str) -> bool {
-    find(&Known::of(state)).iter().any(|cache| cache.slug.eq_ignore_ascii_case(slug))
+    !find_of(&Known::of(state), Some(slug)).is_empty()
 }
 
 /// Measures the caches and, unless `dry_run`, deletes those in `scope`. The caller makes sure that nothing runs.
 pub(crate) fn clean(state: &Value, scope: &Scope, dry_run: bool) -> Value { clean_known(&Known::of(state), scope, dry_run) }
 
-fn clean_known(known: &Known, scope: &Scope, dry_run: bool) -> Value {
-    let caches = find(known);
+fn clean_known(known: &Known, scope: &Scope, dry_run: bool) -> Value { clean_found(find(known), scope, dry_run) }
+
+/// `caches` are all that the totals of the report count.
+fn clean_found(caches: Vec<Cache>, scope: &Scope, dry_run: bool) -> Value {
     let wanted = |cache: &&Cache| match scope {
         Scope::Inactive => cache.inactive.is_some(),
         Scope::All => true,
@@ -251,7 +258,8 @@ pub(crate) fn delete_build_files(state: &Value, work: &Path, slug: &str) -> Vec<
         if needed || fs::remove_dir_all(&dir).is_err() { left.push(entry.file_name().to_string_lossy().into_owned()); }
     }
     let _ = fs::remove_file(work.join("build-info").join(format!("{slug}.json")));
-    let caches = clean_known(&known, &Scope::Build(slug.to_string()), false);
+    // Only what was freed and what is left is read here, not the totals, so the other builds are not measured.
+    let caches = clean_found(find_of(&known, Some(slug)), &Scope::Build(slug.to_string()), false);
     if caches["files_left"] != 0 || caches["skipped"].as_array().is_some_and(|skipped| !skipped.is_empty()) { left.push("shader cache".to_string()); }
     left
 }
@@ -460,5 +468,23 @@ mod tests {
         let report = clean(&state, &Scope::Inactive, false);
         assert_eq!(builds(&report, "caches"), ["lost-1/series-s", "removed-1"]);
         assert_eq!(caches.map(|dir| dir.exists()), [true, false, false]);
+    }
+
+    #[test]
+    fn one_build_is_found_without_the_others() {
+        let folder = ScratchFolder::new("cache-find").unwrap();
+        let work = &folder.0;
+        for dir in ["cache/demo-1", "freecam/cache/demo-1-series-s", "cache/demo-10", "freecam/cache/demo-10-series-x"] { cache(work.join(dir)); }
+        fs::create_dir_all(work.join("cache/demo-2")).unwrap();
+        let known = known(work, &["demo-1", "demo-10", "demo-2"], &[]);
+        let found = |only: Option<&str>| {
+            let mut dirs: Vec<String> = find_of(&known, only).iter().map(|cache| cache.dir.file_name().unwrap().to_string_lossy().into_owned()).collect();
+            dirs.sort();
+            dirs
+        };
+        assert_eq!(found(Some("DEMO-1")), ["demo-1", "demo-1-series-s"]);
+        assert_eq!(found(Some("demo")), Vec::<String>::new(), "only the whole name");
+        assert_eq!(found(Some("demo-2")), Vec::<String>::new(), "an empty folder is no cache");
+        assert_eq!(found(None).len(), 4);
     }
 }

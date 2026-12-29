@@ -4372,7 +4372,8 @@
       state = await api().get_state();
       renderAll();
       setStatus(state.status || "Ready");
-      if (state.load_error) { toast(state.load_error); showBenchNotice(state.load_error); }
+      const problem = state.load_error || state.settings_lost;
+      if (problem) { toast(problem); showBenchNotice(problem); }
     } catch (err) {
       setStatus("Load error: " + String(err));
     }

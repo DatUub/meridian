@@ -812,6 +812,9 @@ fn runner_args_for_build(slug: &str, nvidia_heap_mb: Option<u32>) -> Vec<String>
 
 /// Set in a state that stands in for saved settings Meridian could not read. Such a state is never saved.
 const LOAD_ERROR: &str = "load_error";
+/// Set in the empty state that stands in for a settings file with something else in it than settings. It is not saved,
+/// but the state is: from then on there are settings again.
+const SETTINGS_LOST: &str = "settings_lost";
 
 fn read_state() -> Value {
     read_state_from(&state_path())
@@ -821,6 +824,7 @@ fn read_state_from(path: &Path) -> Value {
     let text = fs::read(path);
     let load_error = text.as_ref().err().filter(|err| err.kind() != std::io::ErrorKind::NotFound)
         .map(|err| settings_blocked_message(path, err));
+    let mut lost = None;
     if let Ok(text) = text {
         if let Ok(mut state) = serde_json::from_slice::<Value>(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text)) {
             if state.get("projects").and_then(|v| v.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
@@ -831,7 +835,9 @@ fn read_state_from(path: &Path) -> Value {
             }
         }
         // The next save replaces this file, so keep what was in it.
-        let _ = fs::write(path.with_extension("json.broken"), &text);
+        let copy = path.with_extension("json.broken");
+        let kept = fs::write(&copy, &text).map_or(String::new(), |()| format!(" What was in the file is kept in {}.", display_path(&copy)));
+        lost = Some(format!("Meridian could not use its saved settings in {}, so it started with empty ones.{kept}", display_path(path)));
     }
     let mut state = json!({
         "active": 0,
@@ -857,6 +863,7 @@ fn read_state_from(path: &Path) -> Value {
         QUEUE_ON_FREECAM: true
     });
     if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
+    if let Some(message) = lost { state[SETTINGS_LOST] = json!(message); }
     state
 }
 
@@ -874,6 +881,7 @@ fn state_for_save(state: &Value) -> Value {
     let mut clean = state.clone();
     if let Some(obj) = clean.as_object_mut() {
         obj.remove("telemetry_allowed");
+        obj.remove(SETTINGS_LOST);
     }
     if let Some(projects) = clean.get_mut("projects").and_then(|v| v.as_array_mut()) {
         for project in projects {
@@ -3989,7 +3997,9 @@ fn load_project_state(state: State<'_, AppState>) -> Value {
     let st = read_state();
     let project = active_project(&st);
     let mut loaded = full_state(project, &st, live_status(&state), "Ready");
-    if let Some(message) = st.get(LOAD_ERROR) { loaded[LOAD_ERROR] = message.clone(); }
+    for key in [LOAD_ERROR, SETTINGS_LOST] {
+        if let Some(message) = st.get(key) { loaded[key] = message.clone(); }
+    }
     loaded
 }
 
@@ -9310,7 +9320,11 @@ mod tests {
         assert_eq!(read_state_from(&path), saved);
 
         fs::write(&path, "{ half a fi").unwrap();
-        write_state_to(&path, &read_state_from(&path)).unwrap();
+        let empty = read_state_from(&path);
+        let said = empty[SETTINGS_LOST].as_str().unwrap();
+        assert!(said.contains("started with empty ones") && said.contains("projects.json.broken"), "{said}");
+        write_state_to(&path, &empty).unwrap();
+        assert!(read_state_from(&path).get(SETTINGS_LOST).is_none(), "said until there are settings again");
         assert_eq!(fs::read_to_string(path.with_extension("json.broken")).unwrap(), "{ half a fi");
     }
 

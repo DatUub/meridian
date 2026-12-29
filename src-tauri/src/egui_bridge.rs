@@ -14,7 +14,9 @@ fn snapshot_with_status(status: &str) -> Value {
     let mut data = full_state(project, &state, live_snapshot(), status);
     data["freecam"] = freecam_run::freecam_state_sync();
     data["pcSpec"] = pc_spec(true).unwrap_or_else(|| json!({"pending": true}));
-    if let Some(message) = state.get(LOAD_ERROR) { data[LOAD_ERROR] = message.clone(); }
+    for key in [LOAD_ERROR, SETTINGS_LOST] {
+        if let Some(message) = state.get(key) { data[key] = message.clone(); }
+    }
     data
 }
 
@@ -453,7 +455,7 @@ fn another_program_does_not_carry_the_version_of_the_repository() {
     let row = &project["run_queue"][0];
     assert_eq!((&row["id"], &row["slug"], &row["revision"], &row["exe_path"]), (&json!("keep"), &json!(slug), &json!("local"), &json!(exe)));
     assert_eq!(project["run_queue"][1]["slug"], "other");
-    let info = flight_zip::build_info_for(&project, &slug, "Mine");
+    let info = flight_zip::build_info_for(&project, &slug, "Mine", None);
     assert_eq!((&info["version"], &info["source"]), (&json!("local"), &json!("")));
     assert_eq!(info["commit"], json!(sha256_file(&exe)));
     let names = |project: &Value| ["demo", slug.as_str()].map(|slug| project_builds(project).iter().find(|card| card["slug"] == slug).unwrap()["name"].clone());

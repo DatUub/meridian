@@ -256,10 +256,11 @@ impl MeridianApp {
     }
 
     /// Why Meridian could not read its saved settings. Empty ones stand in for them and nothing is saved until it can,
-    /// so each page says it again.
+    /// so each page says it again. Settings that were damaged are said too, until something is saved.
     fn load_error(&self) -> Option<Notice> {
-        let text = s(&self.snapshot, "load_error");
-        (!text.is_empty()).then(|| Notice { text: text.to_string(), tone: Tone::Red })
+        [("load_error", Tone::Red), ("settings_lost", Tone::Amber)].into_iter()
+            .map(|(key, tone)| Notice { text: s(&self.snapshot, key).to_string(), tone })
+            .find(|notice| !notice.text.is_empty())
     }
 
     pub(crate) fn refresh_snapshot(&mut self, ctx: &Context) {
@@ -1032,6 +1033,8 @@ fn settings_that_cannot_be_read_are_said_on_every_page() {
         app.navigate(view);
     }
     assert!(app.notice.is_some());
+    let lost = MeridianApp::from_snapshot(&Context::default(), serde_json::json!({"settings_lost":"Started with empty ones."})).notice.unwrap();
+    assert_eq!((lost.text.as_str(), lost.tone), ("Started with empty ones.", Tone::Amber));
 }
 
 #[test]

@@ -463,7 +463,7 @@ fn shadow_preflight_uses_unlinked_probe_and_reports_side_by_side() {
 #[test]
 fn shadow_audit_and_crash_diffs_are_privacy_safe() {
     let log = "profile=series-s internal=1280x720 output=1920x1080 upscaler=title scale_override=false\n\
-               device hung C:\\Users\\Alice\\AppData\\game.log TOKEN=super-secret\n";
+               device hung C:\\Users\\Jane\\AppData\\game.log TOKEN=super-secret\n";
     let csv = good_csv();
     let audit = format_audit_diff(
         &LegacyAuditView {
@@ -487,7 +487,7 @@ fn shadow_audit_and_crash_diffs_are_privacy_safe() {
     assert!(audit.contains("clean_room:"));
     assert!(audit.contains("baseline=pass"));
     assert!(audit.contains("device_or_driver_loss"));
-    assert!(!audit.contains("Alice"));
+    assert!(!audit.contains("Jane"));
     assert!(!audit.contains("super-secret"));
     assert!(!audit.contains("C:\\Users"));
 
@@ -502,7 +502,7 @@ fn shadow_audit_and_crash_diffs_are_privacy_safe() {
     assert!(crash.contains("clean-room-shadow crash:"));
     assert!(crash.contains("legacy: crash=gpu_device_hung"));
     assert!(crash.contains("crash_agree=true"));
-    assert!(!crash.contains("Alice"));
+    assert!(!crash.contains("Jane"));
 
     let scrubbed = privacy_safe("open C:\\Users\\Bob\\secret.txt and /home/bob/game.log");
     assert!(!scrubbed.contains("Bob"));

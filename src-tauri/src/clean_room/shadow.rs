@@ -214,23 +214,94 @@ pub fn format_crash_diff(
     ))
 }
 
+#[derive(Default)]
+struct DrawReadings {
+    count: usize,
+    sum: f64,
+}
+
+impl DrawReadings {
+    fn summary(&self) -> String {
+        if self.count == 0 {
+            return "0 avg=unknown".into();
+        }
+        format!("{} avg={:.4}", self.count, self.sum / self.count as f64)
+    }
+}
+
+// Descriptive settings never supply evidence to check_kv_baseline.
+fn telemetry_summary(warmup: &str, measured: &str, partial: bool) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static FIELDS: OnceLock<Regex> = OnceLock::new();
+    let fields = FIELDS.get_or_init(|| Regex::new(concat!(
+        r"(?im)\bdropped per frame:\s*([0-9]*\.?[0-9]+)\s+without a host pipeline\b",
+        r"|\bfeatures=\[(series_[sx])(?:,|\])",
+        r"|^(?:resolution[^\n]*?output size this run:|ui layout\s+output)\s+([0-9]+x[0-9]+)",
+        r"|\bupscaler=([a-z0-9_(). -]{1,48})(?:,|\s*$|\s+\w+=)"
+    )).unwrap());
+    let mut warm = DrawReadings::default();
+    let mut run = DrawReadings::default();
+    let (mut profile, mut output, mut upscaler) = ("unknown", "unknown", "unknown");
+    let mut override_value = "unknown";
+    for (log, stats) in [(warmup, &mut warm), (measured, &mut run)] {
+        for caps in fields.captures_iter(log) {
+            if let Some(value) = caps.get(1) {
+                if let Ok(n) = value.as_str().parse::<f64>() {
+                    if n.is_finite() {
+                        stats.count += 1;
+                        stats.sum += n;
+                    }
+                }
+            } else if let Some(value) = caps.get(2) {
+                profile = value.as_str();
+            } else if let Some(value) = caps.get(3) {
+                output = value.as_str();
+            } else if let Some(value) = caps.get(4) {
+                let setting = value.as_str().trim();
+                if let Some(value) = setting.strip_suffix(" (LARP_UPSCALER)") {
+                    override_value = value;
+                } else {
+                    upscaler = setting;
+                }
+            }
+        }
+    }
+    let all = DrawReadings { count: warm.count + run.count, sum: warm.sum + run.sum };
+    let mut text = format!("dropped_draws: warmup_count={} measured_count={} combined_count={}",
+        warm.summary(), run.summary(), all.summary());
+    if partial {
+        text.push_str(&format!("\n  partial: profile={profile} output={output} upscaler={upscaler:?} upscaler_override={override_value:?}"));
+    }
+    text
+}
+
 /// Match an applied replacement event, not configuration or a folder scan.
 fn shader_replaced(log: &str) -> bool {
     use regex::Regex;
     use std::sync::OnceLock;
-    static ANSI: OnceLock<Regex> = OnceLock::new();
     static EVENT: OnceLock<Regex> = OnceLock::new();
-    let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
     let event = EVENT.get_or_init(|| {
         Regex::new(r#"(?i)(?:^|:\s*)shader\s+replaced(?:\s*$|\s+[a-z_]\w*="?[^"\s]+)"#).unwrap()
     });
-    log.lines().any(|line| event.is_match(ansi.replace_all(line, "").trim()))
+    log.lines().any(|line| event.is_match(line.trim()))
 }
 
 pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static ANSI: OnceLock<Regex> = OnceLock::new();
+    let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+    let warm = ansi.replace_all(view.cold_log, "");
+    let measured = ansi.replace_all(view.measured_log, "");
+    let view = LegacyAuditView { cold_log: &warm, measured_log: &measured, ..*view };
     let receipt_line = receipt_line_from_log(view.measured_log)
         .or_else(|| receipt_line_from_log(view.cold_log));
-    let parsed = receipt_line.and_then(parse_kv_receipt);
+    let parsed = receipt_line.and_then(parse_kv_receipt).filter(|r| {
+        r.internal.as_deref().is_some_and(|v| !v.is_empty())
+            && r.output.as_deref().is_some_and(|v| !v.is_empty())
+    });
+    let telemetry = telemetry_summary(view.cold_log, view.measured_log, parsed.is_none());
     let baseline = check_kv_baseline(view.console, parsed.as_ref());
     let frames_were_shown = view.frames > 0 || view.completed;
     let crash = classify_run(&RunObservation {
@@ -260,7 +331,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
     privacy_safe(&format!(
         "clean-room-shadow audit:\n  \
          legacy: overall={} findings={} manual_review={} crash={} frames={} completed={}\n  \
-         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={}\n  \
+         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={}\n  {telemetry}\n  \
          diff: overall_agree={} crash_agree={}\n",
         view.overall,
         view.finding_count,
@@ -274,7 +345,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
         crash.confidence,
         if frames_csv.is_some() { "present" } else { "absent" },
         frames.anomalies.len(),
-        if receipt_line.is_some() { "present" } else { "absent" },
+        if parsed.is_some() { "present" } else { "absent" },
         if g1b_failed { "fail" } else { "no_evidence" },
         view.overall.eq_ignore_ascii_case(clean_overall)
             || (view.overall.eq_ignore_ascii_case("REJECT") && clean_fail)

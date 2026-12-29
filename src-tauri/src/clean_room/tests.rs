@@ -554,3 +554,27 @@ fn shadow_missing_baseline_without_replacement_stays_on_hold() {
         assert!(diff.contains("receipt=absent g1b=no_evidence"));
     }
 }
+
+#[test]
+fn partial_larp_settings_do_not_establish_internal_resolution() {
+    for resolution in ["resolution  the title's output size this run: 1920x1080 from LARP_RESOLUTION",
+                       "ui layout   output 1920x1080; UI plane 3840x2160"] {
+        let log = format!("{resolution}\nsettings upscaler=Game Default (TAAU), taa=2\nupscaler=off (LARP_UPSCALER), mode=1\nfeatures=[series_s,1920x1080]");
+        let diff = format_audit_diff(&shadow_g1b_view("", &log), Some(good_csv()));
+        assert!(diff.contains("overall=HOLD baseline=hold") && diff.contains("receipt=absent"), "{diff}");
+        assert!(diff.contains("partial: profile=series_s output=1920x1080 upscaler=\"Game Default (TAAU)\" upscaler_override=\"off\""), "{diff}");
+    }
+}
+
+#[test]
+fn dropped_draws_weight_each_reading_across_phases() {
+    let warm = "dropped per frame: 3 without a host pipeline\ndropped per frame: 0 without a host pipeline";
+    let measured = "dropped per frame: 0 without a host pipeline, 12 indirect executions";
+    for (a,b,expected) in [
+        (warm, measured, "warmup_count=2 avg=1.5000 measured_count=1 avg=0.0000"),
+        (measured, warm, "warmup_count=1 avg=0.0000 measured_count=2 avg=1.5000"),
+    ] {
+        let diff = format_audit_diff(&shadow_g1b_view(a,b), Some(good_csv()));
+        assert!(diff.contains(expected) && diff.contains("combined_count=3 avg=1.0000"), "{diff}");
+    }
+}

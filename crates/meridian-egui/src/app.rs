@@ -186,6 +186,7 @@ pub struct MeridianApp {
     closing: Option<Closing>,
     pub(crate) builds_ui: crate::views::builds::BuildsUi,
     pub(crate) freecam_ui: crate::views::freecam::FreecamUi,
+    pub(crate) vr: crate::vr::VrState,
     pub(crate) settings_ui: crate::views::settings::SettingsUi,
     pub(crate) cli_tools: crate::views::stubs::CliToolsState,
 
@@ -228,6 +229,7 @@ impl MeridianApp {
             snapshot,
             builds_ui: Default::default(),
             freecam_ui: Default::default(),
+            vr: crate::vr::VrState::new(),
             settings_ui: Default::default(),
             cli_tools: Default::default(),
             next_live_poll: Instant::now() + Duration::from_secs(1),
@@ -488,8 +490,15 @@ impl MeridianApp {
         };
         let (heap_value, heap_tone, heap_tooltip) = heap_check(selected_card.as_ref(), &heap);
         let heap_row = ("Heap".to_string(), heap_value, heap_tone, Some(heap_tooltip));
-        let rows: [(String, String, Tone, Option<String>); 5] =
-            [game_row, build_row, capture_row, queue_row, heap_row];
+        let (vr_label, vr_openxr) = self.vr.probe.readiness();
+        let (vr_tone, vr_tooltip) = if vr_openxr {
+            (Tone::Green, format!("OpenXR runtime detected: {}. Synthetic fallback is available when no headset is attached.", self.vr.probe.label()))
+        } else {
+            (Tone::Info, "No OpenXR runtime manifest was detected. The vr-openxr-v1 synthetic stereo fallback is active.".to_string())
+        };
+        let vr_row = ("VR".to_string(), vr_label, vr_tone, Some(vr_tooltip));
+        let rows: [(String, String, Tone, Option<String>); 6] =
+            [game_row, build_row, capture_row, queue_row, heap_row, vr_row];
 
         widgets::inset(ui, p, |ui| {
             ui.set_width(ui.available_width());
@@ -835,7 +844,16 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
             } else {
                 text.to_string()
             };
-            ("Unknown".to_string(), Tone::Amber, detail)
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("no nvidia driver") {
+                (
+                    "Non-NVIDIA".to_string(),
+                    Tone::Neutral,
+                    format!("{detail} Shader heap profiles apply only on NVIDIA GPUs."),
+                )
+            } else {
+                ("Unavailable".to_string(), Tone::Amber, detail)
+            }
         }
         _ => match configured {
             Some(mb) => (
@@ -1071,6 +1089,17 @@ fn sidebar_heap_check_reports_configured_default_and_admin_states() {
     let (value, tone, _) = heap_check(None, &Value::Null);
     assert_eq!(value, "No build selected");
     assert_eq!(tone, Tone::Neutral);
+
+    let no_nvidia = json!({"state":"unknown","wanted_mb":2048,"active_mb":null,"text":"Unknown: no NVIDIA driver found"});
+    let (value, tone, tooltip) = heap_check(Some(&card), &no_nvidia);
+    assert_eq!(value, "Non-NVIDIA");
+    assert_eq!(tone, Tone::Neutral);
+    assert!(tooltip.contains("NVIDIA"), "{tooltip}");
+
+    let unavailable = json!({"state":"unknown","wanted_mb":2048,"active_mb":null,"text":"Unknown: only known on Windows"});
+    let (value, tone, _) = heap_check(Some(&card), &unavailable);
+    assert_eq!(value, "Unavailable");
+    assert_eq!(tone, Tone::Amber);
 }
 
 #[test]

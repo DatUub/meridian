@@ -421,7 +421,14 @@ impl Flight {
     fn failure(&self, what: &str, flown: &Flown) -> String {
         if let Some(stop) = &flown.guard_stop { return format!("{}: {}", what, stop.trim_end_matches('.')); }
         let report = flown.report.as_ref();
-        let cause = audit::classify_crash(&flown.log, report.and_then(|r| r.game_exit_code)).map(|crash| format!("{}. {}", crash.title, crash.advice))
+        let crash = audit::classify_crash(&flown.log, report.and_then(|r| r.game_exit_code));
+        if crate::clean_room::shadow_enabled() {
+            crate::clean_room::maybe_shadow_crash(
+                &flown.log, report.and_then(|r| r.game_exit_code), false, None,
+                report.is_some_and(|r| r.frames > 0), crash.as_ref().map(|item| item.code.as_str()),
+            );
+        }
+        let cause = crash.map(|crash| format!("{}. {}", crash.title, crash.advice))
             .or_else(|| report.and_then(|r| r.reason.clone()))
             .or_else(|| flown.exit_note.map(str::to_string))
             .unwrap_or_else(|| format!("the Live Console shows what {} reported", self.backend.program()));
@@ -688,6 +695,16 @@ impl Flight {
                 } else if let Some(crash) = audit::classify_crash(&flown.log, flown.report.as_ref().and_then(|r| r.game_exit_code)) {
                     summary["crash"] = json!({"code": crash.code, "title": crash.title, "advice": crash.advice});
                 }
+                if crate::clean_room::shadow_enabled() {
+                    crate::clean_room::maybe_shadow_crash(
+                        &flown.log,
+                        flown.report.as_ref().and_then(|r| r.game_exit_code),
+                        flown.guard_stop.is_some(),
+                        crate::clean_room::shadow_frames_csv(flight).as_deref(),
+                        flown.report.as_ref().is_some_and(|r| r.frames > 0),
+                        summary["crash"]["code"].as_str(),
+                    );
+                }
             }
         }
         if let Some(measured) = measured.filter(|flown| flown.report.is_some()) {
@@ -738,6 +755,24 @@ impl Flight {
             receipt["comparable"] = summary["comparable"].clone();
             receipt["rules"] = self.switches["rules"].clone();
             receipt["cut_logs"] = json!(cut);
+            if crate::clean_room::shadow_enabled() {
+                crate::clean_room::maybe_shadow_audit(
+                    &crate::clean_room::LegacyAuditView {
+                        overall: receipt["overall"].as_str().unwrap_or(checked.overall.as_str()),
+                        finding_count: checked.findings.len(),
+                        manual_review: receipt["manualReviewRequired"].as_bool().unwrap_or(false),
+                        crash_code: summary["crash"]["code"].as_str(),
+                        frames: report.map(|r| r.frames).unwrap_or(0),
+                        completed: report.is_some_and(|r| r.complete()),
+                        console: console.id(),
+                        cold_log: warm.as_ref().map(|warm| warm.log.as_str()).unwrap_or(""),
+                        measured_log: &measured.log,
+                        game_exit_code: report.and_then(|r| r.game_exit_code),
+                        watchdog: measured.guard_stop.is_some(),
+                    },
+                    flight,
+                );
+            }
             summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
                 "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>(), "cut_logs": cut});
             self.write_json(&flight.join("gate_receipt.json"), &receipt);
@@ -1127,6 +1162,16 @@ pub(crate) fn pre_run_findings(build_exe: &Path, game_exe: &Path, family: &str) 
     let mut findings = preflight::check(&preflight::Input { build_exe, game_exe, mods_dir: mods.as_deref(), family, shader_replace: None });
     // The kit names each engine exe after its build (`shadder-run\shadder.exe`), so such a name says nothing there.
     if made_by_kit(build_exe) { findings.retain(|finding| finding.code != "gui_launcher"); }
+    if crate::clean_room::shadow_enabled() {
+        let legacy: Vec<crate::clean_room::LegacyFindingView<'_>> = findings
+            .iter()
+            .map(|finding| crate::clean_room::LegacyFindingView {
+                code: finding.code,
+                block: matches!(finding.level, preflight::Level::Block),
+            })
+            .collect();
+        crate::clean_room::maybe_shadow_preflight(build_exe, game_exe, &legacy);
+    }
     findings
 }
 

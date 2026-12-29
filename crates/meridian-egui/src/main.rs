@@ -6,6 +6,7 @@ mod frames;
 mod macabre;
 mod theme;
 mod views;
+mod vr;
 mod widgets;
 
 fn main() -> eframe::Result<()> {

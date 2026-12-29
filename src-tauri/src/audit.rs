@@ -1191,8 +1191,6 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     g.put("presents_waited_unmet", pwu_max);
     g.put("bypass_warnings", bypass as f64);
     g.put("wait_rate_warnings", rate_warns as f64);
-    // The name of this count is from v0.3 and stays for tools that read receipts.
-    g.put("virageDxgiFrames", frames as f64);
     g
 }
 
@@ -1393,7 +1391,6 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
     if let Some(n) = sdk {
         g.put("sdk_presented_frames", n as f64);
     }
-    g.put("virage_dxgi_frames", frames as f64);
     g
 }
 
@@ -1565,13 +1562,95 @@ fn mask(text: &str, li: &LineIndex, rules: &[&Regex], keep: impl Fn(&str) -> boo
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+/// Parses a boolean-like receipt flag value (`true`/`1`/`on`/`yes` vs `false`/`0`/`off`/`no`).
+fn parse_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct KvReceipt {
+    profile: Option<String>,
+    output: Option<String>,
+    internal: Option<String>,
+    upscaler: Option<String>,
+    scale_override: Option<bool>,
+    shader_math_lowered: Option<bool>,
+    native_f16: Option<bool>,
+}
+
+/// Parses single-line space-separated `key=value` receipts, e.g.:
+/// `profile=series-s output=1920x1080 internal=1280x720 upscaler=title_taau scale_override=false shader_math_lowered=false native_f16=false`
+fn parse_kv_receipt(line: &str) -> Option<KvReceipt> {
+    let mut out = KvReceipt::default();
+    let mut saw_any = false;
+    for tok in line.split_whitespace() {
+        let Some((k, raw_v)) = tok.split_once('=') else { continue };
+        let v = raw_v.trim_end_matches([',', ';', '.', ')']);
+        match k.to_ascii_lowercase().as_str() {
+            "profile" => {
+                out.profile = Some(v.to_ascii_lowercase());
+                saw_any = true;
+            }
+            "output" => {
+                out.output = Some(v.to_ascii_lowercase());
+                saw_any = true;
+            }
+            "internal" => {
+                out.internal = Some(v.to_ascii_lowercase());
+                saw_any = true;
+            }
+            "upscaler" => {
+                out.upscaler = Some(v.to_ascii_lowercase());
+                saw_any = true;
+            }
+            "scale_override" => {
+                out.scale_override = parse_bool_flag(v);
+                saw_any = true;
+            }
+            "shader_math_lowered" => {
+                out.shader_math_lowered = parse_bool_flag(v);
+                saw_any = true;
+            }
+            "native_f16" | "native_16" => {
+                out.native_f16 = parse_bool_flag(v);
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+    saw_any.then_some(out)
+}
+
+/// True when `(internal, output)` matches the declared console baseline.
+fn matches_console_baseline(console: &str, internal: &str, output: &str) -> bool {
+    match console.to_ascii_lowercase().as_str() {
+        "series-s" | "ss" => internal == "1280x720" && output == "1920x1080",
+        "series-x" | "sx" => internal == "2560x1440" && output == "3840x2160",
+        _ => false,
+    }
+}
+
 /// Sizes of 1280x720 that say nothing about a lowered resolution on this console.
 fn mask_sizes(r: &Res, text: &str, li: &LineIndex, console: &str) -> String {
     let mut rules = vec![&r.video_texture];
     if console == "series-s" {
         rules.extend(&r.series_s_size);
     }
-    mask(text, li, &rules, |_| false)
+    mask(text, li, &rules, |line| {
+        if let Some(rcpt) = parse_kv_receipt(line) {
+            let profile = rcpt.profile.as_deref().unwrap_or(console);
+            if let (Some(i), Some(o)) = (rcpt.internal.as_deref(), rcpt.output.as_deref()) {
+                if matches_console_baseline(profile, i, o) && rcpt.scale_override != Some(true) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 /// The logs with harmless wording that shares words with a shortcut replaced by
@@ -1634,6 +1713,21 @@ pub fn lowers_shader_math(log: &str) -> Option<bool> {
     let log = strip_ansi(log);
     if rule.is_match(&mask_harmless(res()?, &LineIndex::new(&log))) {
         return Some(true);
+    }
+    let mut card_capability = false;
+    for line in log.lines() {
+        if let Some(rcpt) = parse_kv_receipt(line) {
+            if rcpt.shader_math_lowered == Some(true) {
+                return Some(true);
+            }
+            // `native_16` / `native_f16` say what the card can do, not that shader math was lowered.
+            if rcpt.shader_math_lowered == Some(false) || rcpt.native_f16.is_some() {
+                card_capability = true;
+            }
+        }
+    }
+    if card_capability {
+        return Some(false);
     }
     (log.contains("native_16=true") || log.contains("native_16=false")).then_some(false)
 }
@@ -3282,5 +3376,71 @@ host device: native 16-bit asked=false\n"
         inp.cold_cache_wiped = None;
         assert_eq!(audit(&inp).overall, Verdict::Hold);
         assert_eq!(audit(&base(COLD_OK, MEASURED_OK)).overall, Verdict::Pass);
+    }
+
+    #[test]
+    fn parse_kv_receipt_reads_console_and_shader_flags() {
+        let rcpt = parse_kv_receipt(
+            "profile=series-s output=1920x1080 internal=1280x720 upscaler=title_taau scale_override=false shader_math_lowered=false native_f16=false",
+        )
+        .expect("receipt");
+        assert_eq!(rcpt.profile.as_deref(), Some("series-s"));
+        assert_eq!(rcpt.output.as_deref(), Some("1920x1080"));
+        assert_eq!(rcpt.internal.as_deref(), Some("1280x720"));
+        assert_eq!(rcpt.upscaler.as_deref(), Some("title_taau"));
+        assert_eq!(rcpt.scale_override, Some(false));
+        assert_eq!(rcpt.shader_math_lowered, Some(false));
+        assert_eq!(rcpt.native_f16, Some(false));
+        let native = parse_kv_receipt("host device: native 16-bit shader ops native_16=true").expect("native_16");
+        assert_eq!(native.native_f16, Some(true));
+        assert!(parse_kv_receipt("no receipt fields here").is_none());
+    }
+
+    #[test]
+    fn matches_console_baseline_accepts_series_s_and_x_sizes() {
+        assert!(matches_console_baseline("series-s", "1280x720", "1920x1080"));
+        assert!(matches_console_baseline("SS", "1280x720", "1920x1080"));
+        assert!(matches_console_baseline("series-x", "2560x1440", "3840x2160"));
+        assert!(matches_console_baseline("sx", "2560x1440", "3840x2160"));
+        assert!(!matches_console_baseline("series-s", "960x540", "1920x1080"));
+        assert!(!matches_console_baseline("series-x", "1280x720", "1920x1080"));
+        assert!(!matches_console_baseline("pc", "1280x720", "1920x1080"));
+    }
+
+    #[test]
+    fn mask_sizes_keeps_console_baseline_receipts_unless_scale_is_overridden() {
+        let r = res().expect("scanner");
+        let baseline = "vk: a video-plane-like texture in a slot size=1280x720 profile=series-s internal=1280x720 output=1920x1080 scale_override=false\n";
+        let overridden = "vk: a video-plane-like texture in a slot size=1280x720 profile=series-s internal=1280x720 output=1920x1080 scale_override=true\n";
+        let plain = "vk: a video-plane-like texture in a slot size=1280x720\n";
+        let kept = mask_sizes(r, baseline, &LineIndex::new(baseline), "series-s");
+        let masked_override = mask_sizes(r, overridden, &LineIndex::new(overridden), "series-s");
+        let masked_plain = mask_sizes(r, plain, &LineIndex::new(plain), "series-s");
+        assert!(kept.contains("size=1280x720"), "baseline receipt should keep size=1280x720, got {kept:?}");
+        assert!(!masked_override.contains("size=1280x720"), "scale_override=true should mask size=1280x720, got {masked_override:?}");
+        assert!(!masked_plain.contains("size=1280x720"), "plain video size should still be masked, got {masked_plain:?}");
+    }
+
+    #[test]
+    fn lowers_shader_math_treats_native_16_as_card_capability() {
+        assert_eq!(
+            lowers_shader_math("host device: native 16-bit shader ops native_16=true\n"),
+            Some(false)
+        );
+        assert_eq!(
+            lowers_shader_math("host device: native 16-bit shader ops native_16=false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            lowers_shader_math("profile=series-s native_16=true shader_math_lowered=false\n"),
+            Some(false)
+        );
+        assert_eq!(
+            lowers_shader_math("profile=series-s native_f16=true\n"),
+            Some(false)
+        );
+        assert_eq!(lowers_shader_math("profile=series-s shader_math_lowered=true\n"), Some(true));
+        assert_eq!(lowers_shader_math("SHADER_OPT=3 for the main pass\n"), Some(true));
+        assert_eq!(lowers_shader_math("no shader math receipt\n"), None);
     }
 }

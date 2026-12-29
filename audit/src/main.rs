@@ -19,6 +19,9 @@ mod pc_info;
 #[allow(dead_code)]
 #[path = "../../src-tauri/src/receipt.rs"]
 mod receipt;
+#[allow(dead_code, unused_imports)]
+#[path = "../../src-tauri/src/clean_room/mod.rs"]
+mod clean_room;
 
 use console::PRESENTMON_SHA256;
 
@@ -38,5 +41,5 @@ fn find_bundled_assets_root(_project: &serde_json::Value) -> Option<std::path::P
 }
 
 fn main() {
-    std::process::exit(integrity::audit_cli_main(std::env::args().skip(1).collect()));
+    std::process::exit(clean_room::audit_cli_main(std::env::args().skip(1).collect()));
 }

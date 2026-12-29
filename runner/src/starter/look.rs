@@ -339,6 +339,47 @@ impl Held {
     }
 }
 
+/// Whether the title still runs its scripts once our DLL is in it. A title that
+/// is paused, or shows a menu or a message, goes on drawing without them.
+#[derive(Default)]
+pub struct Scripts {
+    frames: u32,
+    ran_s: Option<f64>,
+    told: bool,
+}
+
+/// So long without a script run is told.
+const SCRIPTS_STILL_S: f64 = 3.0;
+/// The count alone does not tell which.
+const PERHAPS: &str = "perhaps a pause, a menu, a message or a hang";
+
+impl Scripts {
+    /// `frames` is the DLL's count of frames with a script run. Answers with
+    /// news once when the scripts stop, and once when they run again.
+    pub fn see(&mut self, now_s: f64, frames: u32) -> Option<String> {
+        let ran_s = *self.ran_s.get_or_insert(now_s);
+        if frames != self.frames {
+            (self.frames, self.ran_s) = (frames, Some(now_s));
+            let still_s = now_s - ran_s;
+            return std::mem::take(&mut self.told)
+                .then(|| format!("the game runs its scripts again, after {still_s:.0} s"));
+        }
+        if self.told || now_s - ran_s < SCRIPTS_STILL_S {
+            return None;
+        }
+        self.told = true;
+        Some(format!("the game runs none of its scripts: {PERHAPS}"))
+    }
+
+    /// For the reason of a flight that ran out of time meanwhile.
+    pub fn text(&self, now_s: f64) -> String {
+        let still_s = self.ran_s.filter(|_| self.told).map(|ran_s| now_s - ran_s);
+        still_s.map_or(String::new(), |s| {
+            format!("; the game had run none of its scripts for {s:.0} s: {PERHAPS}")
+        })
+    }
+}
+
 /// Tracks whether the game process is compiling shaders (using more than half
 /// of all logical processors over `window_s`, or counting up in its
 /// [`Preparation`]) and counts only non-compiling
@@ -440,6 +481,21 @@ mod tests {
         assert!(is_image_name("DARner.exe"));
         assert!(!is_image_name("victory-image-0123456789abcdef.dll"));
         assert!(!is_image_name("xcl_tls_4242_2_game_scarlett_master_exe.dll"));
+    }
+
+    #[test]
+    fn scripts_that_stop_are_told_once_and_so_is_their_return() {
+        let mut s = Scripts::default();
+        assert_eq!((s.see(10.0, 0), s.see(12.0, 1), s.see(14.9, 1)), (None, None, None));
+        assert_eq!(s.text(14.9), "");
+        assert!(s.see(15.0, 1).unwrap().contains("runs none of its scripts: perhaps a pause"));
+        assert_eq!(s.see(400.0, 1), None);
+        assert!(s.text(410.0).contains("none of its scripts for 398 s"));
+        assert_eq!(s.see(410.0, 2).unwrap(), "the game runs its scripts again, after 398 s");
+        assert_eq!((s.text(410.0).as_str(), s.see(410.1, 3)), ("", None));
+        // The next zone counts from 0 again.
+        assert_eq!((s.see(412.0, 0), s.see(414.0, 0)), (None, None));
+        assert!(s.see(415.0, 0).is_some());
     }
 
     /// When the world counts as steady: `player` and `frame` by time.

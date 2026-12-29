@@ -10,8 +10,9 @@ use runner_camera::flight::Phase;
 use runner_camera::log::MAP_CELL_M;
 use runner_camera::starter::result::Status;
 use runner_camera::track::Track;
+use serde_json::Value;
 
-use crate::bench::{ROUTE, Test};
+use crate::bench::{Flown, ROUTE, Test};
 
 const ZONE1_ROUTE: &str = r#"{
     "schema": 1, "name": "alpha", "origin": "made up for track test",
@@ -110,6 +111,44 @@ fn a_track_with_two_zones_and_a_clock_change_passes() {
         p["zone"] == 2 && p["zones"] == 2 && p["zone_name"] == "beta" && p["phase"] == "route"
     });
     assert!(saw_z1 && saw_z2, "progress: {:?}", f.progress);
+}
+
+/// The game can stop its scripts for some seconds and go on, as after a pause.
+#[test]
+fn scripts_that_stop_for_a_while_are_told_once_and_the_track_goes_on() {
+    const STOP: &str = "the game runs none of its scripts";
+    const AGAIN: &str = "the game runs its scripts again, after ";
+    let told = |f: &Flown| {
+        assert_eq!((f.notes.matches(STOP).count(), f.notes.matches(AGAIN).count()), (1, 1));
+        let is_stop = |p: &&Value| p["text"].as_str().is_some_and(|s| s.starts_with(STOP));
+        let line = f.progress.iter().find(is_stop).unwrap();
+        (line["phase"].as_str().unwrap().to_string(), line["zone"].as_u64())
+    };
+    std::thread::scope(|s| {
+        // About 390 puts come in the first zone. In the second one the camera
+        // then stands at the start of the route for 3 s.
+        s.spawn(|| {
+            let t = Test::new("track-pause-z2", &["pause=500", "resume=4000"]);
+            let place = r#""z": 12.0}"#;
+            let json = TWO_ZONE_TRACK.replace(place, &format!(r#"{place}, "settle_s": 3.0"#));
+            let f = t.fly_track(&write_track(&t.out, ZONE1_ROUTE, ZONE2_ROUTE, &json));
+            f.ends(0, Status::Ok, "");
+            f.track_all_given_back();
+            f.says(&["zone 2 (beta): moving player", STOP, AGAIN, "flying beta"]);
+            assert_eq!(told(&f), ("moving".into(), Some(2)));
+        });
+        // On a route of 8 s. That such a flight fails is up to the judge.
+        s.spawn(|| {
+            let mut t = Test::new("pause-route", &["pause=200", "resume=4000"]);
+            t.route = ROUTE.replace("\"t\": 3.0", "\"t\": 8.0");
+            let f = t.fly();
+            f.ends(1, Status::Failed, "");
+            f.all_given_back();
+            f.says(&["flying short", STOP, AGAIN, "the route is flown", "one-second samples"]);
+            assert_eq!(told(&f), ("route".into(), None));
+            assert_eq!(f.phases(), ["starting", "loading", "moving", "route", "closing"]);
+        });
+    });
 }
 
 #[test]

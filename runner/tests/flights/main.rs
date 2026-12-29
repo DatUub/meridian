@@ -321,10 +321,15 @@ fn another_exit_code_fails() {
 fn a_camera_that_cant_be_given_back_fails() {
     // The scripts stop for good, as in a pause menu.
     let mut t = Test::new("pause", &["pause=100"]);
-    t.times.steady_limit_s = 2.0;
+    // Long enough for the 3 s after which the runner tells it.
+    t.times.steady_limit_s = 4.0;
     let f = t.fly();
-    assert_eq!((f.code, f.report.status), (1, Status::Failed));
-    f.says(&["failed: the DLL reports: the camera was not given back"]);
+    f.says(&[
+        "the game runs none of its scripts: perhaps a pause",
+        "failed: the DLL reports: the camera was not given back",
+    ]);
+    f.ends(1, Status::Failed, "; before that: the frames at the start of the route were not");
+    f.ends(1, Status::Failed, "; the game had run none of its scripts for ");
 }
 
 #[test]

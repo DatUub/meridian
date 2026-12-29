@@ -111,6 +111,7 @@ Seconds, metres and degrees. Yaw 0 is +Y and a left turn is positive. `t` starts
 - `weather` is a name or a `0x` hash. A weather the title does not have fails the flight before anything is changed. After the flight the clock and the weather are set back to their earlier values; the title keeps that weather until it closes.
 - `max_heading_error_deg` is the yaw error over all frames of the runner's camera.
 - `progress` stays at 1 after the route. `stop` has no effect while the game is closing.
+- The runner's camera stands still while the game runs none of its scripts, for example while it is paused or shows a menu or a message. After 3 s of that a progress line and `report.txt` say so, and again when the scripts go on. This changes no check: if the flight runs out of time meanwhile, `reason` also has how long the scripts stood still (in a track the `reason` of the zone).
 - `frames.csv` can be missing when no frame was shown.
 
 ### Builds that start the game as a second process

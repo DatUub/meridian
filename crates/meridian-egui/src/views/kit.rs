@@ -71,6 +71,63 @@ impl CacheUi {
     }
 }
 
+/// "Allow without admin". The prompt of Windows can stay open for any time, so a worker waits for it.
+#[derive(Default)]
+pub(crate) struct AllowUi {
+    pending: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    confirm: bool,
+    /// What it did, until Meridian is closed: the new right counts only from the next sign-in.
+    answer: Option<(String, Tone)>,
+}
+
+impl AllowUi {
+    fn show(&mut self, ui: &mut Ui, p: &Palette) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("The request to Windows stopped.".into())),
+                Err(TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.pending = None;
+                self.answer = Some(match result {
+                    Ok(message) => (message, Tone::Green),
+                    Err(message) => (message, Tone::Red),
+                });
+            }
+        }
+        if let Some((message, tone)) = &self.answer {
+            let (_, _, color) = p.tone(*tone);
+            ui.add(Label::new(RichText::new(message).size(12.0).color(color)).wrap().selectable(false));
+        }
+        if self.confirm {
+            ui.add(Label::new(RichText::new("Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights. Windows asks for administrator approval once. Sign out of Windows and back in afterwards.").size(12.0).color(p.text)).wrap().selectable(false));
+        }
+        ui.horizontal_wrapped(|ui| {
+            if self.confirm {
+                if widgets::small_button(ui, p, "Add my account", ButtonKind::Primary, true).clicked() {
+                    self.confirm = false;
+                    self.answer = None;
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    self.pending = Some(rx);
+                    let ctx = ui.ctx().clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(bridge::allow_recording());
+                        ctx.request_repaint();
+                    });
+                } else if widgets::link_button(ui, p, "Cancel", true).clicked() {
+                    self.confirm = false;
+                }
+            } else if self.pending.is_some() {
+                widgets::muted(ui, p, "Waiting for Windows...", 12.0);
+            } else if widgets::small_button(ui, p, "Allow without admin", ButtonKind::Secondary, true).clicked() {
+                self.confirm = true;
+            }
+        });
+    }
+}
+
 impl MeridianApp {
     pub(crate) fn view_kit(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
@@ -229,9 +286,12 @@ impl MeridianApp {
             let note = if runs_without_admin {
                 "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
             } else {
-                "The Activity Kit needs administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally. Freecam does not need this."
+                "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally."
             };
             ui.add(Label::new(RichText::new(note).size(12.0).color(p.muted)).wrap().selectable(false));
+            if !runs_without_admin {
+                self.allow_ui.show(ui, &p);
+            }
             ui.add_space(8.0);
             widgets::divider(ui, &p);
             ui.add_space(8.0);
@@ -264,6 +324,7 @@ impl MeridianApp {
                     self.add_kit_path.clear();
                     // What stands in Settings unsaved belongs to the kit before; Save would write it into this one.
                     self.settings_ui = Default::default();
+                    self.freecam_ui.reload();
                     self.sync_defaults();
                     self.set_notice("Kit added and selected.", Tone::Green);
                 }
@@ -277,6 +338,7 @@ impl MeridianApp {
                     self.results = crate::app::ResultsState::for_kit(self.active_kit_key() == "freecam");
                     self.confirm_remove_kit = false;
                     self.settings_ui = Default::default();
+                    self.freecam_ui.reload();
                     self.sync_defaults();
                     self.set_notice("Kit removed.", Tone::Green);
                 }

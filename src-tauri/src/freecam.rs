@@ -3,11 +3,13 @@
 // module never starts a process.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1277,24 +1279,53 @@ pub fn note_background(summary: &mut Value, background: Value) {
 
 /// The saved flight in `dir`, up to date, with its folder under "dir" and its ZIP under "zip".
 /// `None` without a readable freecam.json.
-pub fn past_flight(dir: &Path) -> Option<Value> { past_flight_among(dir, None) }
+pub fn past_flight(dir: &Path) -> Option<Value> { Some(with_zip(read_flight(dir)?, dir, None)) }
 
-/// `past_flight`. `zips` is the list of the ZIPs beside `dir`, for a caller that has read it already.
-fn past_flight_among(dir: &Path, zips: Option<&[std::ffi::OsString]>) -> Option<Value> {
+/// `past_flight` without its ZIP.
+fn read_flight(dir: &Path) -> Option<Value> {
     let mut value: Value = serde_json::from_str(&fs::read_to_string(dir.join("freecam.json")).ok()?).ok()?;
     if !value.is_object() { return None; }
     refresh_flight(dir, &mut value);
     if value["background"]["busy"] == true { value["busy_programs"] = json!(crate::flight_points::busy_programs(&dir.join("measured"))); }
-    let object = value.as_object_mut()?;
-    object.insert("dir".to_string(), Value::String(dir.display().to_string()));
-    let zip = crate::flight_zip::path_among(dir, zips).filter(|zip| zip.is_file());
-    object.insert("zip".to_string(), zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string())));
+    value["dir"] = json!(dir.display().to_string());
     Some(value)
+}
+
+/// `zips` is the list of the ZIPs beside `dir`, for a caller that has read it already.
+fn with_zip(mut flight: Value, dir: &Path, zips: Option<&[OsString]>) -> Value {
+    let zip = crate::flight_zip::path_among(dir, zips).filter(|zip| zip.is_file());
+    flight["zip"] = zip.map_or(Value::Null, |zip| Value::String(zip.display().to_string()));
+    flight
+}
+
+/// Size and time of a freecam.json, and the flight as it was read then.
+type Kept = HashMap<PathBuf, ((u64, SystemTime), Value)>;
+
+/// The flights that were read before. The page asks for all of them after most actions, and reading some hundred again
+/// each time, with their logs, held it up for half a second.
+static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A flight's freecam.json can be written before the last of its files, so a flight is only kept some time after it.
+const SETTLED: Duration = Duration::from_secs(60);
+
+/// `read_flight`, from `KEPT` when its freecam.json is the same as then. With the time of that file.
+fn read_flight_once(dir: &Path) -> Option<(SystemTime, Value)> {
+    let info = fs::metadata(dir.join("freecam.json")).ok();
+    let time = info.as_ref().and_then(|info| info.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let stamp = (info?.len(), time);
+    let kept = || KEPT.lock().unwrap_or_else(|broken| broken.into_inner());
+    if let Some((was, flight)) = kept().get(dir) {
+        if *was == stamp { return Some((time, flight.clone())); }
+    }
+    let flight = read_flight(dir)?;
+    if SystemTime::now().duration_since(time).is_ok_and(|age| age > SETTLED) {
+        kept().insert(dir.to_path_buf(), (stamp, flight.clone()));
+    }
+    Some((time, flight))
 }
 
 /// All past flights under `root`, newest first. Unreadable freecam.json files are skipped.
 pub fn history(root: &Path) -> Vec<Value> {
-    let mut items: Vec<(SystemTime, String, Value)> = Vec::new();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
         Err(_) => return Vec::new(),
@@ -1302,18 +1333,21 @@ pub fn history(root: &Path) -> Vec<Value> {
     // Read once for all flights. Each flight read the folder of the ZIPs anew to find its own, so a list of
     // some hundred flights looked at some ten thousand names.
     let zips = crate::flight_zip::listed(root);
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let Some(value) = past_flight_among(&dir, Some(&zips)) else { continue };
-        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mtime = fs::metadata(dir.join("freecam.json"))
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        items.push((mtime, name, value));
-    }
+    let dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).filter(|dir| dir.is_dir()).collect();
+    if let Ok(mut kept) = KEPT.lock() { kept.retain(|dir, _| dir.parent() != Some(root) || dir.is_dir()); }
+    let read = |dirs: &[PathBuf]| -> Vec<(SystemTime, String, Value)> {
+        dirs.iter().filter_map(|dir| {
+            let (time, flight) = read_flight_once(dir)?;
+            let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            Some((time, name, with_zip(flight, dir, Some(&zips))))
+        }).collect()
+    };
+    // The first time all of them are read from the disk, which takes some seconds one after the other.
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get()).min(8);
+    let mut items: Vec<(SystemTime, String, Value)> = std::thread::scope(|scope| {
+        let parts: Vec<_> = dirs.chunks(dirs.len().div_ceil(threads).max(1)).map(|part| scope.spawn(|| read(part))).collect();
+        parts.into_iter().flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
+    });
     items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     items.into_iter().map(|(_, _, value)| value).collect()
 }
@@ -2694,6 +2728,40 @@ readback #2: frame_rate=240 grass_lod=1 manual_mip_bias=0 volumetrics_quality=4
         assert_eq!(entries[1]["build"], json!("old"));
         assert_eq!(entries[1]["dir"], json!(old.display().to_string()));
         assert!(history(&guard.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn a_finished_flight_is_read_once_until_its_file_changes() {
+        let guard = TempDir::new("history-kept");
+        let dir = guard.path().join("20261222T101010Z");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("freecam.json");
+        let write = |build: &str, age: u64| {
+            fs::write(&file, json!({"build": build}).to_string()).unwrap();
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() - age);
+            fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+            time
+        };
+        let build = || history(guard.path())[0]["build"].as_str().unwrap().to_string();
+        // Just written: the rest of the flight can still come.
+        write("a", 0);
+        assert_eq!(build(), "a");
+        assert!(!KEPT.lock().unwrap().contains_key(&dir));
+        let time = write("b", 600);
+        assert_eq!(build(), "b");
+        // Another text of the same size and time is not looked at, so the file was not read again.
+        fs::write(&file, json!({"build": "c"}).to_string()).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(time).unwrap();
+        assert_eq!(build(), "b");
+        write("d", 500);
+        assert_eq!(build(), "d");
+        // A ZIP that comes later is found, and a deleted flight is gone from both.
+        fs::create_dir_all(guard.path().join("zips")).unwrap();
+        fs::write(guard.path().join("zips/20261222T101010Z.zip"), "PK").unwrap();
+        assert!(history(guard.path())[0]["zip"].is_string());
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(history(guard.path()).is_empty());
+        assert!(!KEPT.lock().unwrap().contains_key(&dir));
     }
 
     /// The list reads the folder of the ZIPs once. Each flight still has the ZIP that it has when it is asked for alone.

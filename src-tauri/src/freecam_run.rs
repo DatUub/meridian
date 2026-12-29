@@ -10,8 +10,9 @@ use crate::{audit, preflight};
 pub(crate) const MOST_REPEATS: u32 = 10;
 
 pub(crate) const LOG_TAIL_BYTES: u64 = 16 * 1024 * 1024;
-/// How long a backend that was asked to stop has for it, before it is ended from outside.
-const STOP_GRACE: Duration = Duration::from_secs(30);
+/// How long a backend that was asked to stop has for it, before it is ended from outside. The runner itself waits up
+/// to 35 s for the camera to be given back and 60 s for the game to close. A second Abort ends it at once.
+const STOP_GRACE: Duration = Duration::from_secs(120);
 
 pub(crate) fn flights_root(project: &Value) -> PathBuf {
     let work = work_dir(project);
@@ -1463,7 +1464,7 @@ mod tests {
             tokio::join!(flight.run(&runs, vec![Console::S], Some(begun)), ask).0
         });
         assert!(!finished);
-        assert!(started.elapsed() < STOP_GRACE, "it ended by itself: {:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_secs(30), "it ended by itself: {:?}", started.elapsed());
         assert_eq!(runs.read(&id).unwrap()["state"], "cancelled");
         let said = fs::read_to_string(dir.0.join("freecam").join(&id).join("said.txt")).expect("the backend was ended before it could answer");
         assert_eq!(said.trim(), "stop");

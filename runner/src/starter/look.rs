@@ -295,6 +295,50 @@ impl Preparation {
     }
 }
 
+/// A build that has loaded the title can hold it on its start screens until its
+/// pipelines are made. It prints how many are left: `(59425 being made)`, or
+/// `59425 pipelines being made`.
+#[derive(Default)]
+pub struct Held {
+    /// The start of a line whose end is not printed yet.
+    rest: Vec<u8>,
+    left: Option<u64>,
+    fell_s: Option<f64>,
+}
+
+impl Held {
+    /// Takes in what was printed since the last call.
+    pub fn see(&mut self, now_s: f64, printed: &[u8]) {
+        self.rest.extend(printed);
+        let Some(end) = self.rest.iter().rposition(|b| *b == b'\n') else { return };
+        let lines: Vec<u8> = self.rest.drain(..=end).collect();
+        for new in String::from_utf8_lossy(&lines).lines().filter_map(Self::count) {
+            if self.left.is_some_and(|left| new < left) {
+                self.fell_s = Some(now_s);
+            }
+            self.left = Some(new);
+        }
+    }
+
+    fn count(line: &str) -> Option<u64> {
+        let before = line.split_once(" being made")?.0;
+        let before = before.strip_suffix(" pipelines").unwrap_or(before);
+        before.rsplit(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+    }
+
+    /// The count has fallen in the last `still_s` seconds, and some are left.
+    pub fn falls(&self, now_s: f64, still_s: f64) -> bool {
+        self.left != Some(0) && self.fell_s.is_some_and(|fell_s| now_s - fell_s < still_s)
+    }
+
+    /// For the reason of a run that never reached the world.
+    pub fn text(&self) -> String {
+        self.left
+            .filter(|left| *left > 0)
+            .map_or(String::new(), |left| format!("; the build still has {left} pipelines to make"))
+    }
+}
+
 /// Tracks whether the game process is compiling shaders (using more than half
 /// of all logical processors over `window_s`, or counting up in its
 /// [`Preparation`]) and counts only non-compiling
@@ -302,6 +346,12 @@ impl Preparation {
 pub struct CompileTracker {
     cpus: usize,
     window_s: f64,
+    /// More than this share of all logical processors is compiling.
+    pub share: f64,
+    /// The pipelines [`Held`] counts get fewer. That is compiling too, but the
+    /// title is there and may want its keys, so [`Self::is_compiling`] does not
+    /// tell it.
+    pub held: bool,
     last_t: f64,
     last_cpu: Option<f64>,
     compiling: bool,
@@ -314,6 +364,8 @@ impl CompileTracker {
         CompileTracker {
             cpus: cpus.max(1),
             window_s: window_s.max(0.05),
+            share: 0.5,
+            held: false,
             last_t: 0.0,
             last_cpu: None,
             compiling: false,
@@ -336,11 +388,11 @@ impl CompileTracker {
             self.compiling = match (self.last_cpu, cpu_s) {
                 (Some(prev), Some(curr)) => {
                     let frac = (curr - prev).max(0.0) / (dt * self.cpus as f64);
-                    frac > 0.5
+                    frac > self.share
                 }
                 _ => false,
             } || rises;
-            if !self.compiling {
+            if !self.waits() {
                 self.non_compile_s += dt;
             }
             self.last_t = now_s;
@@ -353,14 +405,19 @@ impl CompileTracker {
         self.compiling
     }
 
+    /// The time does not count toward the first limit.
+    pub fn waits(&self) -> bool {
+        self.compiling || self.held
+    }
+
     /// Non-compiling seconds elapsed so far.
     pub fn non_compile_s(&self, now_s: f64) -> f64 {
-        self.non_compile_s + if self.compiling { 0.0 } else { (now_s - self.last_t).max(0.0) }
+        self.non_compile_s + if self.waits() { 0.0 } else { (now_s - self.last_t).max(0.0) }
     }
 
     /// Returns whole minutes since start when a compiling progress line is due.
     pub fn should_report(&mut self, now_s: f64, every_s: f64) -> Option<u64> {
-        if !self.compiling {
+        if !self.waits() {
             return None;
         }
         if self.last_report_s.is_none_or(|last| now_s - last >= every_s) {
@@ -457,6 +514,46 @@ mod tests {
         assert!(c.see(5.0, Some(0.0), true));
         assert!(!c.see(10.0, Some(0.0), false));
         assert!((c.non_compile_s(10.0) - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pipelines_that_get_fewer_pause_the_limit_but_not_the_keys() {
+        let line = |n: u32| {
+            format!("INFO host: 240.0 fps; dropped per frame: 0 without a host pipeline ({n} being made), 0 indirect\n")
+        };
+        let mut h = Held::default();
+        h.see(1.0, b"title's watchdog: fed while pipelines are being made\n");
+        assert!(h.text().is_empty());
+        // The first count says nothing yet.
+        h.see(5.0, line(60387).as_bytes());
+        assert!(!h.falls(5.0, 180.0));
+        // A line can come in two pieces, and there are two kinds of it.
+        let whole = "not_ready_skips=0 (since start 0), 60306 pipelines being made\n";
+        h.see(10.0, &whole.as_bytes()[..50]);
+        assert!(!h.falls(10.0, 180.0));
+        h.see(11.0, &whole.as_bytes()[50..]);
+        assert!(h.falls(190.9, 180.0) && !h.falls(191.0, 180.0));
+        // The same count again, or a higher one, is no progress.
+        h.see(100.0, line(60306).as_bytes());
+        h.see(120.0, line(60310).as_bytes());
+        assert!(!h.falls(191.0, 180.0));
+        assert!(h.text().ends_with("still has 60310 pipelines to make"));
+        h.see(199.0, line(1).as_bytes());
+        assert!(h.falls(200.0, 180.0));
+        // With none left the title goes on by itself.
+        h.see(200.0, line(0).as_bytes());
+        assert!(!h.falls(200.0, 180.0) && h.text().is_empty());
+
+        let mut c = CompileTracker::new(8, 5.0);
+        c.held = true;
+        c.see(0.0, Some(0.0), false);
+        assert!(!c.see(5.0, Some(0.0), false));
+        assert!(c.waits() && !c.is_compiling());
+        assert_eq!((c.non_compile_s(5.0), c.should_report(5.0, 60.0)), (0.0, Some(0)));
+        c.held = false;
+        c.see(10.0, Some(0.0), false);
+        assert!((c.non_compile_s(10.0) - 5.0).abs() < 1e-6);
+        assert_eq!(c.should_report(100.0, 60.0), None);
     }
 
     #[test]

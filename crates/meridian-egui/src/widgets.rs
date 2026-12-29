@@ -214,8 +214,9 @@ pub fn stack<R>(ui: &mut Ui, width: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
 pub fn notice_banner(ui: &mut Ui, p: &Palette, text: &str, tone: Tone) -> bool {
     let (fill, line, fg) = p.tone(tone);
     let mut dismiss = false;
+    // Solid: a background image behind it made the text unreadable.
     Frame::new()
-        .fill(fill)
+        .fill(crate::theme::over(fill, p.canvas))
         .stroke(Stroke::new(1.0_f32, line))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(12, 8))

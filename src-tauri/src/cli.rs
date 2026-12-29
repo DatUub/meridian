@@ -563,7 +563,7 @@ fn run_kit(project: &Value, build: &str, console: CliKitConsole, mcp: bool, no_e
 fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunLock>, name: &str) -> Result<(String, impl Future<Output = bool>), String> {
     for note in &prepared.pre_run_notes { sink.send("run:log", json!({"stream": "stderr", "line": note})); }
     let state = AppState::default();
-    let child = spawn_run_under_lock(&state.build_active, &state.job_pid, &mut prepared.command)?;
+    let child = spawn_run_under_lock(&state.abort_flag, &state.build_active, &state.job_pid, &mut prepared.command)?;
     if let Ok(mut status) = state.job_status.lock() { *status = json!({}); }
     let record = begin_record("kit", &prepared.target_slug, name, prepared.console);
     let id = record.id().to_string();
@@ -571,7 +571,7 @@ fn start_kit(sink: Arc<dyn EventSink>, mut prepared: PreparedRun, lock: Arc<RunL
         sink, app: None, job_pid: state.job_pid, job_status: state.job_status, queue_running: state.queue_running,
         abort_flag: state.abort_flag, started_at: state.started_at, build_active: state.build_active, _lock: Some(lock),
     };
-    Ok((id, run_task_loop(ctx, child, prepared, false, Some(record))))
+    Ok((id, async move { run_task_loop(ctx, child, prepared, false, Some(record)).await == RunEnd::Complete }))
 }
 
 /// Starts the flight, prints its id and stays until it ends.

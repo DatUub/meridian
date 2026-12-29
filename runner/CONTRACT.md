@@ -136,6 +136,14 @@ A build can print `Shader preparation: <count> of <total> records ...` on stderr
 - From the first such line until the title is found no key is sent, because Enter would cancel the preparation.
 - The title is looked for in private memory only while the count does not rise, so it can be found up to 30 s late.
 
+### Builds that hold the title until their pipelines are made
+
+A build can load the title at once and hold it on its start screens until its pipelines are made. It prints how many are left on stderr: `(<count> being made)` or `<count> pipelines being made`.
+
+- As long as this count has fallen within the last 180 s, the time does not count toward the 900 s limit, whatever the processor load is. Progress lines of `loading` report it as for other compiling. The limit of 3 hours stays.
+- The keys go on, because the build can make pipelines long after its start screens too.
+- A count that stands still for longer counts as time without compiling. `reason` then has the last count.
+
 ## Recorder (step 2)
 
 `--record-route <name>` starts the game like a flight, up to the world-ready gate, and then lets a person fly the camera by hand. `--routes` is the folder for the finished files. `--presentmon` is not needed, and the right to capture is not checked. Two more options: `--time <HH:MM>` (default `12:00`) and `--weather <name>` (default `CLEAR`), held as in a flight and written into the route.

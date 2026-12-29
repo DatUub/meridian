@@ -57,7 +57,6 @@ pub struct BuildsUi {
     add_urls: String,
     confirm_delete: Option<DeleteTarget>,
     delete_job: Option<Receiver<Result<(Value, String), String>>>,
-    heap_slug: Option<String>,
     heap: Value,
     heap_job: Option<Receiver<Result<(Value, String), String>>>,
     forge: ForgeUi,
@@ -82,7 +81,7 @@ struct BuildsActions {
     heap_change: Option<Option<u32>>,
     heap_apply: Option<String>,
     forge_load: Option<bool>,
-    forge_add: Option<(String, Option<String>, String)>,
+    forge_add: Option<(String, Option<String>)>,
     forge_details_wanted: Vec<String>,
 }
 
@@ -90,7 +89,8 @@ impl MeridianApp {
     pub(crate) fn view_builds(&mut self, ui: &mut Ui) {
         self.builds_poll_jobs(ui.ctx());
         let p = self.palette.clone();
-        let snapshot = self.snapshot.clone();
+        // Taken for as long as the page is drawn: a copy in each frame has all past flights in it.
+        let snapshot = std::mem::take(&mut self.snapshot);
         let builds = arr(&snapshot, "builds");
         let build_status = bridge::builds::builds_build_status();
 
@@ -147,13 +147,7 @@ impl MeridianApp {
             .as_deref()
             .and_then(|slug| builds.iter().find(|card| s(card, "slug") == slug));
         let want_heap = selected_card.map(|card| s(card, "slug").to_string());
-        if self.builds_ui.heap_slug != want_heap {
-            self.builds_ui.heap_slug = want_heap.clone();
-            self.builds_ui.heap = want_heap
-                .as_deref()
-                .map(bridge::builds::builds_heap_state)
-                .unwrap_or(Value::Null);
-        }
+        self.builds_ui.heap = self.heap.of(want_heap.as_deref(), ui.ctx()).clone();
 
         let actions = match self.builds_ui.tab {
             BuildsTab::MyBuilds => render_my_builds(
@@ -164,16 +158,23 @@ impl MeridianApp {
                 &mut self.builds_ui,
                 &build_status,
             ),
-            BuildsTab::Browser => render_browser(ui, &p, &mut self.builds_ui.forge),
+            BuildsTab::Browser => render_browser(ui, &p, &mut self.builds_ui.forge, builds),
         };
+
+        self.snapshot = snapshot;
 
         // Apply actions collected during rendering.
         if let Some((slug, name, exe)) = actions.save_edit {
             match bridge::edit_build(&slug, &name, &exe) {
                 Ok(data) => {
+                    // Another program for the build of a repository is a build of its own.
+                    let edited = data["edited"].as_str().map(str::to_owned);
                     install_snapshot(self, ui.ctx(), data);
+                    if edited.is_some() {
+                        self.selected_build = edited;
+                    }
                     self.builds_ui.edit = None;
-                    self.builds_ui.heap_slug = None;
+                    self.heap.forget();
                     self.set_notice("Build updated.", Tone::Green);
                 }
                 Err(err) => self.set_notice(err, Tone::Red),
@@ -224,7 +225,7 @@ impl MeridianApp {
             match bridge::builds::builds_save_settings(&slug, payload) {
                 Ok((snap, msg)) => {
                     install_snapshot(self, ui.ctx(), snap);
-                    self.builds_ui.heap_slug = None;
+                    self.heap.forget();
                     self.set_notice(msg, Tone::Green);
                 }
                 Err(err) => self.set_notice(err, Tone::Red),
@@ -251,7 +252,7 @@ impl MeridianApp {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
         if actions.import_file || actions.import_folder {
-            let project = obj(&snapshot, "project");
+            let project = obj(&self.snapshot, "project");
             let linux = s(project, "platform") == "linux";
             let picked = if actions.import_folder {
                 rfd::FileDialog::new()
@@ -303,7 +304,7 @@ impl MeridianApp {
                 Err(err) => self.set_notice(err, Tone::Red),
             }
         }
-        if let Some((url, tag, full_name)) = actions.forge_add {
+        if let Some((url, tag)) = actions.forge_add {
             let before = build_slugs(&self.snapshot);
             match bridge::builds::builds_add(&url, tag.as_deref()) {
                 Ok((snap, msg)) => {
@@ -311,11 +312,6 @@ impl MeridianApp {
                     install_snapshot(self, ui.ctx(), snap);
                     if let Some(slug) = added {
                         self.selected_build = Some(slug);
-                    }
-                    for build in self.builds_ui.forge.builds.iter_mut() {
-                        if s(build, "fullName") == full_name {
-                            build["inMeridian"] = Value::Bool(true);
-                        }
                     }
                     if !msg.is_empty() {
                         self.set_notice(msg, Tone::Green);
@@ -384,13 +380,13 @@ impl MeridianApp {
             match result {
                 Ok((snap, msg)) => {
                     install_snapshot(self, ctx, snap);
-                    self.builds_ui.heap_slug = None;
+                    self.heap.forget();
                     if !msg.is_empty() {
                         self.set_notice(msg, Tone::Green);
                     }
                 }
                 Err(err) => {
-                    self.builds_ui.heap_slug = None;
+                    self.heap.forget();
                     self.set_notice(err, Tone::Red);
                 }
             }
@@ -408,7 +404,7 @@ impl MeridianApp {
         }
         if heap_disconnected {
             self.builds_ui.heap_job = None;
-            self.builds_ui.heap_slug = None;
+            self.heap.forget();
             self.set_notice(
                 "Changing the NVIDIA heap profile stopped unexpectedly.",
                 Tone::Red,
@@ -416,7 +412,7 @@ impl MeridianApp {
         }
         if let Some(result) = heap_outcome {
             self.builds_ui.heap_job = None;
-            self.builds_ui.heap_slug = None;
+            self.heap.forget();
             match result {
                 Ok((snap, msg)) => {
                     install_snapshot(self, ctx, snap);
@@ -550,7 +546,7 @@ fn first_new_build(after: &Value, before: &HashSet<String>) -> Option<String> {
 
 fn install_snapshot(app: &mut MeridianApp, ctx: &Context, snapshot: Value) {
     app.snapshot = snapshot;
-    app.sidebar_heap_slug = None;
+    app.heap.forget();
     let palette = Palette::from_snapshot(&app.snapshot);
     if palette != app.palette {
         crate::theme::apply_style(ctx, &palette);
@@ -1232,6 +1228,29 @@ fn forge_add_request(clone_url: &str, version: &str, latest: bool) -> (String, O
     (url, tag)
 }
 
+/// Whether a row is in Meridian and whether it is installed, from the builds that are there now. The row only knows
+/// the builds of its scan (`meridianSlugs`), and some can be removed or added before the next Refresh.
+fn forge_row_state(row: &Value, builds: &[Value]) -> (bool, bool) {
+    let address = |url: &str| {
+        let url = url.trim().trim_end_matches('/');
+        url.trim_end_matches(".git").to_ascii_lowercase()
+    };
+    let clone_url = address(s(row, "cloneUrl"));
+    let mut in_meridian = false;
+    let mut installed = false;
+    for card in builds {
+        let slug = s(card, "slug");
+        let scanned = arr(row, "meridianSlugs")
+            .iter()
+            .any(|known| known.as_str() == Some(slug));
+        if scanned || (!clone_url.is_empty() && address(s(card, "source")) == clone_url) {
+            in_meridian = true;
+            installed |= bool_at(card, "installed");
+        }
+    }
+    (in_meridian, installed)
+}
+
 fn forge_chip(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> bool {
     widgets::small_button(
         ui,
@@ -1378,7 +1397,12 @@ fn spawn_forge_details(forge: &mut ForgeUi, names: Vec<String>) {
     forge.details_rx = Some(rx);
 }
 
-fn render_browser(ui: &mut Ui, p: &Palette, forge: &mut ForgeUi) -> BuildsActions {
+fn render_browser(
+    ui: &mut Ui,
+    p: &Palette,
+    forge: &mut ForgeUi,
+    builds: &[Value],
+) -> BuildsActions {
     let mut actions = BuildsActions::default();
 
     if !forge.loaded {
@@ -1584,7 +1608,7 @@ fn render_browser(ui: &mut Ui, p: &Palette, forge: &mut ForgeUi) -> BuildsAction
             } else {
                 "…".to_string()
             };
-            let installed = bool_at(build, "installed");
+            let (in_meridian, installed) = forge_row_state(build, builds);
             let os_text = forge_os_for(build, detail);
             let family = s(build, "family").to_string();
             let gpus = forge_gpus_for(build, detail);
@@ -1593,7 +1617,6 @@ fn render_browser(ui: &mut Ui, p: &Palette, forge: &mut ForgeUi) -> BuildsAction
             } else {
                 gpus.join(", ")
             };
-            let in_meridian = bool_at(build, "inMeridian");
             let version = detail.map(|value| s(value, "version").trim()).unwrap_or("");
             if !detail_known && !forge.details_pending.contains(&full_name) {
                 actions.forge_details_wanted.push(full_name.clone());
@@ -1710,22 +1733,18 @@ fn render_browser(ui: &mut Ui, p: &Palette, forge: &mut ForgeUi) -> BuildsAction
                                 // matching the desktop window order (+ Add, + Latest).
                                 if version_present {
                                     if add(ui, "+ Latest", ButtonKind::Secondary, can_add, "Add without pinning a version".to_string()) {
-                                        let (url, tag) = forge_add_request(clone_url, version, true);
-                                        actions.forge_add = Some((url, tag, full_name.clone()));
+                                        actions.forge_add = Some(forge_add_request(clone_url, version, true));
                                     }
                                     if add(ui, "+ Add", ButtonKind::Primary, can_add, format!("Add release tag {version}")) {
-                                        let (url, tag) = forge_add_request(clone_url, version, false);
-                                        actions.forge_add = Some((url, tag, full_name.clone()));
+                                        actions.forge_add = Some(forge_add_request(clone_url, version, false));
                                     }
                                 } else if pending {
                                     if add(ui, "+ Latest", ButtonKind::Secondary, can_add, "Add without pinning a version".to_string()) {
-                                        let (url, tag) = forge_add_request(clone_url, version, true);
-                                        actions.forge_add = Some((url, tag, full_name.clone()));
+                                        actions.forge_add = Some(forge_add_request(clone_url, version, true));
                                     }
                                     let _ = add(ui, "+ Add", ButtonKind::Primary, false, "Waiting for the release or tag".to_string());
                                 } else if add(ui, "+ Latest", ButtonKind::Primary, can_add, "Add without pinning a version".to_string()) {
-                                    let (url, tag) = forge_add_request(clone_url, version, true);
-                                    actions.forge_add = Some((url, tag, full_name.clone()));
+                                    actions.forge_add = Some(forge_add_request(clone_url, version, true));
                                 }
                             }
                         });
@@ -1807,7 +1826,25 @@ fn render_browser(ui: &mut Ui, p: &Palette, forge: &mut ForgeUi) -> BuildsAction
 
 #[cfg(test)]
 mod tests {
-    use super::forge_add_request;
+    use super::{forge_add_request, forge_row_state};
+    use serde_json::json;
+
+    #[test]
+    fn a_forge_row_follows_the_builds_that_are_there_now() {
+        // The scan found a build by the description of its repository, so its source is another address.
+        let row = json!({"cloneUrl": "https://git.gtahub.st/owner/repo.git", "inMeridian": true,
+            "installed": true, "meridianSlugs": ["repo-aaaaaa"]});
+        let scanned = json!({"slug": "repo-aaaaaa", "source": "https://github.com/x/repo", "installed": true});
+        let other = json!({"slug": "repo-nvidia-cccccc", "installed": true,
+            "source": "https://git.gtahub.st/owner/repo-nvidia.git"});
+        assert_eq!(forge_row_state(&row, &[other.clone(), scanned]), (true, true));
+        // Removed: the row can be added again.
+        assert_eq!(forge_row_state(&row, &[other.clone()]), (false, false));
+        assert_eq!(forge_row_state(&row, &[]), (false, false));
+        // Added from the row, not built yet.
+        let added = json!({"slug": "repo-bbbbbb", "source": "https://git.gtahub.st/Owner/repo/", "installed": false});
+        assert_eq!(forge_row_state(&row, &[other, added]), (true, false));
+    }
 
     #[test]
     fn forge_add_pins_the_displayed_version_unless_latest_is_chosen() {

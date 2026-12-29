@@ -399,7 +399,9 @@ impl MeridianApp {
                 .selectable(false),
             );
             ui.add_space(6.0);
-            ui.checkbox(
+            widgets::checkbox(
+                ui,
+                &p,
                 &mut fc.skip_warmup,
                 RichText::new("Skip the warm-up flight").size(12.5),
             );
@@ -414,7 +416,9 @@ impl MeridianApp {
                 .wrap()
                 .selectable(false),
             );
-            ui.checkbox(
+            widgets::checkbox(
+                ui,
+                &p,
                 &mut fc.wait_idle,
                 RichText::new("Wait until other programs are quiet before each flight").size(12.5),
             );
@@ -429,7 +433,7 @@ impl MeridianApp {
                 let ready = tool_ready && !fc.slug.is_empty() && !fc.running && !fc.starting;
                 let why = if !runner_ok {
                     if runner_message.is_empty() {
-                        "Meridian's own flight program is missing.".to_string()
+                        "The app's own flight program is missing.".to_string()
                     } else {
                         runner_message.clone()
                     }
@@ -623,7 +627,7 @@ impl MeridianApp {
             phase.is_empty() && !fc.running && !fc.starting && runner_ok && !fc.slug.is_empty();
         let open_why = if !runner_ok {
             if runner_message.is_empty() {
-                "Meridian's own flight program is missing.".to_string()
+                "The app's own flight program is missing.".to_string()
             } else {
                 runner_message.clone()
             }
@@ -657,7 +661,7 @@ impl MeridianApp {
             widgets::section_label(ui, &p, "ROUTE NAME");
             ui.add_sized(
                 Vec2::new(ui.available_width().min(460.0), 30.0),
-                TextEdit::singleline(&mut fc.route_name).hint_text("Date and time, if left empty"),
+                TextEdit::singleline(&mut fc.route_name).hint_text(widgets::hint(&p, "Date and time, if left empty")),
             );
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
@@ -962,7 +966,7 @@ fn apply_poll(fc: &mut FreecamUi, poll: &Value) -> bool {
 fn route_note(route: Option<&Value>, runner_ok: bool, runner_message: &str) -> String {
     if !runner_ok {
         return if runner_message.is_empty() {
-            "Meridian's own flight program is missing.".to_string()
+            "The app's own flight program is missing.".to_string()
         } else {
             runner_message.to_string()
         };
@@ -989,7 +993,7 @@ fn route_note(route: Option<&Value>, runner_ok: bool, runner_message: &str) -> S
         weather
     };
     let source = if bool_at(route, "bundled") {
-        "Comes with Meridian."
+        "Comes with Macabre Bench Tool."
     } else {
         "Recorded on this PC."
     };

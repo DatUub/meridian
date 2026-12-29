@@ -273,7 +273,7 @@ impl MeridianApp {
         self.snapshot = snapshot;
         self.heap.forget();
         self.sync_defaults();
-        self.set_notice("State refreshed from the shared Meridian store.", Tone::Info);
+        self.set_notice("State refreshed from the shared store.", Tone::Info);
         if let Some(error) = self.load_error() {
             self.notice = Some(error);
         }
@@ -376,8 +376,8 @@ impl MeridianApp {
     fn sync_compare_defaults(&mut self) {
         if self.results.compare_a.is_none() {
             let flights = arr(obj(&self.snapshot, "freecam"), "history");
-            // As in the web page, one that may be compared.
-            let first = flights.iter().find(|flight| is_finished_flight(flight) && bool_at(flight, "comparable"));
+            // As in the web page, one that may be compared. Never by itself one that somebody else flew.
+            let first = flights.iter().find(|flight| is_finished_flight(flight) && bool_at(flight, "comparable") && !flight["imported"].is_object());
             self.results.compare_a = first.map(flight_id);
         }
     }
@@ -392,14 +392,17 @@ impl MeridianApp {
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                self.sidebar_wordmark(ui);
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(RichText::new("Uniform benchmarking & parity verification.").size(11.5).color(p.muted))
-                        .wrap()
-                        .selectable(false),
-                );
-                ui.add_space(12.0);
+                // What stands below the name takes about 640 points.
+                crate::macabre::wordmark(ui, &p, ui.available_height() - 720.0);
+                if !p.macabre {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(RichText::new("Uniform benchmarking & parity verification.").size(11.5).color(p.muted))
+                            .wrap()
+                            .selectable(false),
+                    );
+                    ui.add_space(12.0);
+                }
 
                 let mut clicked = None;
                 for view in View::ALL {
@@ -424,7 +427,7 @@ impl MeridianApp {
                 let version = s(&self.snapshot, "version");
                 widgets::inset(ui, &p, |ui| {
                     ui.horizontal(|ui| {
-                        widgets::dot(ui, p.green, 7.0);
+                        if p.macabre { crate::macabre::candle(ui); } else { widgets::dot(ui, p.green, 7.0); }
                         ui.add(egui::Label::new(RichText::new(if status.is_empty() { "Ready" } else { status }).size(12.0).color(p.muted)).selectable(false));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.add(egui::Label::new(RichText::new(format!("v{version}")).size(11.0).monospace().color(p.dim)).selectable(false));
@@ -432,27 +435,6 @@ impl MeridianApp {
                     });
                 });
             });
-    }
-
-    fn sidebar_wordmark(&self, ui: &mut Ui) {
-        let p = &self.palette;
-        ui.horizontal(|ui| {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
-            let center = rect.center();
-            let painter = ui.painter();
-            painter.circle_stroke(center, 10.0, Stroke::new(2.4_f32, p.accent));
-            let mut points = Vec::new();
-            let steps = 18;
-            for i in 0..=steps {
-                let angle = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * i as f32 / steps as f32;
-                points.push(Pos2::new(center.x + 10.0 * angle.cos(), center.y + 10.0 * angle.sin()));
-            }
-            painter.add(egui::Shape::convex_polygon(points, p.accent, Stroke::NONE));
-            ui.add(
-                egui::Label::new(RichText::new("MERIDIAN").font(crate::theme::semibold(16.0)).color(p.text).extra_letter_spacing(1.4))
-                    .selectable(false),
-            );
-        });
     }
 
     fn sidebar_checks(&mut self, ui: &mut Ui) {
@@ -553,7 +535,7 @@ impl MeridianApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
-                    egui::Label::new(RichText::new(title).font(crate::theme::semibold(22.0)).color(p.text))
+                    egui::Label::new(RichText::new(title).font(crate::theme::title(&p, 22.0)).color(if p.macabre { p.accent_text } else { p.text }))
                         .selectable(false),
                 );
                 ui.add(
@@ -638,11 +620,11 @@ impl MeridianApp {
                 let line = |ui: &mut Ui, text: &str, color: egui::Color32| {
                     ui.add(egui::Label::new(RichText::new(text).size(12.5).color(color)).wrap().selectable(false));
                 };
-                widgets::heading(ui, p, "Close Meridian?", 15.0);
+                widgets::heading(ui, p, "Close Macabre Bench Tool?", 15.0);
                 ui.add_space(4.0);
                 line(ui, &what, p.text);
                 line(ui, if closing.stopping {
-                    "Meridian stops it and closes when it has ended. Press \"Stop it and close\" again to end it at once."
+                    "Macabre Bench Tool stops it and closes when it has ended. Press \"Stop it and close\" again to end it at once."
                 } else {
                     "It ends when the window closes."
                 }, p.muted);
@@ -690,11 +672,16 @@ impl eframe::App for MeridianApp {
             self.refresh_snapshot(ctx);
         }
         let mut refresh = false;
+        let busy = self.snapshot["live"]["running"] == true || bridge::flights::busy();
+        crate::macabre::allow_motion(ctx, !busy && ctx.input(|i| i.focused));
         self.show_sidebar(ctx);
         let p = self.palette.clone();
         egui::CentralPanel::default()
             .frame(Frame::new().fill(p.canvas).inner_margin(Margin::symmetric(22, 16)))
             .show(ctx, |ui| {
+                if p.macabre && s(&self.snapshot["settings"], "background_image").is_empty() {
+                    crate::macabre::backdrop(ui.painter(), ui.max_rect().expand2(Vec2::new(22.0, 16.0)), self.view.icon());
+                }
                 self.paint_backdrop(ui);
                 refresh = self.show_topbar(ui);
                 ui.add_space(10.0);
@@ -814,7 +801,7 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
                 format!("Admin required · {wanted} MB"),
                 Tone::Amber,
                 format!(
-                    "{detail}{profile_note} Open Builds and click Set (UAC), or start Meridian once as administrator."
+                    "{detail}{profile_note} Open Builds and click Set (UAC), or start Macabre Bench Tool once as administrator."
                 ),
             )
         }
@@ -827,7 +814,7 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
             (
                 format!("Pending · {wanted} MB"),
                 Tone::Amber,
-                format!("{detail}{profile_note} Meridian applies it automatically when a run starts."),
+                format!("{detail}{profile_note} Macabre Bench Tool applies it automatically when a run starts."),
             )
         }
         "failed" => {
@@ -854,7 +841,7 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
             Some(mb) => (
                 format!("Configured · {mb} MB"),
                 Tone::Green,
-                format!("{mb} MB is configured in Meridian and applied when a run starts. Build the executable and open Builds to see the active driver value."),
+                format!("{mb} MB is configured in Macabre Bench Tool and applied when a run starts. Build the executable and open Builds to see the active driver value."),
             ),
             None => (
                 "Default".to_string(),
@@ -871,18 +858,24 @@ fn sidebar_nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active
     let hovered = response.hovered();
     let painter = ui.painter();
     let state = theme::ActionState::of(&response);
-    if active || hovered || response.is_pointer_button_down_on() {
+    if p.macabre {
+        if active || hovered || response.has_focus() {
+            crate::macabre::nav_bar(painter, rect, active, &response);
+        }
+    } else if active || hovered || response.is_pointer_button_down_on() {
         let kind = if active { ButtonKind::Primary } else { ButtonKind::Ghost };
         let colors = p.action(kind, state);
         painter.rect_filled(rect, CornerRadius::same(6), colors.fill);
         painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, colors.border), egui::StrokeKind::Inside);
     }
-    if active {
+    if active && !p.macabre {
         let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.top() + 7.0), Vec2::new(2.5, rect.height() - 14.0));
         painter.rect_filled(bar, CornerRadius::same(2), p.accent);
     }
     let icon_color = if active { p.accent } else if hovered { p.muted } else { p.dim };
-    let icon_rect = Rect::from_min_size(Pos2::new(rect.left() + 10.0, rect.center().y - 9.0), Vec2::splat(18.0));
+    // The ends of the painted bar are torn: the icon stands behind them.
+    let left = rect.left() + if p.macabre { 20.0 } else { 10.0 };
+    let icon_rect = Rect::from_min_size(Pos2::new(left, rect.center().y - 9.0), Vec2::splat(18.0));
     ui.scope_builder(
         UiBuilder::new().max_rect(icon_rect).layout(Layout::left_to_right(Align::Center)),
         |ui| {
@@ -890,7 +883,7 @@ fn sidebar_nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active
         },
     );
     ui.painter().text(
-        Pos2::new(rect.left() + 38.0, rect.center().y),
+        Pos2::new(left + if p.macabre { 32.0 } else { 28.0 }, rect.center().y),
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(13.5),
@@ -930,6 +923,19 @@ fn closing_the_window_asks_first_while_something_runs() {
     assert_eq!(frame(&mut app, false, true), (false, false), "it still ends");
     assert_eq!(frame(&mut app, false, false), (false, true));
     assert!(app.closing.is_none());
+}
+
+#[test]
+fn a_comparison_starts_with_a_flight_of_this_pc() {
+    use serde_json::json;
+    let flight = |dir: &str| json!({"dir": dir, "comparable": true, "complete": true, "measured": {"fps": 60.0}});
+    let mut other = flight("imported-1");
+    other["imported"] = json!({"from": "a.zip"});
+    let ctx = Context::default();
+    let app = MeridianApp::from_snapshot(&ctx, json!({"freecam": {"history": [other.clone(), flight("own")]}}));
+    assert_eq!(app.results.compare_a.as_deref(), Some("own"));
+    let app = MeridianApp::from_snapshot(&ctx, json!({"freecam": {"history": [other]}}));
+    assert_eq!(app.results.compare_a, None);
 }
 
 #[test]

@@ -39,7 +39,7 @@ pub(crate) fn find_tool(project: &Value, program: Option<&Path>) -> Result<Tool,
     #[cfg(target_os = "linux")]
     let _ = &pm;
     for needed in required {
-        if !needed.is_file() { return Err(format!("Meridian's own flight program is not complete: {} is missing.", display_path(needed))); }
+        if !needed.is_file() { return Err(format!("The app's own flight program is not complete: {} is missing.", display_path(needed))); }
     }
     Ok(Tool { exe, version: None, verified: false })
 }
@@ -189,7 +189,7 @@ impl FlightBackend for Runner {
                 fs::create_dir_all(&path).map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
             }
         }
-        let save = plan.save.as_ref().ok_or("The Activity Kit's open-world save was not found, and the game cannot start without a save. Unpack Meridian's ZIP again.")?;
+        let save = plan.save.as_ref().ok_or("The Activity Kit's open-world save was not found, and the game cannot start without a save. Unpack the release ZIP again.")?;
         let data = plan.runs_dir.join(DATA);
         copy_tree(save, &data)?;
         let Some(settings) = &plan.title_settings else { return Ok(()) };
@@ -238,7 +238,7 @@ impl FlightBackend for Runner {
         let file = out.join("result.json");
         let raw = fs::read_to_string(&file).map_err(|err| format!("Could not read {}: {}", display_path(&file), err))?;
         let result: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).map_err(|err| format!("{} is not valid: {}", display_path(&file), err))?;
-        if result["schema"] != 1 { return Err(format!("{} is from a newer runner than this Meridian knows.", display_path(&file))); }
+        if result["schema"] != 1 { return Err(format!("{} is from a newer runner than this version of Macabre Bench Tool knows.", display_path(&file))); }
         let report = report(&result);
         let logs = ["game-stdout.txt", "game-stderr.txt"].map(|name| out.join(name));
         let log = logs.iter()

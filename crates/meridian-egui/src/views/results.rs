@@ -12,7 +12,18 @@ use eframe::egui::{
     self, Align, Color32, CornerRadius, FontId, Frame, Label, Layout, Margin, RichText, Sense,
     TextEdit, Ui, Vec2,
 };
+use meridian_lib::egui_bridge as bridge;
 use serde_json::Value;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The worker that takes in a ZIP. egui keeps it, so leaving the page does not lose its answer.
+type ImportJob = Arc<Mutex<Receiver<Result<(Value, String), String>>>>;
+
+fn import_job_id() -> egui::Id {
+    egui::Id::new("results_import_job")
+}
 
 struct ResultsUi {
     tab: ResultsTab,
@@ -28,6 +39,8 @@ struct ResultsUi {
 
 impl MeridianApp {
     pub(crate) fn view_results(&mut self, ui: &mut Ui) {
+        let importing = self.poll_results_import(ui.ctx());
+        let (mut import, mut export) = (false, false);
         let p = self.palette.clone();
         // Taken for as long as the page is drawn, not copied in each frame: there can be hundreds.
         let taken = self.snapshot["freecam"]["history"].as_array_mut().map(std::mem::take);
@@ -64,6 +77,16 @@ impl MeridianApp {
                 st.zoom_zone = None;
                 st.search.clear();
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let any = !(flights.is_empty() && runs.is_empty() && failed.is_empty());
+                export = widgets::small_button(ui, &p, "Export CSV", ButtonKind::Secondary, any)
+                    .on_hover_text("Save all flights and runs as a table for a spreadsheet")
+                    .on_disabled_hover_text("There are no results to export.")
+                    .clicked();
+                import = widgets::small_button(ui, &p, if importing { "Importing..." } else { "Import ZIP" }, ButtonKind::Secondary, !importing)
+                    .on_hover_text("Add the results ZIP of somebody else. It is checked first and marked as imported")
+                    .clicked();
+            });
         });
         ui.add_space(4.0);
 
@@ -87,6 +110,57 @@ impl MeridianApp {
         if had_history {
             self.snapshot["freecam"]["history"] = flights.into_iter().map(|(_, flight)| flight).collect();
         }
+        if export {
+            self.export_results_csv();
+        }
+        if import {
+            self.start_results_import(ui.ctx());
+        }
+    }
+
+    fn export_results_csv(&mut self) {
+        let Some(file) = rfd::FileDialog::new().set_title("Export results").set_file_name("results.csv").add_filter("CSV", &["csv"]).save_file() else {
+            return;
+        };
+        match bridge::save_results_csv(&self.snapshot, &file) {
+            Ok(message) => self.set_notice(message, Tone::Green),
+            Err(message) => self.set_notice(message, Tone::Red),
+        }
+    }
+
+    fn start_results_import(&mut self, ctx: &egui::Context) {
+        let Some(file) = rfd::FileDialog::new().set_title("Import results ZIP").add_filter("Results ZIP", &["zip"]).pick_file() else {
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(bridge::import_results(&file.to_string_lossy()));
+        });
+        let job: ImportJob = Arc::new(Mutex::new(rx));
+        ctx.data_mut(|data| data.insert_temp(import_job_id(), job));
+        ctx.request_repaint_after(Duration::from_millis(150));
+    }
+
+    /// Takes the answer of the worker. Returns whether it still works.
+    fn poll_results_import(&mut self, ctx: &egui::Context) -> bool {
+        let Some(job) = ctx.data(|data| data.get_temp::<ImportJob>(import_job_id())) else { return false; };
+        let answer = match job.lock().unwrap_or_else(|broken| broken.into_inner()).try_recv() {
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return true;
+            }
+            Ok(answer) => answer,
+            Err(TryRecvError::Disconnected) => Err("The import stopped unexpectedly.".to_string()),
+        };
+        ctx.data_mut(|data| data.remove::<ImportJob>(import_job_id()));
+        match answer {
+            Ok((snapshot, message)) => {
+                super::builds::install_snapshot(self, ctx, snapshot);
+                self.set_notice(message, Tone::Green);
+            }
+            Err(message) => self.set_notice(message, Tone::Red),
+        }
+        false
     }
 
     fn freecam_results(
@@ -309,7 +383,7 @@ fn filter_bar(
     ui.horizontal(|ui| {
         ui.add(
             TextEdit::singleline(search)
-                .hint_text(placeholder)
+                .hint_text(widgets::hint(p, placeholder))
                 .desired_width(300.0)
                 .margin(Margin::symmetric(9, 6)),
         );
@@ -321,8 +395,7 @@ fn filter_bar(
             } else {
                 format!("Show {no_result_count} without a result")
             };
-            if ui
-                .checkbox(&mut checked, RichText::new(label).size(12.0).color(p.muted))
+            if widgets::checkbox(ui, p, &mut checked, RichText::new(label).size(12.0).color(p.muted))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .changed()
             {
@@ -714,6 +787,15 @@ fn ms_text_local(value: Option<f64>) -> String {
 
 fn flight_badges(flight: &Value) -> Vec<(String, Tone)> {
     let mut out = Vec::new();
+    let imported = obj(flight, "imported");
+    if imported.is_object() {
+        let from = s(imported, "from");
+        out.push((if from.is_empty() { "Imported".to_string() } else { format!("Imported from {from}") }, Tone::Info));
+        let check = s(obj(imported, "check"), "overall");
+        if !check.is_empty() {
+            out.push((format!("ZIP check: {check}"), badge_tone(check)));
+        }
+    }
     if let Some(score) = num(flight, "fidelity").or_else(|| {
         flight.get("fidelity").and_then(|f| num(f, "score"))
     }) {

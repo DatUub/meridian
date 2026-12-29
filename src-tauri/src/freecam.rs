@@ -1288,6 +1288,11 @@ fn read_flight(dir: &Path) -> Option<Value> {
     refresh_flight(dir, &mut value);
     if value["background"]["busy"] == true { value["busy_programs"] = json!(crate::flight_points::busy_programs(&dir.join("measured"))); }
     value["dir"] = json!(dir.display().to_string());
+    if let Some(mark) = crate::results_import::mark(dir) {
+        let name = ["build", "slug"].iter().filter_map(|key| value[*key].as_str()).find(|name| !name.trim().is_empty()).unwrap_or("Flight");
+        value["build"] = json!(crate::results_import::name(name));
+        value["imported"] = mark;
+    }
     Some(value)
 }
 

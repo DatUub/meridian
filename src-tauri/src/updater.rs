@@ -149,7 +149,7 @@ fn ensure_writable_folder(dir: &Path) -> Result<(), String> {
             let _ = fs::remove_file(&probe);
             Ok(())
         }
-        Err(err) => Err(format!("The Meridian folder {} cannot be updated: {}", dir.display(), err)),
+        Err(err) => Err(format!("The app's folder {} cannot be updated: {}", dir.display(), err)),
     }
 }
 
@@ -173,7 +173,7 @@ fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Pa
     match own_local.filter(|local| local.is_absolute()) {
         Some(local) => Ok(local.join("Meridian").join("updates")),
         // Never the shared folder instead: nothing is installed.
-        None => Err("Meridian runs as an administrator and did not find the data folder of that account (LOCALAPPDATA), so the update was not installed. Download the latest ZIP from GitHub Releases.".into()),
+        None => Err("Macabre Bench Tool runs as an administrator and did not find the data folder of that account (LOCALAPPDATA), so the update was not installed. Download the latest ZIP from GitHub Releases.".into()),
     }
 }
 
@@ -244,12 +244,12 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     let state = app.state::<crate::AppState>();
     if app_is_busy(&state) { return Err(busy_message().into()); }
 
-    let exe = std::env::current_exe().map_err(|err| format!("Could not find Meridian's exe: {}", err))?;
+    let exe = std::env::current_exe().map_err(|err| format!("Could not find the app's exe: {}", err))?;
     if !exe.file_name().and_then(|name| name.to_str()).is_some_and(|name| [RELEASE_EXE, OLD_EXE].contains(&name)) {
-        return Err("In-app updates are for the packaged Meridian release. Download the latest ZIP from GitHub Releases.".into());
+        return Err("In-app updates are for the packaged release. Download the latest ZIP from GitHub Releases.".into());
     }
     let target = exe.parent().map(Path::to_path_buf)
-        .ok_or("Could not find Meridian's folder.")?;
+        .ok_or("Could not find the app's folder.")?;
     ensure_writable_folder(&target)?;
 
     let beta = crate::beta_updates_enabled(&crate::read_state());
@@ -263,7 +263,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .check()
         .await
         .map_err(|err| error_text(err))?
-        .ok_or("Meridian is already up to date.")?;
+        .ok_or("There is no newer Meridian release.")?;
 
     let bytes = update
         .download(|_chunk, _total| {}, || {})
@@ -296,7 +296,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         "ok": true,
         "installing": true,
         "version": update.version,
-        "message": format!("Installing Meridian {}. It will close and restart to finish.", update.version),
+        "message": format!("Installing Meridian {} in place of Macabre Bench Tool. The app will close and restart to finish.", update.version),
     }))
 }
 

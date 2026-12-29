@@ -1,6 +1,6 @@
 ---
 name: Feature request
-about: Propose an improvement to Meridian
+about: Propose an improvement to Macabre Bench Tool
 ---
 
 <!-- Remove private paths, credentials and personal data. Report vulnerabilities privately via SECURITY.md. -->

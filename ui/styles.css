@@ -1008,9 +1008,9 @@ code { font-size: 12px; }
   overflow: hidden;
 }
 
-/* Meridian mark beside the wordmark */
+/* The app's mark beside its name */
 .wordmark { display: flex; align-items: center; gap: 10px; }
-.wordmark .brand-logo { width: 26px; height: 26px; flex: 0 0 auto; display: block; }
+.wordmark .brand-logo { width: 34px; height: 34px; flex: 0 0 auto; display: block; }
 .wordmark span { line-height: 1.15; }
 .tagline { margin: -14px 8px 2px; font-size: 11px; line-height: 1.4; color: var(--muted); }
 

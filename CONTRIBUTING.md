@@ -1,4 +1,4 @@
-# Contributing to Meridian
+# Contributing to Macabre Bench Tool
 
 We welcome bug reports, hardware testing, documentation, code and independent reviews of our [benchmark methodology](docs/INTEGRITY.md).
 
@@ -24,6 +24,6 @@ Follow the [build instructions](README.md#build-from-source). Keep unrelated cha
 
 ## Project direction
 
-Meridian is independently maintained. We welcome collaboration, shared findings, common reporting formats and interoperability where practical. Meridian’s maintainers make final decisions about architecture, methodology, roadmap and releases.
+Macabre Bench Tool is a modified version of [Meridian](https://github.com/ERROR890/meridian) and is maintained apart from it. We welcome collaboration, shared findings, common reporting formats and interoperability where practical. The maintainers of Macabre Bench Tool make final decisions about architecture, methodology, roadmap and releases.
 
 Follow the [code of conduct](CODE_OF_CONDUCT.md) and use [private reporting](SECURITY.md) for vulnerabilities.

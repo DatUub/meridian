@@ -60,7 +60,7 @@ fn report(heap: &Result<Heap, String>, wanted_mb: u32, admin: bool, tried: Optio
 /// The line for the Live Console before a run.
 pub fn log_line(status: &Value) -> String {
     let from = status["profile"].as_str().map(|name| format!(" (driver profile \"{}\")", name)).unwrap_or_default();
-    let help = if status["state"] == "needs_admin" { ". Press Set (UAC) beside NVIDIA Heap Profile, or start Meridian once with \"Run as administrator\"; the setting then stays" } else { "" };
+    let help = if status["state"] == "needs_admin" { ". Press Set (UAC) beside NVIDIA Heap Profile, or start Macabre Bench Tool once with \"Run as administrator\"; the setting then stays" } else { "" };
     format!("NVIDIA shader heap: {}{}{}", status["text"].as_str().unwrap_or("Unknown"), from, help)
 }
 

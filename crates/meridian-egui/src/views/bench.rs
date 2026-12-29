@@ -207,6 +207,23 @@ impl MeridianApp {
         let mut ephemeral_notice: Option<(String, Tone)> = None;
         let mut start_follow = false;
 
+        let mut run_clicked: Option<Vec<String>> = None;
+        let needs_repair = !presentmon.is_empty() && queue.iter().any(needs_presentmon);
+        if p.macabre {
+            let (title, detail) = next_words(&live, queue.len(), &active_kit(&self.snapshot).label);
+            let blocked = if running { Some("A run is active.") }
+                else if queue.is_empty() { Some("The queue is empty.") }
+                else { needs_repair.then_some(presentmon.as_str()) };
+            let part = |key: &str| live[key].as_f64().or_else(|| live[key].as_str()?.trim().parse().ok()).map(|number| number as f32);
+            let scene = if running { crate::macabre::Scene::Running { fps: part("fps"), done: part("progress") } }
+                else if queue.is_empty() { crate::macabre::Scene::Idle }
+                else { crate::macabre::Scene::Ready };
+            if crate::macabre::hero(ui, &p, &title, &detail, scene, blocked) {
+                run_clicked = Some(Vec::new());
+            }
+            ui.add_space(4.0);
+        }
+
         hardware_strip(ui, &p, &spec, platform);
         ui.add_space(4.0);
 
@@ -296,7 +313,7 @@ impl MeridianApp {
             .filter(|row| queue_selected.contains(s(row, "id")))
             .map(|row| s(row, "id").to_string())
             .collect();
-        let show_presentmon = !presentmon.is_empty() && queue.iter().any(needs_presentmon);
+        let show_presentmon = needs_repair;
         // Only the selected rows run then, so the others do not matter.
         let selected_presentmon = !presentmon.is_empty()
             && queue.iter().any(|row| queue_selected.contains(s(row, "id")) && needs_presentmon(row));
@@ -528,7 +545,6 @@ impl MeridianApp {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let run_enabled = !running && !queue.is_empty() && !show_presentmon;
-                        let mut run_clicked = None;
                         if widgets::small_button(ui, &p, "Abort", ButtonKind::Danger, running)
                             .on_disabled_hover_text("No run is active in this window.")
                             .clicked()
@@ -550,15 +566,6 @@ impl MeridianApp {
                         {
                             run_clicked = Some(selected_ids.clone());
                         }
-                        if let Some(ids) = run_clicked {
-                            match bridge::flights::start_queue(&ids) {
-                                Ok(()) => {
-                                    start_follow = true;
-                                    ephemeral_notice = Some(("Preparing queued runs.".into(), Tone::Info));
-                                }
-                                Err(message) => ephemeral_notice = Some((message, Tone::Red)),
-                            }
-                        }
                     });
                 });
                 if show_presentmon {
@@ -567,6 +574,15 @@ impl MeridianApp {
                 }
             }
         });
+        if let Some(ids) = run_clicked {
+            match bridge::flights::start_queue(&ids) {
+                Ok(()) => {
+                    start_follow = true;
+                    ephemeral_notice = Some(("Preparing queued runs.".into(), Tone::Info));
+                }
+                Err(message) => ephemeral_notice = Some((message, Tone::Red)),
+            }
+        }
         self.queue_drag = queue_drag;
         self.queue_selected = queue_selected;
         self.open_errors = open_errors;
@@ -734,6 +750,19 @@ fn queue_done_message(action: &str, count: usize) -> String {
     }
 }
 
+/// What the banner says: what runs now, or what the button would start.
+fn next_words(live: &Value, queued: usize, kit: &str) -> (String, String) {
+    if bool_at(live, "running") {
+        let label = s(live, "label");
+        return (if label.is_empty() { "Running" } else { label }.to_string(), live_summary(live).1);
+    }
+    match queued {
+        0 => ("Nothing queued".to_string(), "Queue a build on the Builds page.".to_string()),
+        1 => ("Ready to benchmark".to_string(), format!("1 build in the queue, {kit}")),
+        count => ("Ready to benchmark".to_string(), format!("{count} builds in the queue, {kit}")),
+    }
+}
+
 fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
     let missing = if bool_at(spec, "pending") { "Reading..." } else { "Unavailable" };
     let cpu = {
@@ -778,7 +807,14 @@ fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
                     .map_or(short, |(name, _)| name);
                 widgets::stack(ui, width * share, |ui| {
                     ui.set_width(width * share);
-                    widgets::section_label(ui, p, label);
+                    if p.macabre {
+                        ui.horizontal(|ui| {
+                            crate::macabre::part_icon(ui, label);
+                            widgets::section_label(ui, p, label);
+                        });
+                    } else {
+                        widgets::section_label(ui, p, label);
+                    }
                     ui.add(Label::new(RichText::new(model).size(13.0).color(p.text))
                         .wrap().selectable(false)).on_hover_text(&value);
                 });
@@ -812,6 +848,7 @@ pub(super) fn live_strip(ui: &mut Ui, p: &Palette, live: &Value) {
     widgets::card(ui, p, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
+            if p.macabre { crate::macabre::live_sign(ui, state != "IDLE"); }
             widgets::section_label(ui, p, "LIVE RUN STATUS");
             ui.add_space(4.0);
             widgets::status_badge(ui, p, state, tone, true);

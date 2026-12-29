@@ -9,17 +9,20 @@ pub use crate::theme::ButtonKind;
 use crate::theme::ActionState;
 
 pub fn card<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
-    Frame::new()
+    let shown = Frame::new()
         .fill(p.card)
         .stroke(Stroke::new(1.0_f32, p.border))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(if p.macabre { 2 } else { 10 }))
         .inner_margin(Margin::same(16))
         .show(ui, |ui| {
             let width = ui.available_width();
             ui.set_min_width(width);
             add(ui)
-        })
-        .inner
+        });
+    if p.macabre {
+        crate::macabre::frame(ui.painter(), shown.response.rect, 28.0);
+    }
+    shown.inner
 }
 
 pub fn inset<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -37,14 +40,14 @@ pub fn inset<R>(ui: &mut Ui, p: &Palette, add: impl FnOnce(&mut Ui) -> R) -> R {
 
 pub fn section_label(ui: &mut Ui, p: &Palette, text: &str) {
     ui.add(
-        Label::new(RichText::new(text).font(crate::theme::semibold(11.5)).extra_letter_spacing(0.5).color(p.muted))
+        Label::new(RichText::new(text).font(crate::theme::semibold(11.5)).extra_letter_spacing(0.5).color(if p.macabre { p.accent } else { p.muted }))
             .selectable(false),
     );
 }
 
 pub fn heading(ui: &mut Ui, p: &Palette, text: &str, size: f32) {
     ui.add(
-        Label::new(RichText::new(text).font(crate::theme::semibold(size)).color(p.text))
+        Label::new(RichText::new(text).font(crate::theme::title(p, size)).color(p.text))
             .selectable(false),
     );
 }
@@ -111,17 +114,33 @@ fn action(ui: &mut Ui, p: &Palette, label: &str, kind: ButtonKind, size: ButtonS
         ButtonSize::Small => (12.0, padding.x - 2.0, 28.0),
         ButtonSize::Compact => (11.5, padding.x - 5.0, 24.0),
     };
+    let large = matches!(size, ButtonSize::Normal);
+    let (sign, pad) = match size {
+        _ if !p.macabre => (0.0, pad),
+        ButtonSize::Normal => (crate::macabre::sign_width(label), pad + crate::macabre::TORN_END),
+        ButtonSize::Small => (crate::macabre::sign_width(label), pad),
+        ButtonSize::Compact => (0.0, pad),
+    };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), crate::theme::semibold(font_size), p.text);
-    let size = Vec2::new((galley.size().x + 2.0 * pad).max(height), height);
+    let size = Vec2::new((galley.size().x + sign + 2.0 * pad).max(height), height);
     let response = ui.add_enabled(enabled, |ui: &mut Ui| {
         ui.allocate_response(size, Sense::click())
     });
-    let colors = p.action(kind, ActionState::of(&response));
     let rect = ui.layout().align_size_within_rect(size, response.rect);
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(6), colors.fill);
-    painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, colors.border), StrokeKind::Inside);
-    painter.galley_with_override_text_color(rect.center() - galley.size() * 0.5, galley, colors.text);
+    if p.macabre {
+        let color = crate::macabre::button(painter, p, rect, kind, large, &response);
+        let words = rect.center() + Vec2::new(sign - galley.size().x, 0.0) * 0.5;
+        if sign > 0.0 {
+            crate::macabre::draw_sign(painter, label, words, response.enabled());
+        }
+        painter.galley_with_override_text_color(words - Vec2::new(0.0, galley.size().y * 0.5), galley, color);
+    } else {
+        let colors = p.action(kind, ActionState::of(&response));
+        painter.rect_filled(rect, CornerRadius::same(6), colors.fill);
+        painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, colors.border), StrokeKind::Inside);
+        painter.galley_with_override_text_color(rect.center() - galley.size() * 0.5, galley, colors.text);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -134,7 +153,12 @@ pub fn small_button(ui: &mut Ui, p: &Palette, label: &str, kind: ButtonKind, ena
     action(ui, p, label, kind, ButtonSize::Small, enabled)
 }
 
-/// Width that [`small_button`] will allocate for `label`, for aligning fixed rows.
+/// A box to tick, with its words.
+pub fn checkbox(ui: &mut Ui, p: &Palette, on: &mut bool, text: RichText) -> Response {
+    if p.macabre { crate::macabre::checkbox(ui, on, text) } else { ui.checkbox(on, text) }
+}
+
+/// Width that [`small_button`] will allocate for `label`, for aligning fixed rows. Not for one with a sign.
 pub fn small_button_width(ui: &Ui, label: &str) -> f32 {
     let pad = (ui.spacing().button_padding.x - 2.0).max(0.0);
     let galley = ui
@@ -182,7 +206,7 @@ pub fn table_row<R>(
     if selected || response.hovered() || response.is_pointer_button_down_on() {
         let state = ActionState::of(&response);
         let colors = p.action(if selected { ButtonKind::Primary } else { ButtonKind::Ghost }, state);
-        ui.painter().rect_filled(rect, CornerRadius::same(6), crate::theme::mix(p.card, colors.fill, 0.65));
+        ui.painter().rect_filled(rect, CornerRadius::same(6), crate::theme::mix(p.card, colors.fill, if p.cta.is_some() { 0.40 } else { 0.65 }));
         if selected {
             ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, colors.border), StrokeKind::Inside);
         }
@@ -220,6 +244,11 @@ pub fn wrapped_text(ui: &mut Ui, width: f32, text: RichText) -> Response {
     .inner
 }
 
+/// The words in an empty field. In the colour of the text they look like something that was typed in.
+pub fn hint(p: &Palette, text: &str) -> RichText {
+    RichText::new(text).color(p.dim)
+}
+
 /// A notice banner with a dismiss link. Returns true when the dismiss link was clicked.
 pub fn notice_banner(ui: &mut Ui, p: &Palette, text: &str, tone: Tone) -> bool {
     let (fill, line, fg) = p.tone(tone);
@@ -234,6 +263,7 @@ pub fn notice_banner(ui: &mut Ui, p: &Palette, text: &str, tone: Tone) -> bool {
             let width = ui.available_width();
             ui.set_min_width(width);
             ui.horizontal(|ui| {
+                if p.macabre { crate::macabre::badge(ui, tone); }
                 let wrap_width = (ui.available_width() - COMPACT_ACTION_WIDTH - ui.spacing().item_spacing.x).max(120.0);
                 wrapped_text(ui, wrap_width, RichText::new(text).size(12.5).color(fg));
                 if ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -255,6 +285,9 @@ pub fn empty_state(ui: &mut Ui, p: &Palette, title: &str, copy: &str) {
             let width = ui.available_width();
             ui.set_min_width(width);
             ui.vertical_centered(|ui| {
+                if p.macabre {
+                    crate::macabre::emblem(ui, title);
+                }
                 ui.add(Label::new(RichText::new(title).size(14.0).color(p.text)).selectable(false));
                 ui.add_space(2.0);
                 ui.add(Label::new(RichText::new(copy).size(12.5).color(p.muted)).wrap().selectable(false));
@@ -263,8 +296,12 @@ pub fn empty_state(ui: &mut Ui, p: &Palette, title: &str, copy: &str) {
 }
 
 /// Draws a square-ish icon with simple strokes in the current palette.
-pub fn nav_icon(ui: &mut Ui, _p: &Palette, icon: NavIcon, color: egui::Color32) -> Response {
+pub fn nav_icon(ui: &mut Ui, p: &Palette, icon: NavIcon, color: egui::Color32) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::hover());
+    if p.macabre {
+        crate::macabre::nav_icon(ui.painter(), icon, rect, color != p.dim);
+        return response;
+    }
     let painter = ui.painter();
     let stroke = Stroke::new(1.5_f32, color);
     let r = rect.shrink(2.0);

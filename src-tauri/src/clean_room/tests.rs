@@ -1,0 +1,272 @@
+use super::capture::inspect_frames_csv;
+use super::crash::{classify_run, CrashClass, RunObservation};
+use super::preflight::{
+    inspect_image_header, record_capabilities, resolve_title_process, run_preflight, walk_bounded,
+    CapabilitySnapshot, FindingLevel, IoBudget, ProcessNode, TestProfile, TitleIdentity,
+};
+use super::receipt::{check_kv_baseline, parse_kv_receipt, BaselineVerdict};
+use std::fs;
+use std::time::{Duration, Instant};
+
+fn title() -> TitleIdentity {
+    TitleIdentity {
+        module_hash: "title".into(),
+        pe_timestamp: 1,
+        image_size: 4096,
+    }
+}
+
+fn profile() -> TestProfile {
+    TestProfile {
+        console: "series-s".into(),
+        fps_cap: 60,
+        allowed_keys: vec!["MERIDIAN_CACHE".into(), "MERIDIAN_DATA".into()],
+        workload_keys: vec!["RESOLUTION".into(), "UPSCALER".into()],
+        owned_prefixes: vec!["MERIDIAN_".into()],
+    }
+}
+
+fn good_csv() -> &'static str {
+    "ProcessID,SwapChainAddress,PresentRuntime,CPUStartQPC,MsBetweenPresents,MsGPUBusy\n\
+     10,0x1,DXGI,100,16.6,8.0\n\
+     10,0x1,DXGI,200,16.7,8.1\n"
+}
+
+fn series_s_receipt() -> &'static str {
+    "profile=series-s internal=1280x720 output=1920x1080 upscaler=title scale_override=false shader_math_lowered=false native_16=true"
+}
+
+#[test]
+fn clean_exit_holds_baseline_and_is_not_a_crash() {
+    let receipt = parse_kv_receipt(series_s_receipt()).unwrap();
+    assert_eq!(
+        check_kv_baseline("series-s", Some(&receipt)),
+        BaselineVerdict::Pass
+    );
+    assert_eq!(receipt.native_f16, Some(true));
+    let report = classify_run(&RunObservation {
+        log: "route finished\n",
+        frames_csv: Some(good_csv()),
+        frames_were_shown: true,
+        game_exit_code: Some(0),
+        runner_exit_code: Some(0),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::None);
+}
+
+#[test]
+fn out_of_memory_is_resource_exhaustion() {
+    let report = classify_run(&RunObservation {
+        log: "fatal: out of memory while allocating\n",
+        frames_csv: Some(good_csv()),
+        frames_were_shown: true,
+        game_exit_code: Some(1),
+        runner_exit_code: Some(4),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::ResourceExhaustion);
+}
+
+#[test]
+fn device_timeout_recovery_is_driver_loss() {
+    let report = classify_run(&RunObservation {
+        log: "DXGI_ERROR_DEVICE_REMOVED 0x887A0005\n",
+        frames_csv: Some(good_csv()),
+        frames_were_shown: true,
+        game_exit_code: Some(1),
+        runner_exit_code: Some(4),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::DeviceOrDriverLoss);
+}
+
+#[test]
+fn shader_compile_abort_is_pipeline_failure() {
+    let report = classify_run(&RunObservation {
+        log: "failed to compile shader\n",
+        frames_csv: None,
+        frames_were_shown: false,
+        game_exit_code: Some(1),
+        runner_exit_code: Some(4),
+        watchdog_fired: false,
+        shader_prep_stuck: true,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::ShaderOrPipeline);
+}
+
+#[test]
+fn truncated_csv_is_harness_fault() {
+    let csv = "ProcessID,SwapChainAddress,PresentRuntime,CPUStartQPC,MsBetweenPresents,MsGPUBusy\n10,0x1,DXGI,100,16.6";
+    let frames = inspect_frames_csv(Some(csv), true);
+    assert!(!frames.anomalies.is_empty());
+    let report = classify_run(&RunObservation {
+        log: "capture ended\n",
+        frames_csv: Some(csv),
+        frames_were_shown: true,
+        game_exit_code: Some(0),
+        runner_exit_code: Some(0),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::HarnessOrIo);
+}
+
+#[test]
+fn missing_csv_after_presents_is_harness_fault() {
+    let report = classify_run(&RunObservation {
+        log: "process ended\n",
+        frames_csv: None,
+        frames_were_shown: true,
+        game_exit_code: Some(0),
+        runner_exit_code: Some(1),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::HarnessOrIo);
+}
+
+#[test]
+fn advisor_only_log_is_not_a_crash() {
+    let report = classify_run(&RunObservation {
+        log: "[advisor] low memory can cause a later hitch\nroute finished\n",
+        frames_csv: Some(good_csv()),
+        frames_were_shown: true,
+        game_exit_code: Some(0),
+        runner_exit_code: Some(0),
+        watchdog_fired: false,
+        shader_prep_stuck: false,
+        hook_named: false,
+    });
+    assert_eq!(report.class, CrashClass::None);
+}
+
+#[test]
+fn launcher_handoff_accepts_child_title() {
+    let tree = [
+        ProcessNode {
+            pid: 1,
+            parent_pid: 0,
+            image_path: "starter.exe".into(),
+            title: None,
+            exit_code: Some(0),
+        },
+        ProcessNode {
+            pid: 2,
+            parent_pid: 1,
+            image_path: "game.exe".into(),
+            title: Some(title()),
+            exit_code: None,
+        },
+    ];
+    assert_eq!(resolve_title_process(1, &tree).unwrap(), 2);
+}
+
+#[test]
+fn missing_title_image_is_content_fault() {
+    let tree = [ProcessNode {
+        pid: 1,
+        parent_pid: 0,
+        image_path: "starter.exe".into(),
+        title: None,
+        exit_code: Some(1),
+    }];
+    let report = run_preflight(1, &tree, &[], &profile(), Some(series_s_receipt()), true);
+    assert!(report.blocked());
+    assert!(report.findings.iter().any(|f| f.code == "no_title_image"));
+}
+
+#[test]
+fn foreign_override_blocks_preflight() {
+    let tree = [ProcessNode {
+        pid: 2,
+        parent_pid: 1,
+        image_path: "game.exe".into(),
+        title: Some(title()),
+        exit_code: None,
+    }];
+    let env = [("FOREIGN_UPSCALER".into(), "on".into())];
+    let report = run_preflight(2, &tree, &env, &profile(), Some(series_s_receipt()), true);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "foreign_override" && f.level == FindingLevel::Block));
+}
+
+#[test]
+fn scale_override_receipt_is_not_a_baseline_pass() {
+    let receipt = parse_kv_receipt(
+        "profile=series-s internal=1280x720 output=1920x1080 scale_override=true",
+    )
+    .unwrap();
+    assert_eq!(
+        check_kv_baseline("series-s", Some(&receipt)),
+        BaselineVerdict::Fail
+    );
+}
+
+#[test]
+fn other_console_receipt_fails() {
+    let receipt = parse_kv_receipt(
+        "profile=series-x internal=2560x1440 output=3840x2160 scale_override=false",
+    )
+    .unwrap();
+    assert_eq!(
+        check_kv_baseline("series-s", Some(&receipt)),
+        BaselineVerdict::Fail
+    );
+}
+
+#[test]
+fn bounded_io_timeout_holds() {
+    let dir = std::env::temp_dir().join("meridian-clean-room-io");
+    let _ = fs::create_dir_all(&dir);
+    fs::write(dir.join("a.bin"), b"abc").unwrap();
+    let budget = IoBudget {
+        wall_clock: Duration::from_secs(0),
+        ..IoBudget::default()
+    };
+    let started = Instant::now() - Duration::from_secs(1);
+    let err = walk_bounded(&dir, &budget, started).unwrap_err();
+    assert_eq!(err.code, "io_timeout");
+    assert_eq!(err.level, FindingLevel::Hold);
+}
+
+#[test]
+fn pe_header_records_timestamp_and_image_size() {
+    let mut bytes = vec![0u8; 0xA0];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    bytes[0x3c] = 0x40;
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    bytes[0x48..0x4c].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    bytes[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    let header = inspect_image_header(&bytes).unwrap();
+    assert_eq!(header.kind, "pe");
+    assert_eq!(header.timestamp, Some(0x1122_3344));
+    assert_eq!(header.image_size, Some(0x0001_0000));
+}
+
+#[test]
+fn missing_optional_openxr_is_a_warning() {
+    let findings = record_capabilities(&CapabilitySnapshot {
+        os: "windows x86_64".into(),
+        gpu_vendor: None,
+        gpu_device: None,
+        driver_version: None,
+        d3d12: Some(true),
+        vulkan: Some(true),
+        openxr: Some(false),
+        capture_tool_present: true,
+    });
+    assert!(findings.iter().any(|f| f.code == "openxr_absent" && f.level == FindingLevel::Warn));
+}

@@ -14,6 +14,7 @@ mod audit;
 mod build_files;
 mod build_repairs;
 mod cache_clean;
+mod clean_room;
 mod cli;
 mod console;
 mod family;

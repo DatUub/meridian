@@ -386,7 +386,7 @@ Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-b
 - **Console windows:** background telemetry helpers, preload scripts, and launcher wrappers are launched hidden; keep live logs visible in the app's **Live Console**.
 - **Failed runs:** **Results** lists runs that failed or were stopped, with the reason. The kit keeps their files in its `results/` folder. Check **Results**, **Gates** and the logs in `%TEMP%\DoraBench` (the folder keeps its earlier name, because the kit writes there too) for details.
 - **Privacy:** result ZIPs scrub Windows user-profile paths, account names, and machine names from packed logs and JSON before archiving.
-- **Report a problem:** **Report Issue** opens a pre-filled GitHub issue in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. Meridian sends nothing itself: read the text, then submit it on GitHub.
+- **Report a problem:** **Report Issue** opens a pre-filled GitHub issue in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. Meridian sends nothing itself: read the text, then submit it on GitHub. Setup questions can also go to the maintainers on Discord. Vulnerabilities follow [SECURITY.md](SECURITY.md) and stay private.
 - **Kit scripts:** `assets/activity-kit` is the source of the Activity Kit. After a change in it, run `python tools/package.py kit` to rebuild `assets/activity-kit.zip`.
 - **Older kits:** the Activity Kit replaces the Save-Game Kit (`kit4`) and the Alternate Kit (`kit3`). Their folders stay on your PC, and Meridian still shows the results and zips in them. Don't compare results from different rules versions.
 

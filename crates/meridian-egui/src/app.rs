@@ -857,7 +857,16 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
             } else {
                 text.to_string()
             };
-            ("Unknown".to_string(), Tone::Amber, detail)
+            let lower = detail.to_ascii_lowercase();
+            if lower.contains("no nvidia driver") {
+                (
+                    "Non-NVIDIA".to_string(),
+                    Tone::Neutral,
+                    format!("{detail} Shader heap profiles apply only on NVIDIA GPUs."),
+                )
+            } else {
+                ("Unavailable".to_string(), Tone::Amber, detail)
+            }
         }
         _ => match configured {
             Some(mb) => (
@@ -1074,6 +1083,17 @@ fn sidebar_heap_check_reports_configured_default_and_admin_states() {
     let (value, tone, _) = heap_check(None, &Value::Null);
     assert_eq!(value, "No build selected");
     assert_eq!(tone, Tone::Neutral);
+
+    let no_nvidia = json!({"state":"unknown","wanted_mb":2048,"active_mb":null,"text":"Unknown: no NVIDIA driver found"});
+    let (value, tone, tooltip) = heap_check(Some(&card), &no_nvidia);
+    assert_eq!(value, "Non-NVIDIA");
+    assert_eq!(tone, Tone::Neutral);
+    assert!(tooltip.contains("NVIDIA"), "{tooltip}");
+
+    let unavailable = json!({"state":"unknown","wanted_mb":2048,"active_mb":null,"text":"Unknown: only known on Windows"});
+    let (value, tone, _) = heap_check(Some(&card), &unavailable);
+    assert_eq!(value, "Unavailable");
+    assert_eq!(tone, Tone::Amber);
 }
 
 #[test]

@@ -1,6 +1,8 @@
 # Security policy
 
-Use [GitHub’s private vulnerability report form](https://github.com/ERROR890/meridian/security/advisories/new) to contact Meridian’s maintainers. If the form is unavailable, ask a maintainer to enable private reporting without describing the vulnerability publicly.
+Contact Meridian's maintainers privately. Do not describe the vulnerability in a public issue, discussion, or pull request.
+
+Use Discord if you already have a maintainer contact there. Otherwise contact the repository owner privately and wait for a reply before sharing details.
 
 Include the affected version or commit, operating system, impact and minimal reproduction steps. Remove credentials, personal paths and private data. Keep exploit details out of public issues, discussions and pull requests while maintainers investigate.
 

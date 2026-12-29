@@ -1,4 +1,4 @@
-//! Benchmarks view: hardware strip, run setup, live status, queue and live console.
+//! Benchmarks view: hardware strip, run setup, live status, live console and queue.
 use crate::app::{MeridianApp, View};
 use crate::data::{
     active_kit, arr, bool_at, first_text, kit_description, num, obj, queue_label, s,

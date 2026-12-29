@@ -10,6 +10,10 @@ use super::preflight::{
     TitleIdentity,
 };
 use super::receipt::{check_kv_baseline, parse_kv_receipt, BaselineVerdict};
+use super::shadow::{
+    format_audit_diff, format_crash_diff, format_preflight_diff, privacy_safe, run_shadow_preflight,
+    shadow_enabled_value, LegacyAuditView, LegacyFindingView,
+};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -414,4 +418,111 @@ fn recorded_snapshot_is_held_when_live_telemetry_is_required() {
 fn unlinked_live_probe_returns_a_hold() {
     let hold = UnlinkedLiveProbe.probe(&IoBudget::default()).unwrap_err();
     assert_eq!(hold.code, "live_probe_unlinked");
+}
+
+#[test]
+fn shadow_flag_is_opt_in_only() {
+    assert!(!shadow_enabled_value(None));
+    assert!(!shadow_enabled_value(Some("")));
+    assert!(!shadow_enabled_value(Some("0")));
+    assert!(!shadow_enabled_value(Some("true")));
+    assert!(!shadow_enabled_value(Some("yes")));
+    assert!(shadow_enabled_value(Some("1")));
+}
+
+#[test]
+fn shadow_preflight_uses_unlinked_probe_and_reports_side_by_side() {
+    let dir = std::env::temp_dir().join("meridian-clean-room-shadow");
+    let _ = fs::create_dir_all(&dir);
+    let game = dir.join("game.exe");
+    let build = dir.join("build.exe");
+    fs::write(&game, pe_bytes()).unwrap();
+    fs::write(&build, pe_bytes()).unwrap();
+    let report = run_shadow_preflight(&build, &game, &UnlinkedLiveProbe);
+    assert!(report
+        .findings
+        .iter()
+        .any(|finding| finding.code == "live_probe_unlinked" && finding.level == FindingLevel::Hold));
+    assert!(report.capability.is_none());
+    let text = format_preflight_diff(
+        &[LegacyFindingView {
+            code: "gui_launcher",
+            block: true,
+        }],
+        &report,
+    );
+    assert!(text.contains("clean-room-shadow preflight:"));
+    assert!(text.contains("legacy: block=true"));
+    assert!(text.contains("gui_launcher"));
+    assert!(text.contains("live_probe_unlinked"));
+    assert!(text.contains("legacy_only="));
+    assert!(text.contains("clean_room_only="));
+    assert!(!text.contains(&dir.to_string_lossy().into_owned()));
+}
+
+#[test]
+fn shadow_audit_and_crash_diffs_are_privacy_safe() {
+    let log = "profile=series-s internal=1280x720 output=1920x1080 upscaler=title scale_override=false\n\
+               device hung C:\\Users\\Alice\\AppData\\game.log TOKEN=super-secret\n";
+    let csv = good_csv();
+    let audit = format_audit_diff(
+        &LegacyAuditView {
+            overall: "HOLD",
+            finding_count: 1,
+            manual_review: true,
+            crash_code: Some("gpu_device_hung"),
+            frames: 2,
+            completed: true,
+            console: "series-s",
+            cold_log: "",
+            measured_log: log,
+            game_exit_code: Some(0),
+            watchdog: false,
+        },
+        Some(csv),
+    );
+    assert!(audit.contains("clean-room-shadow audit:"));
+    assert!(audit.contains("legacy: overall=HOLD"));
+    assert!(audit.contains("manual_review=true"));
+    assert!(audit.contains("clean_room:"));
+    assert!(audit.contains("baseline=pass"));
+    assert!(audit.contains("device_or_driver_loss"));
+    assert!(!audit.contains("Alice"));
+    assert!(!audit.contains("super-secret"));
+    assert!(!audit.contains("C:\\Users"));
+
+    let crash = format_crash_diff(
+        log,
+        Some(0),
+        false,
+        Some(csv),
+        true,
+        Some("gpu_device_hung"),
+    );
+    assert!(crash.contains("clean-room-shadow crash:"));
+    assert!(crash.contains("legacy: crash=gpu_device_hung"));
+    assert!(crash.contains("crash_agree=true"));
+    assert!(!crash.contains("Alice"));
+
+    let scrubbed = privacy_safe("open C:\\Users\\Bob\\secret.txt and /home/bob/game.log");
+    assert!(!scrubbed.contains("Bob"));
+    assert!(!scrubbed.contains("bob"));
+}
+
+#[test]
+fn snapshot_probe_downgrade_stays_intact_for_shadow_callers() {
+    let probe = SnapshotProbe::new(live_snapshot());
+    let snapshot = probe.probe(&IoBudget::default()).unwrap();
+    assert_eq!(snapshot.provenance.source, CapabilitySource::RecordedFixture);
+}
+
+fn pe_bytes() -> Vec<u8> {
+    let mut bytes = vec![0u8; 0xA0];
+    bytes[0] = b'M';
+    bytes[1] = b'Z';
+    bytes[0x3c] = 0x40;
+    bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+    bytes[0x48..0x4c].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    bytes[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    bytes
 }

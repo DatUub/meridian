@@ -526,3 +526,31 @@ fn pe_bytes() -> Vec<u8> {
     bytes[0x40 + 24 + 56..0x40 + 24 + 60].copy_from_slice(&0x0001_0000u32.to_le_bytes());
     bytes
 }
+
+fn shadow_g1b_view<'a>(cold_log: &'a str, measured_log: &'a str) -> LegacyAuditView<'a> {
+    LegacyAuditView {
+        overall: "REJECT", finding_count: 3, manual_review: true,
+        crash_code: None, frames: 2, completed: true, console: "series-s",
+        cold_log, measured_log, game_exit_code: Some(0), watchdog: false,
+    }
+}
+
+#[test]
+fn shadow_g1b_overrides_missing_baseline_in_either_phase() {
+    let event = "\x1b[2mlarp_gpu::shader_replace\x1b[0m: shader replaced \x1b[3mhash\x1b[0m=\"abc\"";
+    for view in [shadow_g1b_view(event, ""), shadow_g1b_view("", event)] {
+        let diff = format_audit_diff(&view, Some(good_csv()));
+        assert!(diff.contains("clean_room: overall=FAIL baseline=hold"), "{diff}");
+        assert!(diff.contains("receipt=absent g1b=fail"));
+        assert!(diff.contains("overall_agree=true"));
+    }
+}
+
+#[test]
+fn shadow_missing_baseline_without_replacement_stays_on_hold() {
+    for log in ["", "shader replacements: off", "no shader replaced", "shader replaced=false"] {
+        let diff = format_audit_diff(&shadow_g1b_view("", log), Some(good_csv()));
+        assert!(diff.contains("clean_room: overall=HOLD baseline=hold"), "{diff}");
+        assert!(diff.contains("receipt=absent g1b=no_evidence"));
+    }
+}

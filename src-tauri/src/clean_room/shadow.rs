@@ -214,6 +214,19 @@ pub fn format_crash_diff(
     ))
 }
 
+/// Match an applied replacement event, not configuration or a folder scan.
+fn shader_replaced(log: &str) -> bool {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static ANSI: OnceLock<Regex> = OnceLock::new();
+    static EVENT: OnceLock<Regex> = OnceLock::new();
+    let ansi = ANSI.get_or_init(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").unwrap());
+    let event = EVENT.get_or_init(|| {
+        Regex::new(r#"(?i)(?:^|:\s*)shader\s+replaced(?:\s*$|\s+[a-z_]\w*="?[^"\s]+)"#).unwrap()
+    });
+    log.lines().any(|line| event.is_match(ansi.replace_all(line, "").trim()))
+}
+
 pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -> String {
     let receipt_line = receipt_line_from_log(view.measured_log)
         .or_else(|| receipt_line_from_log(view.cold_log));
@@ -234,7 +247,8 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
     let clean_hold = !view.completed || view.watchdog || matches!(baseline, BaselineVerdict::Hold)
         || !frames.anomalies.is_empty()
         || matches!(crash.class, CrashClass::HarnessOrIo);
-    let clean_fail = matches!(baseline, BaselineVerdict::Fail)
+    let g1b_failed = shader_replaced(view.measured_log) || shader_replaced(view.cold_log);
+    let clean_fail = g1b_failed || matches!(baseline, BaselineVerdict::Fail)
         || (!matches!(crash.class, CrashClass::None | CrashClass::HarnessStop) && !matches!(crash.class, CrashClass::HarnessOrIo));
     let clean_overall = if clean_fail {
         "FAIL"
@@ -246,7 +260,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
     privacy_safe(&format!(
         "clean-room-shadow audit:\n  \
          legacy: overall={} findings={} manual_review={} crash={} frames={} completed={}\n  \
-         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={}\n  \
+         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={}\n  \
          diff: overall_agree={} crash_agree={}\n",
         view.overall,
         view.finding_count,
@@ -261,6 +275,7 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
         if frames_csv.is_some() { "present" } else { "absent" },
         frames.anomalies.len(),
         if receipt_line.is_some() { "present" } else { "absent" },
+        if g1b_failed { "fail" } else { "no_evidence" },
         view.overall.eq_ignore_ascii_case(clean_overall)
             || (view.overall.eq_ignore_ascii_case("REJECT") && clean_fail)
             || (view.overall.eq_ignore_ascii_case("HOLD") && clean_hold && !clean_fail),

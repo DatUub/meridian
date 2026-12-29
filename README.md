@@ -34,7 +34,7 @@ Macabre Bench Tool runs on **Windows and Linux** and has two kits. They keep sep
 ## Quick Start
 
 **Windows**
-1. Get `Meridian-<version>-win-x64.zip`. Macabre Bench Tool has no release download yet, so [build it from source](#build-from-source) and [pack it](#versioning-and-releases). The [releases of Meridian](https://github.com/ERROR890/meridian/releases) are the original app, without the changes made here.
+1. Get `Macabre-Bench-Tool-<version>-win-x64.zip` from the [releases](https://github.com/ScikuVRC/Macabre-Bench-Tool/releases). You can also [build it from source](#build-from-source) and [pack it](#versioning-and-releases). The [releases of Meridian](https://github.com/ERROR890/meridian/releases) are the original app, without the changes made here.
 2. Extract the archive and start `Meridian.exe`. Both kits need the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
 3. Add or select a build in **Benchmarks**, then click **Run Selected**.
 4. Inspect completed results and gate/parity warnings in **Results**: **Gates** there shows every gate of the build and run you choose.
@@ -366,7 +366,7 @@ Build the native Windows UI and companion tools with `cargo build --release --lo
 
 `python tools/package.py release target/release/meridian-egui.exe out` makes two zips with the same program. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
 
-- `Meridian-<version>-win-x64.zip` is the download.
+- `Meridian-<version>-win-x64.zip` is the download. The releases of Macabre Bench Tool have it under the name `Macabre-Bench-Tool-<version>-win-x64.zip`.
 - `Meridian-<version>-update-win-x64.zip` is what the in-app updater installs. It keeps the `Dora Bench/Dora-Bench.exe` layout, because the updater of v0.2.0-rc3a refuses any other.
 
 ## In-app updates

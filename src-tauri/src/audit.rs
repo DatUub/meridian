@@ -1191,8 +1191,6 @@ fn gate_g3(r: &Res, measured: &str, m_li: &LineIndex, frames: u64, completed: bo
     g.put("presents_waited_unmet", pwu_max);
     g.put("bypass_warnings", bypass as f64);
     g.put("wait_rate_warnings", rate_warns as f64);
-    // The name of this count is from v0.3 and stays for tools that read receipts.
-    g.put("virageDxgiFrames", frames as f64);
     g
 }
 
@@ -1393,7 +1391,6 @@ fn gate_item5(r: &Res, combined: &str, li: &LineIndex, fg_off: Option<bool>, fra
     if let Some(n) = sdk {
         g.put("sdk_presented_frames", n as f64);
     }
-    g.put("virage_dxgi_frames", frames as f64);
     g
 }
 

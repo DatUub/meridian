@@ -4,7 +4,7 @@ Meridian is licensed under `GPL-3.0-only` (see `LICENSE`).
 
 ## activity-workbench tables brought in with `14bd340`
 
-Commit `14bd340` (`Add freecam flights, pre-checks and a log check, bump to v0.1.2-rc10`) brought in preflight, parity, and audit tables and lists that match earlier work in `DatUub/activity-workbench` (`GPL-3.0-or-later`):
+Commit `14bd340` (`Add freecam flights, pre-checks and a log check, bump to v0.1.2-rc10`) brought in preflight, parity, and audit tables and lists that match earlier work in `DatUub/activity-workbench` (`GPL-3.0-or-later`). Those lists now live in `src-tauri/src/preflight.rs`, `src-tauri/src/freecam.rs`, and `src-tauri/src/audit.rs`:
 
 - launcher names
 - environment prefixes
@@ -12,11 +12,12 @@ Commit `14bd340` (`Add freecam flights, pre-checks and a log check, bump to v0.1
 - PE and mod scan limits
 - picture locks
 - key aliases
-- `JAXE_*` and `VESPER_*` environment overrides
 - the `classify_crash` branch sequence
-- receipt field names `manualReviewRequired`, `virageDxgiFrames`, and `virage_dxgi_frames`
+- receipt field name `manualReviewRequired`
 
-Meridian modified that material after it was brought in:
+The `JAXE_*` and `VESPER_*` environment overrides, and the receipt field names `virageDxgiFrames` and `virage_dxgi_frames`, have been removed.
+
+Meridian modified the remaining material after it was brought in:
 
 - `classify_crash` returns a structured crash record and ignores advisor lines
 - noise tokens are stored without the workbench trailing `_`

@@ -1,6 +1,7 @@
 use super::capability::{
-    fixture_provenance, is_live_telemetry, CapabilityProbe, CapabilityProvenance, CapabilitySnapshot,
-    CapabilitySource, SnapshotProbe, UnlinkedLiveProbe,
+    fixture_provenance, is_live_telemetry, probe_supplied_or_unlinked, CapabilityProbe,
+    CapabilityProvenance, CapabilitySnapshot, CapabilitySource, ShadowLiveProbe, SnapshotProbe,
+    SuppliedLiveProbe, UnlinkedLiveProbe,
 };
 use super::capture::inspect_frames_csv;
 use super::crash::{classify_run, CrashClass, RunObservation};
@@ -14,6 +15,7 @@ use super::shadow::{
     format_audit_diff, format_crash_diff, format_preflight_diff, privacy_safe, run_shadow_preflight,
     shadow_enabled_value, LegacyAuditView, LegacyFindingView,
 };
+use super::topology::{observe_flight_topology, parse_runner_report, TopologySource};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -444,6 +446,7 @@ fn shadow_preflight_uses_unlinked_probe_and_reports_side_by_side() {
         .iter()
         .any(|finding| finding.code == "live_probe_unlinked" && finding.level == FindingLevel::Hold));
     assert!(report.capability.is_none());
+    assert_eq!(report.topology, TopologySource::Inferred);
     let text = format_preflight_diff(
         &[LegacyFindingView {
             code: "gui_launcher",
@@ -452,6 +455,7 @@ fn shadow_preflight_uses_unlinked_probe_and_reports_side_by_side() {
         &report,
     );
     assert!(text.contains("clean-room-shadow preflight:"));
+    assert!(text.contains("topology=inferred"));
     assert!(text.contains("legacy: block=true"));
     assert!(text.contains("gui_launcher"));
     assert!(text.contains("live_probe_unlinked"));
@@ -644,4 +648,113 @@ mod parity {
         let diff = format_audit_diff(&shadow_g1b_view("forced_wait", ""), Some(good_csv()));
         assert!(diff.contains("overall=HOLD baseline=hold"));
     }
+}
+
+fn live_capability_json(captured_at_unix_ms: u64, source: &str) -> String {
+    format!(
+        "{{\"os\":\"windows x86_64\",\"gpu_vendor\":\"fixture-vendor\",\"gpu_device\":\"fixture-device\",\"driver_version\":\"0.0\",\"d3d12\":true,\"vulkan\":true,\"openxr\":true,\"capture_tool_present\":true,\"source\":\"{source}\",\"captured_at_unix_ms\":{captured_at_unix_ms},\"adapter_id\":\"live-adapter\"}}"
+    )
+}
+
+#[test]
+fn runner_report_started_game_is_observed_topology() {
+    let report = "\
+[   0.0 s] process 25528 started\n\
+[   1.0 s] the game is the started process 25528 (larp-rtx.exe)\n\
+[ 592.0 s] the game's exit code is 0x0\n";
+    let observed = parse_runner_report(report, Some(good_csv()), Some(title())).unwrap();
+    assert_eq!(observed.source, TopologySource::Observed);
+    assert_eq!(observed.started_pid, 25528);
+    assert_eq!(observed.game_pid, Some(25528));
+    assert_eq!(resolve_title_process(25528, &observed.tree).unwrap(), 25528);
+    assert_eq!(
+        observed.tree.iter().find(|node| node.pid == 25528).and_then(|node| node.exit_code),
+        Some(0)
+    );
+}
+
+#[test]
+fn runner_report_launcher_handoff_tracks_child_title() {
+    let report = "\
+[   0.0 s] process 17304 started\n\
+[   0.1 s] the build has started process 23648 (ReVIve.exe)\n\
+[   1.0 s] the game is process 23648 (ReVIve.exe): it has loaded the title, and it comes from the started process 17304\n\
+[  22.0 s] process 17304 (victory.exe) has ended with exit code 0x0\n\
+[  22.0 s] process 23648 (ReVIve.exe) has ended with exit code 0x0\n";
+    let observed = parse_runner_report(report, None, Some(title())).unwrap();
+    assert_eq!(observed.source, TopologySource::Observed);
+    assert_eq!(observed.started_pid, 17304);
+    assert_eq!(resolve_title_process(17304, &observed.tree).unwrap(), 23648);
+}
+
+#[test]
+fn flight_folder_report_is_observed_and_missing_report_stays_inferred() {
+    let dir = std::env::temp_dir().join("meridian-clean-room-topology");
+    let run = dir.join("measured").join("run");
+    let _ = fs::create_dir_all(&run);
+    fs::write(
+        run.join("report.txt"),
+        "[   0.0 s] process 18024 started\n\
+         [   9.6 s] the game is process 24124 (darner.exe): it has loaded the title, and it comes from the started process 18024\n",
+    )
+    .unwrap();
+    let observed = observe_flight_topology(&dir, Some(title()), &IoBudget::default()).unwrap();
+    assert_eq!(observed.source, TopologySource::Observed);
+    assert_eq!(observed.game_pid, Some(24124));
+
+    let empty = std::env::temp_dir().join("meridian-clean-room-topology-empty");
+    let _ = fs::create_dir_all(&empty);
+    assert!(observe_flight_topology(&empty, Some(title()), &IoBudget::default()).is_none());
+}
+
+#[test]
+fn supplied_fresh_live_result_clears_unlinked_hold() {
+    let json = live_capability_json(super::capability::now_unix_ms(), "live_probe");
+    let snapshot = probe_supplied_or_unlinked(Some(&json), &IoBudget::default()).unwrap();
+    assert_eq!(snapshot.provenance.source, CapabilitySource::LiveProbe);
+    assert!(is_live_telemetry(&snapshot));
+    let probe = SuppliedLiveProbe::accept(live_snapshot(), Duration::from_secs(60)).unwrap();
+    let dir = std::env::temp_dir().join("meridian-clean-room-live-probe");
+    let _ = fs::create_dir_all(&dir);
+    let game = dir.join("game.exe");
+    let build = dir.join("build.exe");
+    fs::write(&game, pe_bytes()).unwrap();
+    fs::write(&build, pe_bytes()).unwrap();
+    let report = run_shadow_preflight(&build, &game, &probe);
+    assert!(!report
+        .findings
+        .iter()
+        .any(|finding| finding.code == "live_probe_unlinked"));
+    let live = report.capability.as_ref().expect("supplied live snapshot");
+    assert_eq!(live.provenance.source, CapabilitySource::LiveProbe);
+    let text = format_preflight_diff(&[], &report);
+    assert!(!text.contains("live_probe_unlinked"));
+    assert!(text.contains("capability=LiveProbe"));
+}
+
+#[test]
+fn stale_or_recorded_supply_keeps_unlinked_fallback() {
+    let stale = live_capability_json(1, "live_probe");
+    let hold = probe_supplied_or_unlinked(Some(&stale), &IoBudget::default()).unwrap_err();
+    assert_eq!(hold.code, "live_probe_unlinked");
+
+    let recorded = live_capability_json(super::capability::now_unix_ms(), "recorded_fixture");
+    let hold = probe_supplied_or_unlinked(Some(&recorded), &IoBudget::default()).unwrap_err();
+    assert_eq!(hold.code, "live_probe_unlinked");
+
+    let hold = probe_supplied_or_unlinked(None, &IoBudget::default()).unwrap_err();
+    assert_eq!(hold.code, "live_probe_unlinked");
+
+    let mut unlabeled = live_snapshot();
+    unlabeled.provenance.source = CapabilitySource::RecordedFixture;
+    assert!(SuppliedLiveProbe::accept(unlabeled, Duration::from_secs(60)).is_err());
+}
+
+#[test]
+fn shadow_live_probe_falls_back_when_nothing_is_supplied() {
+    if std::env::var_os(super::capability::LIVE_CAPABILITY_ENV).is_some() {
+        return;
+    }
+    let hold = ShadowLiveProbe.probe(&IoBudget::default()).unwrap_err();
+    assert_eq!(hold.code, "live_probe_unlinked");
 }

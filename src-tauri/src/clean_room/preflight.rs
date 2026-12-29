@@ -3,6 +3,7 @@
 use super::capability::{
     capability_findings, fixture_provenance, CapabilityProbe, CapabilitySnapshot, ProbeHold,
 };
+use super::topology::TopologySource;
 use super::receipt::{check_kv_baseline, parse_kv_receipt, shader_math_is_lowered, BaselineVerdict};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -94,6 +95,7 @@ pub struct PreflightReport {
     pub env: BTreeMap<String, EnvClass>,
     pub baseline: Option<BaselineVerdict>,
     pub capability: Option<CapabilitySnapshot>,
+    pub topology: TopologySource,
 }
 
 impl PreflightReport {
@@ -460,6 +462,7 @@ pub fn run_preflight_with_probe(
         env: env_classes,
         baseline,
         capability,
+        topology: TopologySource::Observed,
     }
 }
 

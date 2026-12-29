@@ -186,6 +186,7 @@ pub struct MeridianApp {
     closing: Option<Closing>,
     pub(crate) builds_ui: crate::views::builds::BuildsUi,
     pub(crate) freecam_ui: crate::views::freecam::FreecamUi,
+    pub(crate) vr: crate::vr::VrState,
     pub(crate) settings_ui: crate::views::settings::SettingsUi,
     pub(crate) cli_tools: crate::views::stubs::CliToolsState,
 
@@ -228,6 +229,7 @@ impl MeridianApp {
             snapshot,
             builds_ui: Default::default(),
             freecam_ui: Default::default(),
+            vr: crate::vr::VrState::new(),
             settings_ui: Default::default(),
             cli_tools: Default::default(),
             next_live_poll: Instant::now() + Duration::from_secs(1),
@@ -506,8 +508,15 @@ impl MeridianApp {
         };
         let (heap_value, heap_tone, heap_tooltip) = heap_check(selected_card.as_ref(), &heap);
         let heap_row = ("Heap".to_string(), heap_value, heap_tone, Some(heap_tooltip));
-        let rows: [(String, String, Tone, Option<String>); 5] =
-            [game_row, build_row, capture_row, queue_row, heap_row];
+        let (vr_label, vr_openxr) = self.vr.probe.readiness();
+        let (vr_tone, vr_tooltip) = if vr_openxr {
+            (Tone::Green, format!("OpenXR runtime detected: {}. Synthetic fallback is available when no headset is attached.", self.vr.probe.label()))
+        } else {
+            (Tone::Info, "No OpenXR runtime manifest was detected. The vr-openxr-v1 synthetic stereo fallback is active.".to_string())
+        };
+        let vr_row = ("VR".to_string(), vr_label, vr_tone, Some(vr_tooltip));
+        let rows: [(String, String, Tone, Option<String>); 6] =
+            [game_row, build_row, capture_row, queue_row, heap_row, vr_row];
 
         widgets::inset(ui, p, |ui| {
             ui.set_width(ui.available_width());

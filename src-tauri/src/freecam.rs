@@ -149,24 +149,6 @@ pub fn environment(
             push_var(&mut out, format!("{prefix}FRAME_INTERVAL_US"), Some("1000".to_string()));
             push_var(&mut out, format!("{prefix}TITLE_FPS"), Some(cap.clone()));
         }
-        if upper == "JAXE_" {
-            push_var(&mut out, format!("{prefix}DISPLAY_MODE"), Some(console.resolution().to_string()));
-            push_var(&mut out, format!("{prefix}WINDOW_MODE"), Some("windowed".to_string()));
-            push_var(&mut out, format!("{prefix}UPSCALER"), Some("6".to_string()));
-            push_var(&mut out, format!("{prefix}FSR_4K"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}FSR_PC"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}FIDELITYFX_FRAMEGEN"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}ALLOW_TEARING"), Some("1".to_string()));
-        }
-        if upper == "VESPER_" {
-            push_var(&mut out, format!("{prefix}DISPLAY_MODE"), Some(console.resolution().to_string()));
-            push_var(&mut out, format!("{prefix}BORDERLESS"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}UPSCALER"), Some("off".to_string()));
-            push_var(&mut out, format!("{prefix}FSR_4K"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}PORT_RT"), Some("1".to_string()));
-            push_var(&mut out, format!("{prefix}FRAME_INTERVAL_MS"), Some("0".to_string()));
-            push_var(&mut out, format!("{prefix}TITLE_FPS"), Some(cap.clone()));
-        }
     }
     out
 }
@@ -1490,34 +1472,32 @@ mod tests {
     }
 
     #[test]
-    fn environment_jaxe_extras() {
+    fn environment_jaxe_has_no_family_overrides() {
         let env = environment(&kit(), &["JAXE_".to_string()], &Console::S, 240);
         assert_unique_names(&env);
-        assert_eq!(value_of(&env, "JAXE_DISPLAY_MODE"), Some(Some("1920x1080")));
-        assert_eq!(value_of(&env, "JAXE_WINDOW_MODE"), Some(Some("windowed")));
-        assert_eq!(count_of(&env, "JAXE_UPSCALER"), 1);
-        assert_eq!(value_of(&env, "JAXE_UPSCALER"), Some(Some("6")));
-        assert_eq!(value_of(&env, "JAXE_FSR_4K"), Some(Some("0")));
-        assert_eq!(value_of(&env, "JAXE_FSR_PC"), Some(Some("0")));
-        assert_eq!(value_of(&env, "JAXE_FIDELITYFX_FRAMEGEN"), Some(Some("0")));
-        assert_eq!(value_of(&env, "JAXE_ALLOW_TEARING"), Some(Some("1")));
+        assert_eq!(value_of(&env, "JAXE_DISPLAY_MODE"), None);
+        assert_eq!(value_of(&env, "JAXE_WINDOW_MODE"), None);
+        assert_eq!(value_of(&env, "JAXE_UPSCALER"), Some(Some("off")));
+        assert_eq!(value_of(&env, "JAXE_FSR_4K"), None);
+        assert_eq!(value_of(&env, "JAXE_FSR_PC"), None);
+        assert_eq!(value_of(&env, "JAXE_FIDELITYFX_FRAMEGEN"), None);
+        assert_eq!(value_of(&env, "JAXE_ALLOW_TEARING"), None);
         assert_eq!(value_of(&env, "JAXE_FRAME_INTERVAL_MS"), Some(Some("0")));
         assert_eq!(value_of(&env, "JAXE_FRAME_INTERVAL_US"), Some(Some("1000")));
         assert_eq!(value_of(&env, "JAXE_TITLE_FPS"), Some(Some("240")));
     }
 
     #[test]
-    fn environment_vesper_extras_no_duplicates() {
+    fn environment_vesper_has_no_family_overrides() {
         let env = environment(&kit(), &["VESPER_".to_string()], &Console::X, 240);
         assert_unique_names(&env);
+        assert_eq!(value_of(&env, "VESPER_UPSCALER"), Some(Some("off")));
+        assert_eq!(value_of(&env, "VESPER_DISPLAY_MODE"), None);
+        assert_eq!(value_of(&env, "VESPER_BORDERLESS"), None);
+        assert_eq!(value_of(&env, "VESPER_FSR_4K"), None);
+        assert_eq!(value_of(&env, "VESPER_PORT_RT"), None);
         assert_eq!(count_of(&env, "VESPER_FRAME_INTERVAL_MS"), 1);
         assert_eq!(count_of(&env, "VESPER_TITLE_FPS"), 1);
-        assert_eq!(count_of(&env, "VESPER_UPSCALER"), 1);
-        assert_eq!(value_of(&env, "VESPER_UPSCALER"), Some(Some("off")));
-        assert_eq!(value_of(&env, "VESPER_DISPLAY_MODE"), Some(Some("3840x2160")));
-        assert_eq!(value_of(&env, "VESPER_BORDERLESS"), Some(Some("0")));
-        assert_eq!(value_of(&env, "VESPER_FSR_4K"), Some(Some("0")));
-        assert_eq!(value_of(&env, "VESPER_PORT_RT"), Some(Some("1")));
         assert_eq!(value_of(&env, "VESPER_FRAME_INTERVAL_US"), Some(Some("1000")));
     }
 

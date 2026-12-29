@@ -15,7 +15,7 @@ Commit `14bd340` (`Add freecam flights, pre-checks and a log check, bump to v0.1
 - the `classify_crash` branch sequence
 - receipt field name `manualReviewRequired`
 
-The `beta/clean-room-credits` branch has removed the legacy receipt aliases `virageDxgiFrames` and `virage_dxgi_frames` and the `JAXE_*` and `VESPER_*` environment overrides. These removals are pending merge into `main`.
+The `JAXE_*` and `VESPER_*` environment overrides, and the receipt field names `virageDxgiFrames` and `virage_dxgi_frames`, have been removed.
 
 Meridian modified the remaining material after it was brought in:
 

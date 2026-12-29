@@ -19,8 +19,8 @@ const USAGE: &str = "Usage:
   meridian-cli cache clean [--all | --build <slug or name>] [--dry-run] [--json]
   meridian-cli info | builds | queue | tracks | runs [--build <slug or name>] [--limit <1 to 500>] [--json]
 
-`info` shows the active kit, the chosen track, the active run and how much is in Meridian. `builds`, `queue` and `tracks`
-list what Meridian has, `runs` the past runs with the ids for `status` and `parity`, newest first (20 without --limit).
+`info` shows the active kit, the chosen track, the active run and how much is in the app. `builds`, `queue` and `tracks`
+list what the app has, `runs` the past runs with the ids for `status` and `parity`, newest first (20 without --limit).
 These five print a table to read. With --json they print one line of JSON as all others do.
 
 Prints one line of JSON. `flight run` and `kit run` print it when the run starts and end with the run.
@@ -28,15 +28,15 @@ Prints one line of JSON. `flight run` and `kit run` print it when the run starts
 or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
 --track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-city.
-Without it the flight uses the one chosen in Meridian. Only flights along the same track or route can be compared.
+Without it the flight uses the one chosen in the app. Only flights along the same track or route can be compared.
 `verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
 It ends with 1 when a check fails.
 --repeat flies that often, with the warm-up only before the first flight, so that the spread between equal runs shows.
 --wait-idle waits up to 10 minutes before each flight until other programs are quiet.
-`cache clean` deletes shader caches of builds that are no longer in Meridian or cannot run, and those not changed for
+`cache clean` deletes shader caches of builds that are no longer in the app or cannot run, and those not changed for
 30 days. --all takes the caches of every build, --build those of one. --dry-run only shows the sizes. Games, saves,
 builds and results always stay. The next run of a build makes its shaders again, so it takes longer to start.
---mcp says that meridian-mcp asks. Meridian then only starts when its setting for that is on.
+--mcp says that meridian-mcp asks. Macabre Bench Tool then only starts when its setting for that is on.
 Exit codes: 0 done, 1 run failed or cancelled, 2 wrong arguments, 3 another run is active,
 4 unknown build or run, 5 cannot start, or no report, 6 internal error.";
 
@@ -55,7 +55,7 @@ fn refusal(exit: i32, code: &str, message: &str) -> Refusal {
 }
 
 fn mcp_disabled() -> Refusal {
-    refusal(REFUSED, "mcp_disabled", "Meridian does not let AI assistants start flights and kit runs. The user can allow it in Meridian under CLI & MCP.")
+    refusal(REFUSED, "mcp_disabled", "Macabre Bench Tool does not let AI assistants start flights and kit runs. The user can allow it in the app under CLI & MCP.")
 }
 
 #[derive(Debug, PartialEq)]
@@ -283,7 +283,7 @@ fn find_build(cards: &[Value], wanted: &str) -> Result<(String, String), Refusal
         None => {
             let list = |cards: Vec<&Value>| cards.into_iter().map(|card| json!({"slug": field(card, "slug"), "name": field(card, "name")})).collect::<Vec<_>>();
             let (code, message, builds) = if named.is_empty() {
-                ("unknown_build", "Meridian has no such build.", list(cards.iter().collect()))
+                ("unknown_build", "Macabre Bench Tool has no such build.", list(cards.iter().collect()))
             } else {
                 ("ambiguous_build", "Several builds have this name. Use the slug.", list(named))
             };
@@ -518,7 +518,7 @@ fn prepare_kit(project: &Value, slug: &str, console: CliKitConsole) -> Result<Pr
     let mut prepared = prepare_run_for_opts(Some(slug.to_string()), false, None, Some(console))?;
     // The window runs Build first. That can take long and change files, so here the user decides.
     if stale_setup(&prepared, None, false).is_some() {
-        return Err(format!("{} was set up by an older kit. Press Build for it in Meridian first.", prepared.name));
+        return Err(format!("{} was set up by an older kit. Press Build for it in Macabre Bench Tool first.", prepared.name));
     }
     prepared.pre_run_notes.extend(clear_old_stop(&prepared.guard_stop_root)?);
     Ok(prepared)
@@ -626,7 +626,7 @@ fn status(runs: &Runs, roots: &[PathBuf], id: Option<&str>) -> Result<Value, Ref
             let state = if code == "cancelled" { "cancelled" } else if flight["complete"] == true { "completed" } else { "failed" };
             json!({"run_id": id, "kind": "freecam", "state": state, "build": flight["build"], "console": flight["console"], "started_utc": flight["started_utc"]})
         }
-        (None, None) => return Err(refusal(UNKNOWN, "unknown_run", "Meridian has no such run.")),
+        (None, None) => return Err(refusal(UNKNOWN, "unknown_run", "Macabre Bench Tool has no such run.")),
     };
     answer["schema"] = json!(1);
     answer["result"] = match (&flight, &folder) {
@@ -760,7 +760,7 @@ fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
         }
     }
     let Some(folder) = flight_folder(roots, id) else {
-        return Err(if record.is_some() { refusal(REFUSED, "no_report", "The flight left no results.") } else { refusal(UNKNOWN, "unknown_run", "Meridian has no such run.") });
+        return Err(if record.is_some() { refusal(REFUSED, "no_report", "The flight left no results.") } else { refusal(UNKNOWN, "unknown_run", "Macabre Bench Tool has no such run.") });
     };
     let mut receipt: Value = fs::read(folder.join("gate_receipt.json")).ok().and_then(|text| serde_json::from_slice(&text).ok())
         .ok_or_else(|| refusal(REFUSED, "no_report", "The flight has no measured part, so its log was not checked."))?;

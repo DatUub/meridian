@@ -198,7 +198,7 @@ fn read_route_json(path: &Path) -> Result<Value, String> {
         .map_err(|err| format!("{} is not a route file: {}", display_path(path), err))?;
     if value.get("schema").and_then(Value::as_u64) != Some(1) {
         return Err(format!(
-            "{} is not a route file of a format this Meridian knows.",
+            "{} is not a route file of a format this version of Macabre Bench Tool knows.",
             display_path(path)
         ));
     }
@@ -645,7 +645,7 @@ async fn run_item(project: &Value, item: Value, id: &str, first_kit: &mut bool) 
         }
         {
             // Checked and taken in one step, as every other start does. The flight gives it back at its end.
-            let mut active = state.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.")?;
+            let mut active = state.build_active.lock().map_err(|_| "The run state is broken. Restart Macabre Bench Tool.")?;
             may_start(state.job_pid.lock().ok().and_then(|pid| *pid), *active)?;
             *active = true;
         }

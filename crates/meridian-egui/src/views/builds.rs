@@ -14,7 +14,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 const FORGE_PAGE_SIZE: usize = 12;
-const HEAP_HELP: &str = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+const HEAP_HELP: &str = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Macabre Bench Tool sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 enum BuildsTab {
@@ -59,6 +59,7 @@ pub struct BuildsUi {
     delete_job: Option<Receiver<Result<(Value, String), String>>>,
     heap: Value,
     heap_job: Option<Receiver<Result<(Value, String), String>>>,
+    update_job: Option<Receiver<Result<(bool, String), String>>>,
     forge: ForgeUi,
     build_seq: u64,
     build_running: bool,
@@ -80,6 +81,7 @@ struct BuildsActions {
     cancel_delete: bool,
     heap_change: Option<Option<u32>>,
     heap_apply: Option<String>,
+    check_update: Option<String>,
     forge_load: Option<bool>,
     forge_add: Option<(String, Option<String>)>,
     forge_details_wanted: Vec<String>,
@@ -240,6 +242,15 @@ impl MeridianApp {
             self.set_notice("Applying the NVIDIA shader heap profile...", Tone::Info);
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
+        if let Some(slug) = actions.check_update {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(bridge::builds::builds_check_update(&slug));
+            });
+            self.builds_ui.update_job = Some(rx);
+            self.set_notice("Asking the build's repository for its versions...", Tone::Info);
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
         if let Some(target) = actions.delete_now {
             let (tx, rx) = std::sync::mpsc::channel();
             let slug = target.slug.clone();
@@ -329,6 +340,7 @@ impl MeridianApp {
 
         if self.builds_ui.delete_job.is_some()
             || self.builds_ui.heap_job.is_some()
+            || self.builds_ui.update_job.is_some()
             || self.builds_ui.forge.loading
             || self.builds_ui.forge.details_rx.is_some()
         {
@@ -421,6 +433,20 @@ impl MeridianApp {
                     }
                 }
                 Err(err) => self.set_notice(err, Tone::Red),
+            }
+        }
+
+        // Check for a newer version.
+        let answer = self.builds_ui.update_job.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(answer) => Some(answer),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => Some(Err("The check for a newer version stopped unexpectedly.".to_string())),
+        });
+        if let Some(answer) = answer {
+            self.builds_ui.update_job = None;
+            match answer {
+                Ok((newer, message)) => self.set_notice(message, if newer { Tone::Amber } else { Tone::Green }),
+                Err(message) => self.set_notice(message, Tone::Red),
             }
         }
 
@@ -544,7 +570,7 @@ fn first_new_build(after: &Value, before: &HashSet<String>) -> Option<String> {
     })
 }
 
-fn install_snapshot(app: &mut MeridianApp, ctx: &Context, snapshot: Value) {
+pub(super) fn install_snapshot(app: &mut MeridianApp, ctx: &Context, snapshot: Value) {
     app.snapshot = snapshot;
     app.heap.forget();
     let palette = Palette::from_snapshot(&app.snapshot);
@@ -689,6 +715,19 @@ fn render_my_builds(
                         },
                     ));
                 }
+                let checking = state.update_job.is_some();
+                if widgets::small_button(
+                    ui,
+                    p,
+                    if checking { "Checking..." } else { "Check for newer version" },
+                    ButtonKind::Secondary,
+                    !checking && !bool_at(card, "blocked"),
+                )
+                .on_hover_text("Asks the build's repository for its versions. Nothing is downloaded or changed")
+                .clicked()
+                {
+                    actions.check_update = Some(slug.into());
+                }
                 ui.add(
                     Label::new(RichText::new(path).monospace().size(11.5).color(p.muted))
                         .truncate(),
@@ -786,7 +825,7 @@ fn render_my_builds(
                 widgets::heading(
                     ui,
                     p,
-                    &format!("Remove \"{}\" from Meridian?", target.name),
+                    &format!("Remove \"{}\" from Macabre Bench Tool?", target.name),
                     14.0,
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -795,7 +834,7 @@ fn render_my_builds(
             });
             ui.add_space(6.0);
             ui.add(
-                Label::new(RichText::new("This deletes its source, build and shader caches in Meridian's build folder. It cannot be undone, and changes you made to the source there are lost.")
+                Label::new(RichText::new("This deletes its source, build and shader caches in the app's build folder. It cannot be undone, and changes you made to the source there are lost.")
                     .size(12.0).color(p.muted))
                     .wrap()
                     .selectable(false),
@@ -823,7 +862,7 @@ fn render_my_builds(
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let busy = state.delete_job.is_some();
-                if widgets::small_button(ui, p, "Remove from Meridian", ButtonKind::Danger, !busy)
+                if widgets::small_button(ui, p, "Remove from Macabre", ButtonKind::Danger, !busy)
                     .clicked()
                 {
                     actions.delete_now = Some(target.clone());
@@ -931,7 +970,7 @@ fn render_my_builds(
                 ui.add(
                     TextEdit::multiline(&mut state.add_urls)
                         .hint_text(
-                            "https://github.com/owner/repo\nhttps://github.com/owner/repo@v1.2.0",
+                            widgets::hint(p, "https://github.com/owner/repo\nhttps://github.com/owner/repo@v1.2.0"),
                         )
                         .desired_rows(5)
                         .desired_width(f32::INFINITY),
@@ -1464,7 +1503,7 @@ fn render_browser(
         ui.horizontal_wrapped(|ui| {
             let search_resp = ui.add(
                 TextEdit::singleline(&mut forge.search)
-                    .hint_text("Search builds, owners, families...")
+                    .hint_text(widgets::hint(p, "Search builds, owners, families..."))
                     .desired_width(210.0),
             );
             if search_resp.changed() {
@@ -1714,7 +1753,7 @@ fn render_browser(
                                 } else {
                                     Tone::Neutral
                                 };
-                                widgets::status_badge(ui, p, "In Meridian", tone, false);
+                                widgets::status_badge(ui, p, "In Macabre", tone, false);
                             } else {
                                 let clone_url = s(build, "cloneUrl");
                                 let pending = !detail_known;

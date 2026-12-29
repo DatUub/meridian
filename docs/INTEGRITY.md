@@ -1,6 +1,6 @@
 # Integrity and parity gates (v3)
 
-Updated 2026-12-28 (Gate Rubric v3). This rubric applies to port audits and to offline receipt verification by `meridian-audit` and the Meridian UI.
+Updated 2026-12-28 (Gate Rubric v3). This rubric applies to port audits and to offline receipt verification by `meridian-audit` and by Macabre Bench Tool.
 
 Every gate asks whether a build preserves the console's logical GPU workload, waits and frame accounting. Host-only optimizations that keep the exact work, order and dependencies are allowed.
 
@@ -32,7 +32,7 @@ Every gate asks whether a build preserves the console's logical GPU workload, wa
 
 `meridian-audit` checks the receipt files a flight saved. It does not run the game or inspect binary code. Gate statuses are classified by their base verdict, so v3 sub-tags (`FAIL (G1a/G1b)`, `FAIL (G1b)`, `FAIL (FG-path)`) remain FAIL and `PASS-C` remains a pass.
 
-- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set. For a flight up to v0.3 (a VIrage flight) the track must fit too: a known track name with the SHA-256 of another track, or with another number of zones than it has (6 for `virage-reference`, 7 for `virage-reference-v2`), is a FAIL. So is `comparable` for a track that Meridian does not know. For a `meridian-runner` flight along a track, every zone needs its name, the SHA-256 of its route and the status `ok`, and the frames of all zones must add up to the frames of the flight.
+- G0: required hashes, versions, status and provenance fields are present and agree across the receipt set. For a flight up to v0.3 (a VIrage flight) the track must fit too: a known track name with the SHA-256 of another track, or with another number of zones than it has (6 for `virage-reference`, 7 for `virage-reference-v2`), is a FAIL. So is `comparable` for a track that the app does not know. For a `meridian-runner` flight along a track, every zone needs its name, the SHA-256 of its route and the status `ok`, and the frames of all zones must add up to the frames of the flight.
 - G1, G2, G4: reported as HOLD with `not checked by offline receipt verifier` unless the receipt set supplies a card class below the gate's scope (G2 below DXR 1.1 is N/A-CARD). The verifier never assumes PASS. G1 failures found from logs are tagged with the failing half (`G1a` waits, `G1b` replacement shaders, `G1a/G1b` both). G4 accepts evidence of logged and counted true API hardware-limit clamps as HOLD; non-hardware internal caps on split-dispatch or indirect execution fail.
 - G3 and G5: `frames.csv` must be present. A PresentMon capture needs the required counter columns and finite values, a single process, raw and generated frame accounting where applicable, and no missing or synthetic counter flags. A dormant FG-only defect when frame generation is off by default is tagged `FAIL (FG-path)` and still fails G5.
 - G3 and G5 of a flight up to v0.3 also take the `frames.csv` that its own flight program wrote (`elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase`, exactly these columns).

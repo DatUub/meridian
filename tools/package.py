@@ -85,11 +85,11 @@ def build_kit():
 
 INTERNAL_NOTE = """INTERNAL TEST BUILD. NOT A RELEASE. Please do not share or publish it.
 
-Meridian {version} with later changes, commit {commit} of https://github.com/ERROR890/meridian
+Macabre Bench Tool, made from Meridian {version}, commit {commit} of https://github.com/ScikuVRC/Macabre-Bench-Tool
 The app still shows v{version}.
 Bench rules: {rules}. Don't rank its results together with results from other rules.
 
-Meridian: GPL-3.0-only, see LICENSE and runner/CREDITS.md.
+Macabre Bench Tool and Meridian: GPL-3.0-only, see LICENSE and runner/CREDITS.md.
 """
 
 

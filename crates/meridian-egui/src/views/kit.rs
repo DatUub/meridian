@@ -48,7 +48,7 @@ impl CacheUi {
             }
         }
         widgets::heading(ui, p, "Shader caches", 13.0);
-        ui.add(Label::new(RichText::new("Old builds are missing from Meridian or unchanged for 30 days. Review the size before deleting caches. Games, saves, builds and results stay on disk.").color(p.muted).size(12.0)).wrap());
+        ui.add(Label::new(RichText::new("Old builds are missing from Macabre Bench Tool or unchanged for 30 days. Review the size before deleting caches. Games, saves, builds and results stay on disk.").color(p.muted).size(12.0)).wrap());
         if !self.message.is_empty() { ui.label(&self.message); }
         ui.horizontal_wrapped(|ui| {
             let enabled = !running && self.pending.is_none();
@@ -102,7 +102,7 @@ impl AllowUi {
             ui.add(Label::new(RichText::new(message).size(12.0).color(color)).wrap().selectable(false));
         }
         if self.confirm {
-            ui.add(Label::new(RichText::new("Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights. Windows asks for administrator approval once. Sign out of Windows and back in afterwards.").size(12.0).color(p.text)).wrap().selectable(false));
+            ui.add(Label::new(RichText::new("Macabre Bench Tool adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights. Windows asks for administrator approval once. Sign out of Windows and back in afterwards.").size(12.0).color(p.text)).wrap().selectable(false));
         }
         ui.horizontal_wrapped(|ui| {
             if self.confirm {
@@ -236,7 +236,7 @@ impl MeridianApp {
                         ui.add_sized(
                             Vec2::new(field_w, 30.0),
                             TextEdit::singleline(&mut self.add_kit_path)
-                                .hint_text("C:\\Path\\To\\Kit folder")
+                                .hint_text(widgets::hint(&p, "C:\\Path\\To\\Kit folder"))
                                 .desired_width(field_w),
                         );
                         ui.add_space(4.0);
@@ -252,7 +252,7 @@ impl MeridianApp {
                             self.add_kit_path.clear();
                         }
                     });
-                    widgets::muted(ui, &p, "The folder must already exist. Meridian uses it as an Activity Kit project.", 11.5);
+                    widgets::muted(ui, &p, "The folder must already exist. Macabre Bench Tool uses it as an Activity Kit project.", 11.5);
                 });
             }
         });
@@ -282,7 +282,7 @@ impl MeridianApp {
             let note = if runs_without_admin {
                 "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
             } else {
-                "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally."
+                "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Macabre Bench Tool normally."
             };
             ui.add(Label::new(RichText::new(note).size(12.0).color(p.muted)).wrap().selectable(false));
             if !runs_without_admin {

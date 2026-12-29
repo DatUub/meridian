@@ -190,6 +190,37 @@ fn pausing_a_mixed_selection_gives_all_its_rows_the_same_state() {
     assert_eq!(states(&project), [Some(false), Some(false), Some(false), None]);
 }
 
+/// Takes in a results ZIP that somebody else made. It reads the whole ZIP, so a worker calls it.
+pub fn import_results(zip: &str) -> Result<(Value, String), String> {
+    nothing_runs()?;
+    let _lock = run_record::lock_for_app()?;
+    let state = read_state();
+    let project = active_project(&state);
+    let runs: Vec<PathBuf> = project["imports"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from).collect();
+    let (kit_run, message) = results_import::take(Path::new(zip.trim()), &work_dir(project), &runs)?;
+    if let Some(copy) = kit_run {
+        let _change = changing_state();
+        let mut state = read_state();
+        let index = active_index(&state);
+        let imports = &mut state["projects"][index]["imports"];
+        if !imports.is_array() {
+            *imports = json!([]);
+        }
+        if let Some(imports) = imports.as_array_mut() {
+            imports.push(json!(copy.to_string_lossy()));
+        }
+        write_state(&state)?;
+    }
+    Ok((snapshot(), message))
+}
+
+/// Writes the results that the window shows into a table for a spreadsheet.
+pub fn save_results_csv(snapshot: &Value, file: &Path) -> Result<String, String> {
+    let text = results_csv::of(snapshot).ok_or("There are no results to export.")?;
+    fs::write(file, text).map_err(|err| format!("Could not write {}: {err}", display_path(file)))?;
+    Ok(format!("Saved the results to {}.", display_path(file)))
+}
+
 /// Lets the user's Windows account record frame times without administrator rights. It returns when the prompt of
 /// Windows is answered, so a worker calls it.
 pub fn allow_recording() -> Result<String, String> {
@@ -392,7 +423,7 @@ fn edit_build_in(project: &mut Value, slug: &str, name: &str, exe: &str) -> Resu
 fn use_another_program(project: &mut Value, card: &Value, source: &str, name: &str, exe: &Path) -> Result<String, String> {
     let digest = sha256_file(exe);
     if digest.is_empty() {
-        return Err(format!("Meridian could not read {}, so the build was not changed.", display_path(exe)));
+        return Err(format!("Macabre Bench Tool could not read {}, so the build was not changed.", display_path(exe)));
     }
     let own = card["slug"].as_str().unwrap_or_default();
     let slug = format!("{own}-{}", &digest[..digest.len().min(6)]);

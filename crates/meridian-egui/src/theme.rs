@@ -11,6 +11,10 @@ use std::sync::Arc;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub is_light: bool,
+    /// Draws the artwork of the Crimson Macabre theme.
+    pub macabre: bool,
+    /// The fill of a primary button at rest, under the pointer and pressed, and its text, when the theme names them.
+    pub cta: Option<([Color32; 3], Color32)>,
     pub canvas: Color32,
     pub sidebar: Color32,
     pub card: Color32,
@@ -54,6 +58,8 @@ impl Palette {
     pub fn soft_dark() -> Self {
         Self {
             is_light: false,
+            macabre: false,
+            cta: None,
             canvas: rgb(0x0f, 0x12, 0x17),
             sidebar: rgb(0x12, 0x16, 0x1d),
             card: rgb(0x17, 0x1c, 0x24),
@@ -84,6 +90,8 @@ impl Palette {
     fn soft_light() -> Self {
         Self {
             is_light: true,
+            macabre: false,
+            cta: None,
             canvas: rgb(0xdf, 0xe3, 0xe8),
             sidebar: rgb(0xd8, 0xdd, 0xe3),
             card: rgb(0xee, 0xf1, 0xf4),
@@ -134,6 +142,7 @@ impl Palette {
         }
 
         let Some(theme) = theme else { return palette; };
+        palette.macabre = theme["style"].as_str() == Some("macabre");
         let vars = &theme["vars"];
         let color = |name: &str| vars[name].as_str().and_then(parse_css_color);
         if let Some(c) = color("--bg-base") { palette.canvas = c; }
@@ -178,6 +187,11 @@ impl Palette {
             palette.field = palette.card_inset;
             palette.plot_bg = mix(palette.canvas, palette.card, 0.50);
             palette.border_soft = mix(palette.card, palette.border, 0.55);
+        }
+        if let Some(c) = color("--bg-field") { palette.field = over(c, palette.card); }
+        let cta = ["--cta-solid", "--cta-hover", "--cta-pressed", "--cta-text"].map(|name| color(name).map(|c| over(c, palette.card)));
+        if let [Some(rest), Some(hover), Some(pressed), Some(text)] = cta {
+            palette.cta = Some(([rest, hover, pressed], text));
         }
         palette
     }
@@ -284,6 +298,11 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Inter SemiBold".into()))
 }
 
+/// The font of titles: a serif face in the Macabre style.
+pub fn title(p: &Palette, size: f32) -> FontId {
+    if p.macabre { FontId::new(size, FontFamily::Name("Title Serif".into())) } else { semibold(size) }
+}
+
 pub fn regular(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Inter Regular".into()))
 }
@@ -301,6 +320,15 @@ pub fn setup_fonts(ctx: &Context) {
         let fallback = fonts.families[&FontFamily::Proportional].clone();
         fonts.families.entry(family).or_insert(fallback).insert(0, name.into());
     }
+    // A serif face of the PC, so none has to come with the app. Without one the titles stay as in the other themes.
+    let windows = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default());
+    let faces = [windows.join("Fonts/georgiab.ttf"), "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf".into()];
+    let mut serif = fonts.families[&semibold(13.0).family].clone();
+    if let Some(bytes) = faces.iter().find_map(|face| std::fs::read(face).ok()) {
+        fonts.font_data.insert("Title Serif".into(), Arc::new(FontData::from_owned(bytes)));
+        serif.insert(0, "Title Serif".into());
+    }
+    fonts.families.insert(FontFamily::Name("Title Serif".into()), serif);
     ctx.set_fonts(fonts);
 }
 
@@ -359,6 +387,9 @@ impl Palette {
             ButtonKind::Ghost => (self.text, [0.075, 0.13, 0.05], self.text),
             ButtonKind::Danger => (self.red, [0.18, 0.26, 0.13], mix(self.red, self.text, 0.45)),
         };
+        if let (ButtonKind::Primary, Some((fills, text))) = (kind, self.cta) {
+            return ActionColors { fill: fills[step], border: mix(fills[step], self.accent, [0.40, 0.62, 0.80][step]), text };
+        }
         let fill = mix(self.card, tint, strengths[step]);
         let edge = if kind == ButtonKind::Danger { self.red } else { self.accent };
         ActionColors {
@@ -401,12 +432,16 @@ pub fn apply_style(ctx: &Context, p: &Palette) {
         (&mut widgets.active, ActionState::Pressed),
         (&mut widgets.open, ActionState::Pressed),
     ] {
-        let colors = p.action(ButtonKind::Secondary, state);
+        let mut colors = p.action(ButtonKind::Secondary, state);
+        if p.macabre {
+            // Lists and sliders beside the painted plates of the small buttons.
+            colors.fill = mix(p.field, colors.fill, [0.0, 0.5, 0.25, 0.0][state as usize]);
+        }
         widget.bg_fill = colors.fill;
         widget.weak_bg_fill = colors.fill;
         widget.bg_stroke = Stroke::new(1.0_f32, colors.border);
         widget.fg_stroke = Stroke::new(1.0_f32, colors.text);
-        widget.corner_radius = egui::CornerRadius::same(6);
+        widget.corner_radius = egui::CornerRadius::same(if p.macabre { 2 } else { 6 });
         widget.expansion = 0.0;
     }
     ctx.set_visuals(visuals.clone());
@@ -417,6 +452,7 @@ pub fn apply_style(ctx: &Context, p: &Palette) {
     text_styles.insert(TextStyle::Button, FontId::new(13.0, FontFamily::Proportional));
     text_styles.insert(TextStyle::Small, regular(11.5));
     text_styles.insert(TextStyle::Monospace, FontId::new(12.5, FontFamily::Monospace));
+    let macabre = p.macabre;
     ctx.all_styles_mut(move |style| {
         style.text_styles = text_styles.clone();
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
@@ -425,6 +461,8 @@ pub fn apply_style(ctx: &Context, p: &Palette) {
         style.spacing.combo_width = 180.0;
         style.spacing.window_margin = Margin::same(14);
         style.spacing.menu_margin = Margin::same(8);
+        // In the colour of a button, not of the text: a bar of bone beside the brass is too loud.
+        style.spacing.scroll.foreground_color = !macabre;
         style.visuals = visuals.clone();
     });
 }

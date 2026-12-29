@@ -131,7 +131,7 @@ jobs:
           cp window.png app.log windows.txt "$GITHUB_WORKSPACE/look/"
           find .local/share -maxdepth 4 | head -40
           test -f alive
-          grep -q '"Meridian"' windows.txt
+          grep -q '"Macabre Bench Tool"' windows.txt
           # One colour only is an empty window.
           test "$(identify -format %k window.png)" -gt 50
 

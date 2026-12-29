@@ -8,7 +8,7 @@
     kit: { title: "Kit", subtitle: "The active benchmark module and its folders" },
     freecam: { title: "Freecam", subtitle: "One camera flight, the same for every build" },
     results: { title: "Results", subtitle: "Every run, two runs side by side, the ranking and the gates" },
-    tools: { title: "CLI & MCP", subtitle: "Use Meridian from a terminal or through an AI assistant" },
+    tools: { title: "CLI & MCP", subtitle: "Use Macabre Bench Tool from a terminal or through an AI assistant" },
     settings: { title: "Settings", subtitle: "Paths, defaults and appearance" },
   };
 
@@ -184,7 +184,7 @@
   // Opens a pre-filled GitHub issue in the browser and puts the full log on the clipboard.
   async function reportIssue(btn) {
     if (btn.disabled) return;
-    if (!isTauri()) { toast("Meridian bridge is not ready"); return; }
+    if (!isTauri()) { toast("The app's bridge is not ready"); return; }
     btn.disabled = true;
     try {
       const { notice, ...report } = lastFailure || { kit: activeKitLabel(), log: reportLog };
@@ -619,7 +619,7 @@
   async function call(method, ...args) {
     const bridge = api();
     if (!bridge || typeof bridge[method] !== "function") {
-      toast("Meridian bridge is not ready");
+      toast("The app's bridge is not ready");
       return null;
     }
     try {
@@ -705,7 +705,7 @@
   let allowNotice = ""; // what the button did, until Meridian is closed
 
   async function allowWithoutAdmin(btn) {
-    if (!window.confirm("Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
+    if (!window.confirm("Macabre Bench Tool adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
     btn.disabled = true;
     const result = await call("allow_without_admin");
     btn.disabled = false;
@@ -724,7 +724,7 @@
     try {
       const bridge = api();
       if (!bridge || typeof bridge.repair_results_permissions !== "function") {
-        toast("Meridian bridge is not ready");
+        toast("The app's bridge is not ready");
         return;
       }
       let paths = [];
@@ -1095,14 +1095,14 @@
           <div class="label-col">
             <div class="label">Benchmarks without administrator rights</div>
             <div class="desc" id="allowNote">${esc(state.runsWithoutAdmin ? "Your Windows account may record frame times. Only a new NVIDIA heap size still needs administrator rights."
-              : allowNotice || "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Meridian normally.")}</div>
+              : allowNotice || "Freecam flights and the Activity Kit need administrator rights to record frame times. Allow it once for your Windows account, and you can start Macabre Bench Tool normally.")}</div>
           </div>
           ${state.runsWithoutAdmin ? pill("Allowed", "pass") : ALLOW_BUTTON}
         </div>
         <div class="setting-row">
           <div class="label-col">
             <div class="label">Shader caches</div>
-            <div class="desc">Free disk space. Old builds are those that are no longer in Meridian or cannot run, and those whose cache did not change for 30 days. You see the size first. Games, saves, builds and results stay.</div>
+            <div class="desc">Free disk space. Old builds are those that are no longer in Macabre Bench Tool or cannot run, and those whose cache did not change for 30 days. You see the size first. Games, saves, builds and results stay.</div>
           </div>
           <div class="toolbar-group">
             <button class="btn btn-sm" data-clean-caches="old" ${state.live && state.live.running ? "disabled" : ""}>Clean old builds</button>
@@ -1168,7 +1168,7 @@
           <button class="icon-btn" data-build-open="${slug}" ${card.folder ? `title="Open Folder: ${esc(card.folder)}" aria-label="Open Folder"` : `disabled title="Build folder not created yet" aria-label="Build folder not created yet" aria-disabled="true"`}>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6Zm2 3v9h14V9H5Z"/></svg>
           </button>
-          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Removes the build and deletes its files in the build folder. Results stay.">Remove from Meridian</button>
+          <button class="btn btn-sm btn-danger row-delete" data-build-delete="${slug}" title="Removes the build and deletes its files in the build folder. Results stay.">Remove from Macabre</button>
         </div></td>
       </tr>`;
     }).join("");
@@ -1192,7 +1192,7 @@
     return builds.find((card) => card && card.slug === selectedBuildSlug) || null;
   }
 
-  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Meridian sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
+  const HEAP_HELP = "Shader heap size in the NVIDIA driver profile of this build. 2048 MB is recommended: with the driver's 512 MB, long flights can crash. Macabre Bench Tool sets it when a run starts, which needs administrator rights once. It then stays in the driver until you change it.";
 
   // What the driver holds now, not what the menu asks for.
   function heapPills(heap, slug) {
@@ -1436,7 +1436,7 @@
   function forgeActionHtml(build) {
     const { inMeridian, installed } = forgeRowState(build);
     if (inMeridian) {
-      return `<span class="forge-in-meridian" title="${installed ? "Already in Meridian" : "Already added to Meridian"}">In Meridian</span>`;
+      return `<span class="forge-in-meridian" title="${installed ? "Already in Macabre Bench Tool" : "Already added to Macabre Bench Tool"}">In Macabre</span>`;
     }
     const name = esc(build.fullName);
     const version = forgeVersion(build);
@@ -1554,7 +1554,7 @@
     rerenderBuildsKeepScroll(false);
     try {
       const bridge = api();
-      if (!bridge || typeof bridge.browse_forge_builds !== "function") throw new Error("Meridian bridge is not ready");
+      if (!bridge || typeof bridge.browse_forge_builds !== "function") throw new Error("The app's bridge is not ready");
       const res = await bridge.browse_forge_builds();
       if (res && res.ok) {
         forge.builds = Array.isArray(res.builds) ? res.builds : [];
@@ -1777,9 +1777,9 @@
         const name = (card && card.name) || slug;
         const folder = card && card.path && card.path !== "not built yet" && card.path !== "not installed" ? card.path : "";
         const confirmLines = [
-          `Remove "${name}" from Meridian?`,
+          `Remove "${name}" from Macabre Bench Tool?`,
           "",
-          `This deletes its source, build and shader caches in Meridian's build folder. It cannot be undone, and changes you made to the source there are lost.`,
+          `This deletes its source, build and shader caches in the app's build folder. It cannot be undone, and changes you made to the source there are lost.`,
           "",
           "Results stay. A program you added from another folder stays too.",
         ];
@@ -3462,9 +3462,9 @@
     const routes = freecam.routes || [];
     const route = routes.find((r) => r.file === freecam.route);
     const about = (r) => r.track ? `${r.name} (track, ${r.zones} zones)` : r.name;
-    const note = !freecam.runner?.ok ? freecam.runner?.message || "Meridian's own flight program is missing."
+    const note = !freecam.runner?.ok ? freecam.runner?.message || "The app's own flight program is missing."
       : !route ? "There is no route yet. Record one below."
-      : `${Math.round(route.seconds)} s, ${route.track ? "starts at " : ""}${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Meridian." : "Recorded on this PC."} The queue flies it too.`;
+      : `${Math.round(route.seconds)} s, ${route.track ? "starts at " : ""}${route.time_of_day || "-"}, weather ${route.weather || "-"}. ${route.bundled ? "Comes with Macabre Bench Tool." : "Recorded on this PC."} The queue flies it too.`;
     return `<div class="freecam-field">
           <label class="field-label" for="freecamRoute">Track or route</label>
           <div class="freecam-tool">
@@ -3813,7 +3813,7 @@
         <div class="update-info">
           <div class="update-version-row"><span class="update-k">Installed version</span><strong class="update-version">v${esc(state.version || "-")}</strong></div>
           <div class="update-status-row"><span class="update-k">Status</span><span class="update-status" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
-          <p class="card-sub update-note">Meridian was called Dora Bench until v0.2.0-rc3a. It checks GitHub only when you click Check for updates; the download is verified before it is installed.</p>
+          <p class="card-sub update-note">Macabre Bench Tool is a modified version of Meridian. Updates here are the releases of Meridian, and installing one replaces Macabre Bench Tool. The app checks GitHub only when you click Check for updates; the download is verified before it is installed.</p>
         </div>
         <div class="update-side">
           <label class="update-beta"><input type="checkbox" id="settingsBetaUpdates" ${betaEnabled ? "checked" : ""} /><span><strong>Beta channel</strong><small>Check meridian-beta.json for pre-release builds</small></span></label>
@@ -3853,7 +3853,7 @@
 
   // ------------------------------------------------------------------ command line and AI assistants
   const CLI_COMMANDS = [
-    ["info", "The active kit and track, the active run, and how much is in Meridian"],
+    ["info", "The active kit and track, the active run, and how much is in the app"],
     ["builds", "All builds with their slugs"],
     ["queue", "The builds in the queue, with kit and status"],
     ["tracks", "Tracks and routes for Freecam"],
@@ -3894,8 +3894,8 @@
             <h2 class="card-title">Command line</h2>
             <p class="card-sub">meridian-cli uses the same builds, queue and results as this window. Add <code>--json</code> for scripts.</p>
           </div>
-          ${cli ? codeRow(windows ? `cd "${cli.replace(/[\\/][^\\/]*$/, "")}"` : cli, windows ? "First go to Meridian's folder in PowerShell. Then use the commands below." : "The program", "code-row-setup")
-            : `<div class="inline-notice">meridian-cli${suffix} is not in Meridian's folder. It comes with the release ZIP.</div>`}
+          ${cli ? codeRow(windows ? `cd "${cli.replace(/[\\/][^\\/]*$/, "")}"` : cli, windows ? "First go to the app's folder in PowerShell. Then use the commands below." : "The program", "code-row-setup")
+            : `<div class="inline-notice">meridian-cli${suffix} is not in the app's folder. It comes with the release ZIP.</div>`}
           <div class="cli-command-list">
             ${CLI_COMMANDS.map(([command, note]) => codeRow(`${windows ? ".\\" : "./"}meridian-cli ${command}`, note)).join("")}
           </div>
@@ -3913,8 +3913,8 @@
             <input type="checkbox" class="settings-check" id="settingsMcpFlights" ${s.mcp_flights === true ? "checked" : ""} />
           </div>
           <div class="sub-heading">1. Get the server</div>
-          ${mcp ? `<div class="desc mcp-ready">meridian-mcp is in Meridian's folder. ${pill("Ready", "pass")}</div>`
-            : `<div class="desc">meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it to Meridian's folder.</div>`}
+          ${mcp ? `<div class="desc mcp-ready">meridian-mcp is in the app's folder. ${pill("Ready", "pass")}</div>`
+            : `<div class="desc">meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it to the app's folder.</div>`}
           <div class="sub-heading">2. Add it to your assistant</div>
           <div class="mcp-steps">
             ${codeRow(`claude mcp add --scope user meridian -- ${line}`, "Claude Code")}
@@ -4132,9 +4132,9 @@
           } else {
             updateState = {
               checked: true, available: false, version: "", notes: "",
-              status: "Meridian is up to date.", busy: false, error: "",
+              status: "There is no newer Meridian release.", busy: false, error: "",
             };
-            toast("Meridian is up to date.");
+            toast("There is no newer Meridian release.");
           }
         } else {
           const message = (result && result.message) || "Update check returned no answer.";
@@ -4153,13 +4153,13 @@
       if (updateState.busy || !updateState.available) return;
       const bridge = api();
       if (!bridge || typeof bridge.install_app_update !== "function") return;
-      if (!window.confirm(`Install Meridian ${updateState.version}? Meridian will close and restart.`)) return;
+      if (!window.confirm(`Install Meridian ${updateState.version}? It replaces Macabre Bench Tool, which will close and restart as Meridian.`)) return;
       updateState = { ...updateState, busy: true, status: `Downloading Meridian ${updateState.version}...`, error: "" };
       syncUpdateCard();
       try {
         const result = await bridge.install_app_update();
         if (result && result.ok) {
-          updateState = { ...updateState, busy: false, status: result.message || "Installing update. Meridian will restart." };
+          updateState = { ...updateState, busy: false, status: result.message || "Installing update. The app will restart." };
           toast(updateState.status);
         } else {
           const message = (result && result.message) || "Could not install the update.";
@@ -4390,7 +4390,7 @@
     } else if (window.pywebview && window.pywebview.api) {
       window.dispatchEvent(new Event("pywebviewready"));
     } else {
-      setStatus("Waiting for Meridian bridge...");
+      setStatus("Waiting for the app's bridge...");
     }
   });
 })();

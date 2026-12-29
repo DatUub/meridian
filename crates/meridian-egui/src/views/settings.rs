@@ -348,7 +348,7 @@ impl MeridianApp {
                 ("mcp_flights", "Allow MCP assistants to start runs"),
             ] {
                 let mut on = draft[key] == true;
-                if ui.checkbox(&mut on, label).changed() {
+                if widgets::checkbox(ui, p, &mut on, RichText::new(label)).changed() {
                     draft[key] = json!(on);
                 }
             }

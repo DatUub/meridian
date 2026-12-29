@@ -68,7 +68,7 @@ impl Known {
     fn inactive(&self, slug: &str, newest: Option<SystemTime>) -> Option<&'static str> {
         let slug = slug.to_lowercase();
         if self.queued.contains(&slug) { return None; }
-        if !self.usable.contains(&slug) { return Some("The build is no longer in Meridian or cannot run."); }
+        if !self.usable.contains(&slug) { return Some("The build is no longer in Macabre Bench Tool or cannot run."); }
         let age = newest.and_then(|time| SystemTime::now().duration_since(time).ok()).unwrap_or_default();
         (age > Duration::from_secs(OLD_AFTER_DAYS * 24 * 3600)).then_some("Not changed for 30 days.")
     }
@@ -233,7 +233,7 @@ impl Drop for Busy {
 pub(crate) fn hold(state: &AppState) -> Result<(Busy, Option<Arc<RunLock>>), String> {
     let busy = {
         let pid = state.job_pid.lock().ok().and_then(|pid| *pid);
-        let mut active = state.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
+        let mut active = state.build_active.lock().map_err(|_| "The run state is broken. Restart Macabre Bench Tool.".to_string())?;
         may_start(pid, *active)?;
         *active = true;
         Busy(state.build_active.clone())

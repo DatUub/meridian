@@ -13,21 +13,21 @@ if ($env:DORA_BUILD_REF) { $chosen[0].Version = $env:DORA_BUILD_REF }
 const ANSWER: &str = r#"function Read-Line([string]$p) {
     if ($p -match '(Continue|Use it) anyway\?') { return 'y' }
     if ($p -match 'Press Enter to use .+, or type another folder') { return '' }
-    throw "Setup asked something Meridian can't answer: $p Fix the cause above and build again."
+    throw "Setup asked something Macabre Bench Tool can't answer: $p Fix the cause above and build again."
 }"#;
 
 struct Script(String);
 
 impl Script {
     fn find(&self, mark: &str) -> Result<usize, String> {
-        self.0.find(mark).ok_or_else(|| format!("This kit's setup.ps1 has no \"{mark}\", so Meridian can't build with it."))
+        self.0.find(mark).ok_or_else(|| format!("This kit's setup.ps1 has no \"{mark}\", so Macabre Bench Tool can't build with it."))
     }
 
     /// Replaces everything from `first` up to `next`.
     fn replace_section(&mut self, first: &str, next: &str, text: &str) -> Result<(), String> {
         let start = self.find(first)?;
         let length = self.0[start..].find(next).ok_or_else(|| {
-            format!("This kit's setup.ps1 has nothing after \"{first}\" that Meridian knows, so Meridian can't build with it.")
+            format!("This kit's setup.ps1 has nothing after \"{first}\" that the app knows, so Macabre Bench Tool can't build with it.")
         })?;
         self.0.replace_range(start..start + length, text);
         Ok(())
@@ -55,7 +55,7 @@ pub fn unattended(setup: &str, mod_hook: bool) -> Result<String, String> {
     // Meridian merges the new line into the kit's queue itself.
     let queue = "Set-Content (Join-Path $Kit 'queue.txt')";
     if !script.has_once(queue) {
-        return Err("This kit's setup.ps1 does not write queue.txt in one place, so Meridian can't build with it.".into());
+        return Err("This kit's setup.ps1 does not write queue.txt in one place, so Macabre Bench Tool can't build with it.".into());
     }
     script.0 = script.0.replace(queue, "Set-Content -LiteralPath $env:DORA_BUILD_QUEUE");
     // The closing advice is for people who run Setup themselves.

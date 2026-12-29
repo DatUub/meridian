@@ -145,7 +145,7 @@ impl MeridianApp {
                 widgets::muted(
                     ui,
                     &p,
-                    "meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it next to Meridian.",
+                    "meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it next to Meridian.exe.",
                     11.5,
                 );
             }
@@ -189,7 +189,7 @@ impl MeridianApp {
                         widgets::muted(
                             ui,
                             p,
-                            "Read-only views computed directly from Meridian's local state. No terminal or subprocess is started.",
+                            "Read-only views computed directly from the app's local state. No terminal or subprocess is started.",
                             12.0,
                         );
                     });
@@ -220,7 +220,7 @@ impl MeridianApp {
                         TextEdit::singleline(&mut state.run_id)
                             .font(egui::TextStyle::Monospace)
                             .desired_width(300.0)
-                            .hint_text("Optional for Status / Parity"),
+                            .hint_text(widgets::hint(&p, "Optional for Status / Parity")),
                     );
                     if response.changed() {
                         state.copied = false;
@@ -301,7 +301,7 @@ impl MeridianApp {
                         ui,
                         p,
                         "No action run yet",
-                        "Choose Info, Builds, Queue, Tracks, Runs, Status or Parity above to inspect Meridian's state as JSON.",
+                        "Choose Info, Builds, Queue, Tracks, Runs, Status or Parity above to inspect the app's state as JSON.",
                     );
                 });
             }
@@ -351,7 +351,7 @@ impl MeridianApp {
                         ui,
                         p,
                         if windows {
-                            "First go to Meridian's folder in PowerShell. Then use the commands below."
+                            "First go to the app's folder in PowerShell. Then use the commands below."
                         } else {
                             "The program path above can be used directly."
                         },
@@ -362,14 +362,14 @@ impl MeridianApp {
                         ui,
                         p,
                         &format!(
-                            "meridian-cli{suffix} is not in Meridian's folder. It comes with the release ZIP."
+                            "meridian-cli{suffix} is not in the app's folder. It comes with the release ZIP."
                         ),
                         Tone::Amber,
                     );
                 }
                 ui.add_space(8.0);
                 let commands: [(&str, &str); 11] = [
-                    ("info", "The active kit and track, the active run, and how much is in Meridian"),
+                    ("info", "The active kit and track, the active run, and how much is in the app"),
                     ("builds", "All builds with their slugs"),
                     ("queue", "The builds in the queue, with kit and status"),
                     ("tracks", "Tracks and routes for Freecam"),
@@ -628,7 +628,7 @@ fn status_output(snapshot: &Value, freecam_state: &Value, id: &str) -> Value {
             },
         });
     }
-    cli_error("unknown_run", "Meridian has no such run.")
+    cli_error("unknown_run", "Macabre Bench Tool has no such run.")
 }
 
 fn parity_output(snapshot: &Value, freecam_state: &Value, id: &str) -> Value {
@@ -662,7 +662,7 @@ fn parity_output(snapshot: &Value, freecam_state: &Value, id: &str) -> Value {
         }
         return cli_error("no_report", "The run left no gate receipt.");
     }
-    cli_error("unknown_run", "Meridian has no such run.")
+    cli_error("unknown_run", "Macabre Bench Tool has no such run.")
 }
 
 fn cli_action_output(action: CliAction, snapshot: &Value, freecam_state: &Value, run_id: &str) -> Value {

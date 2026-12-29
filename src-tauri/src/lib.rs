@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 mod audit;
 mod build_files;
 mod build_repairs;
+mod build_updates;
 mod cache_clean;
 mod cli;
 mod console;
@@ -45,6 +46,8 @@ mod pc_info;
 mod preflight;
 mod quality;
 mod receipt;
+mod results_csv;
+mod results_import;
 mod routes;
 mod run_record;
 mod runner;
@@ -211,6 +214,9 @@ fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
     file_to_data_url(&theme_dir.join(candidate)).unwrap_or_default()
 }
 
+/// The theme of a new installation, and of settings that name a theme that is gone.
+const DEFAULT_THEME: &str = "crimson-macabre";
+
 fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
     match id {
         "nova-blue" => Some(vec![
@@ -231,9 +237,45 @@ fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
     }
 }
 
-/// The light themes. `"mode": "light"` turns on the light rules in styles.css; any theme file can use it.
-fn light_theme_seeds() -> [(&'static str, Value); 2] {
+/// The themes that older folders get too: the app's own one, and the light ones. `"mode": "light"` turns on the light
+/// rules in styles.css and `"style": "macabre"` the artwork in the native window; any theme file can use them.
+fn added_theme_seeds() -> [(&'static str, Value); 3] {
     [
+        ("crimson-macabre.json", json!({
+            "id": DEFAULT_THEME,
+            "name": "Crimson Macabre",
+            "author": "ScikuVRC",
+            "style": "macabre",
+            "vars": {
+                "--bg-base": "#151311",
+                "--bg-panel": "#241f1b",
+                "--bg-sidebar": "#1b1815",
+                "--bg-field": "#1a1614",
+                "--border-subtle": "#584735",
+                "--text": "#f5e8d2",
+                "--muted": "#c9bba7",
+                "--dim": "#a09282",
+                "--accent": "#d8b784",
+                "--accent-soft": "rgba(216, 183, 132, 0.16)",
+                "--accent-bright": "#ecd3a6",
+                "--accent-2": "#c2685a",
+                "--accent-3": "#dcb0bd",
+                "--glow-1": "rgba(134, 55, 46, 0.22)",
+                "--glow-2": "rgba(216, 183, 132, 0.08)",
+                "--cta-gradient": "linear-gradient(135deg, #86372e, #6f2a23)",
+                "--cta-solid": "#86372e",
+                "--cta-hover": "#a2493d",
+                "--cta-pressed": "#6f2a23",
+                "--cta-text": "#fff2df",
+                "--green": "#bcccb0",
+                "--amber": "#eac18a",
+                "--red": "#ffb3a8",
+                "--info": "#adbbd6",
+                "--violet": "#dcb0bd",
+                "--frames-a": "#e08675",
+                "--frames-b": "#adbbd6"
+            }
+        })),
         ("orchid.json", json!({
             "id": "orchid",
             "name": "Orchid",
@@ -289,8 +331,8 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
     let has_json = fs::read_dir(dir).map_err(|e| e.to_string())?
         .flatten()
         .any(|entry| entry.path().extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("json")).unwrap_or(false));
-    // Folders from before the light themes get them too. A file that is there stays as it is.
-    for (filename, theme) in light_theme_seeds() {
+    // Folders from before these themes get them too. A file that is there stays as it is.
+    for (filename, theme) in added_theme_seeds() {
         let path = dir.join(filename);
         if !path.exists() { write_theme(&path, &theme)?; }
     }
@@ -407,7 +449,7 @@ fn load_themes_from(dir: PathBuf) -> Vec<Value> {
         }
     }
     let order = |id: &str| -> usize {
-        match id { "nova-blue" => 0, "blue-pink" => 1, "orchid" => 2, "seafoam" => 3, _ => 4 }
+        [DEFAULT_THEME, "nova-blue", "blue-pink", "orchid", "seafoam"].iter().position(|known| *known == id).unwrap_or(5)
     };
     themes.sort_by(|a, b| {
         let ai = a.get("id").and_then(|v| v.as_str()).unwrap_or("");
@@ -430,7 +472,7 @@ fn resolve_theme_id(value: &str, themes: &[Value]) -> String {
             return theme.get("id").and_then(|v| v.as_str()).unwrap_or(needle).to_string();
         }
     }
-    themes.first().and_then(|t| t.get("id")).and_then(|v| v.as_str()).unwrap_or("nova-blue").to_string()
+    themes.first().and_then(|t| t.get("id")).and_then(|v| v.as_str()).unwrap_or(DEFAULT_THEME).to_string()
 }
 
 fn current_theme_id(state: &Value, themes: &[Value]) -> String {
@@ -837,7 +879,7 @@ fn read_state_from(path: &Path) -> Value {
         // The next save replaces this file, so keep what was in it.
         let copy = path.with_extension("json.broken");
         let kept = fs::write(&copy, &text).map_or(String::new(), |()| format!(" What was in the file is kept in {}.", display_path(&copy)));
-        lost = Some(format!("Meridian could not use its saved settings in {}, so it started with empty ones.{kept}", display_path(path)));
+        lost = Some(format!("Macabre Bench Tool could not use its saved settings in {}, so it started with empty ones.{kept}", display_path(path)));
     }
     let mut state = json!({
         "active": 0,
@@ -859,7 +901,7 @@ fn read_state_from(path: &Path) -> Value {
             "local_builds": [],
             "build_registry": {}
         }],
-        "theme": "nova-blue",
+        "theme": DEFAULT_THEME,
         QUEUE_ON_FREECAM: true
     });
     if let Some(message) = load_error { state[LOAD_ERROR] = json!(message); }
@@ -871,9 +913,9 @@ fn read_state_from(path: &Path) -> Value {
 fn settings_blocked_message(path: &Path, err: &std::io::Error) -> String {
     let folder = path.parent().unwrap_or(path);
     if err.kind() == std::io::ErrorKind::PermissionDenied {
-        format!("STOP: cannot write to {} (needed for Meridian's saved settings): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
+        format!("STOP: cannot write to {} (needed for the saved settings of the app): {}. Your saved settings were not changed. Click Fix Permissions (Admin), then try again.", display_path(folder), err)
     } else {
-        format!("Meridian could not use its saved settings in {}: {}. They were not changed.", display_path(path), err)
+        format!("Macabre Bench Tool could not use its saved settings in {}: {}. They were not changed.", display_path(path), err)
     }
 }
 
@@ -1015,7 +1057,7 @@ const RUN_GUARD_INTERVAL: Duration = Duration::from_secs(15);
 const RUN_GUARD_MAX_HOURS: u64 = 72;
 const BLOCKED_BUILD_REPO: &str = "https://github.com/imtaneax/victory-rtx3050-4gb";
 const BLOCKED_BUILD_ID: &str = "victory-rtx3050-4gb";
-const BLOCKED_BUILD_REASON: &str = "Meridian does not run VIctory-RTX3050-4gb. Its shader preparation never ends: in one test it wrote 1.6 TB in 23 minutes, until the drive was full. Meridian will allow it again when its author has fixed that.";
+const BLOCKED_BUILD_REASON: &str = "Macabre Bench Tool does not run VIctory-RTX3050-4gb. Its shader preparation never ends: in one test it wrote 1.6 TB in 23 minutes, until the drive was full. It will be allowed again when its author has fixed that.";
 /// One spelling for the addresses of a repository, to compare them.
 fn repo_key(address: &str) -> String {
     let key = address.trim().trim_end_matches('/').to_ascii_lowercase();
@@ -1343,7 +1385,7 @@ fn nearly_full_drive(roots: &[PathBuf], min_free_gb: f64) -> Option<String> {
     roots.iter().find_map(|root| {
         let free = free_disk_bytes(root)? as f64 / GB;
         (free < min_free_gb).then(|| format!(
-            "Run stopped: only {free:.1} GB is free on the drive with {}. Meridian keeps at least {min_free_gb:.0} GB free.",
+            "Run stopped: only {free:.1} GB is free on the drive with {}. Macabre Bench Tool keeps at least {min_free_gb:.0} GB free.",
             display_path(root)
         ))
     })
@@ -1363,7 +1405,7 @@ fn check_disk_guard(roots: &[PathBuf], baseline: u64, growth_limit_gb: f64, min_
 
 /// PowerShell that ends the programs in `roots` that started in the last `seconds`. Programs that were already
 /// open stay open, and so does Meridian. A program started through a short folder name reports that name, so
-/// `GetFullPath` expands it.
+/// `GetFullPath` expands it. The path is read once: that of a program which ends meanwhile is empty the next time.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
     let folders: Vec<String> = roots.iter()
@@ -1371,8 +1413,8 @@ fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
         .collect();
     format!(
         "$since = (Get-Date).AddSeconds(-{seconds}); $folders = @({}); \
-         Get-Process | Where-Object {{ $_.Id -ne {} -and $_.Path -and $_.StartTime -ge $since }} | \
-         Where-Object {{ $file = [IO.Path]::GetFullPath($_.Path); @($folders | Where-Object {{ $file.StartsWith($_, 'OrdinalIgnoreCase') }}).Count }} | \
+         Get-Process | Where-Object {{ $path = $_.Path; $_.Id -ne {} -and $path -and $_.StartTime -ge $since -and \
+         ($file = [IO.Path]::GetFullPath($path)) -and @($folders | Where-Object {{ $file.StartsWith($_, 'OrdinalIgnoreCase') }}).Count }} | \
          Stop-Process -Force -ErrorAction SilentlyContinue",
         folders.join(", "),
         std::process::id()
@@ -1382,7 +1424,7 @@ fn stop_programs_script(roots: &[PathBuf], seconds: u64) -> String {
 /// Ends what is left of a run: tells the kit to stop, then closes the programs the run started.
 async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Duration) {
     if !stop_root.as_os_str().is_empty() {
-        let _ = fs::write(stop_root.join("STOP"), "Run stopped by Meridian disk guard\n");
+        let _ = fs::write(stop_root.join("STOP"), "Run stopped by the Macabre disk guard\n");
     }
     #[cfg(windows)]
     {
@@ -1889,7 +1931,7 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
 fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     if let Some(path) = paths.iter().find(|path| !may_repair_permissions(path)) {
         return Err(format!(
-            "Meridian does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
+            "Macabre Bench Tool does not change permissions on {}, because that would also change files that are not part of a kit. Choose another folder in Settings.",
             display_path(path)
         ));
     }
@@ -2050,7 +2092,7 @@ fn repair_permissions(paths: Option<Vec<String>>) -> Value {
     let scope = permission_repair_scope(active_project(&read_state()));
     if let Some(outside) = existing.iter().find(|path| !inside_scope(path, &scope)) {
         return json!({"ok": false, "message": format!(
-            "Meridian repairs permissions only in the kit and work folders of this project. {} is not one of them, so nothing was changed.",
+            "Macabre Bench Tool repairs permissions only in the kit and work folders of this project. {} is not one of them, so nothing was changed.",
             display_path(outside))});
     }
     if let Err(message) = run_elevated_permission_reset(&existing) {
@@ -2104,7 +2146,7 @@ fn ask_windows_script(script: &str) -> String {
 async fn allow_without_admin() -> Value {
     #[cfg(not(windows))]
     {
-        return json!({"ok": true, "message": "On Linux, Meridian already records frame times without administrator rights."});
+        return json!({"ok": true, "message": "On Linux, Macabre Bench Tool already records frame times without administrator rights."});
     }
     #[cfg(windows)]
     tokio::task::spawn_blocking(|| {
@@ -2115,8 +2157,8 @@ async fn allow_without_admin() -> Value {
         let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
-            Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Meridian can run benchmarks without administrator rights."),
-            Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Meridian still asks for administrator rights."),
+            Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Macabre Bench Tool can run benchmarks without administrator rights."),
+            Ok(Some(10)) => (true, "Your account already has this right. Sign out of Windows and back in if Macabre Bench Tool still asks for administrator rights."),
             Ok(Some(PROMPT_CANCELLED)) => (false, "The Windows prompt was not accepted, so nothing was changed."),
             _ => (false, "Windows could not add your account to the \"Performance Log Users\" group. Nothing was changed."),
         };
@@ -3517,7 +3559,7 @@ fn results_data(project: &Value) -> Value {
         };
         let run_id = result_run_id(&p);
         let Some(mut data) = parsed else {
-            if seen_runs.insert(run_id.clone()) { runs.push(unavailable_run_entry(&run_id, &p)); }
+            if seen_runs.insert(run_id.clone()) { runs.push(results_import::marked(&p, unavailable_run_entry(&run_id, &p))); }
             continue;
         };
         if !data.screen.is_null() {
@@ -3561,8 +3603,10 @@ fn results_data(project: &Value) -> Value {
             entry["heap_retry_used"] = json!(retry.heap_retry_used.unwrap_or(false));
             entry["applied_nvidia_heap_mb"] = json!(retry.applied_nvidia_heap_mb);
             entry["initial_exit_code"] = json!(retry.initial_exit_code);
-            runs.push(entry);
+            runs.push(results_import::marked(&p, entry));
         }
+        // The last result and its verdict are those of this PC.
+        if results_import::is_imported_zip(&p) { continue; }
         history.push(row);
         latest_retry = retry;
         latest_label = label.clone();
@@ -3783,7 +3827,7 @@ fn full_state(project: &Value, state: &Value, live: Value, status: &str) -> Valu
     let themes = load_themes();
     json!({
         "project": {
-            "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Meridian"),
+            "name": project.get("name").and_then(|v| v.as_str()).unwrap_or("Macabre Bench Tool"),
             "root": project.get("root").and_then(|v| v.as_str()).unwrap_or(""),
             "mode": project.get("mode").and_then(|v| v.as_str()).unwrap_or(""),
             "testKit": test_kit,
@@ -3825,7 +3869,7 @@ fn presentmon_problem(_project: &Value) -> Option<String> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 fn presentmon_file_problem(file: &Path) -> Option<String> {
-    let fix = "Antivirus software may have removed it. Unzip the Meridian download again to a new folder, then restart Meridian.";
+    let fix = "Antivirus software may have removed it. Unzip the download again to a new folder, then restart Macabre Bench Tool.";
     if !file.is_file() {
         return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
     }
@@ -3850,7 +3894,7 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
 }
 
 /// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
-pub(crate) const NO_CAPTURE_RIGHT: &str = "Meridian cannot record frame times without administrator rights. Close Meridian, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
+pub(crate) const NO_CAPTURE_RIGHT: &str = "Macabre Bench Tool cannot record frame times without administrator rights. Close it, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
 
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
 #[cfg(windows)]
@@ -3886,10 +3930,10 @@ fn live_elsewhere(run: &Value) -> Value {
         "state": match run["phase"].as_str() { Some("warmup") => "WARM-UP", _ if run["kind"] == "freecam" => "FREECAM", _ => "RUNNING" },
         "running": true,
         "elapsed": run["started_unix"].as_u64().map_or(0, |start| run_record::unix_now().saturating_sub(start)) as f64,
-        "scene": run["scene"].as_str().unwrap_or("-"), "retry": run["retry"].as_str().unwrap_or(""),
+        "scene": run["scene"].as_str().unwrap_or("-"), "retry": run["retry"].as_str().unwrap_or(""), "progress": run["progress"],
         "frametime": run["frametime"].as_str().unwrap_or("-"), "draws": run["draws"].as_str().unwrap_or("-"),
         "fps": run["live_fps"].as_f64().map_or("-".to_string(), |fps| format!("{:.1}", fps)), "vram": run["vram"].as_str().unwrap_or("-"),
-        "label": console.map_or("Another Meridian window".to_string(), |console| format!("{} {}", what, console.label())),
+        "label": console.map_or("Another Macabre window".to_string(), |console| format!("{} {}", what, console.label())),
     })
 }
 
@@ -4022,7 +4066,7 @@ fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
         for (key, value) in obj {
             match key.as_str() {
                 "theme" => {
-                    let val = value.as_str().unwrap_or("nova-blue");
+                    let val = value.as_str().unwrap_or(DEFAULT_THEME);
                     let themes = load_themes();
                     theme_update = Some(resolve_theme_id(val, &themes));
                 }
@@ -4362,7 +4406,7 @@ fn import_local_build(path: String) -> Result<Value, String> {
     let digest = sha256_file(&exe);
     // A file that cannot be read has no hash: the name of its build ended with "-", with nothing to tell it by.
     if digest.is_empty() {
-        return Ok(json!({"ok": false, "message": format!("Meridian could not read {}, so it was not added.", display_path(&exe))}));
+        return Ok(json!({"ok": false, "message": format!("Macabre Bench Tool could not read {}, so it was not added.", display_path(&exe))}));
     }
     let slug = format!("{}-{}", slug_base.trim_matches('-'), &digest[..digest.len().min(6)]);
     let _change = changing_state();
@@ -4867,7 +4911,7 @@ fn mark_interrupted(state: &mut Value) -> bool {
         let Some(queue) = project.get_mut("run_queue").and_then(Value::as_array_mut) else { continue; };
         for row in queue.iter_mut().filter(|row| matches!(row["status"].as_str(), Some("running" | "building"))) {
             row["status"] = json!("error");
-            row["last_result"] = json!("Meridian was ended before this was done.");
+            row["last_result"] = json!("Macabre Bench Tool was ended before this was done.");
             changed = true;
         }
     }
@@ -5251,15 +5295,15 @@ fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: 
         return "Linux source builds require Python 3, Git and Cargo.".to_string();
     }
     if root.as_os_str().is_empty() {
-        return "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe".to_string();
+        return "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe".to_string();
     }
     let mut message = format!("Activity Kit setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
         message.push_str(&format!(". {}", write_errors.join(". ")));
     } else if assets_root.is_none() {
-        message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the Meridian log");
+        message.push_str(". The bundled kit assets were not found, so the kit could not be restored. Check the [assets] lines in the app's log");
     } else if !root.is_dir() {
-        message.push_str(". The folder does not exist and is not under the Meridian kits folder, so it was not recreated");
+        message.push_str(". The folder does not exist and is not under the app's kits folder, so it was not recreated");
     } else if !assets_root.map(|a| a.join(KIT_DIR).join("scripts").join("setup.ps1").is_file()).unwrap_or(false) {
         message.push_str(". The bundled kit has no scripts\\setup.ps1 to restore it from");
     }
@@ -5489,7 +5533,7 @@ fn blocked_stop_message(blocked: &[BlockedFolder]) -> String {
         listed.join("; ")
     );
     if blocked.iter().any(|blocked| blocked.permission_denied) {
-        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: Meridian runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run Meridian itself as administrator.");
+        text.push_str(" For the Access is denied folders, you can click Fix Permissions (Admin) in the yellow banner or on the failed run row: the app runs an elevated permission reset (takeown and icacls) and Windows shows the UAC prompt for it. You do not need to run the app itself as administrator.");
     }
     text
 }
@@ -5818,7 +5862,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let mut command = {
         let runner = root.join("Start-Bench.ps1");
         if !runner.is_file() {
-            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole Meridian release and keep the activity-kit folder next to the Meridian exe.".to_string());
+            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe.".to_string());
         }
         eprintln!(
             "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
@@ -6301,7 +6345,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
                     stopped = true;
                     if let Ok(mut abort) = ctx.abort_flag.lock() { *abort = true; }
                     if let Ok(mut queue) = ctx.queue_running.lock() { *queue = false; }
-                    sink.send("run:log", json!({"stream":"stderr","line":"Stopped from another Meridian window or program."}));
+                    sink.send("run:log", json!({"stream":"stderr","line":"Stopped from another window or program of the app."}));
                     if let Ok(pid) = child_pid.parse() { kill_tree(pid).await; }
                 }
             }
@@ -6344,7 +6388,7 @@ async fn monitor_child(ctx: &RunContext, child: &mut tokio::process::Child, prep
     let reset_paths = prepared.reset_paths.clone();
     let _ = tokio::task::spawn_blocking(move || reset_kit_permissions(&reset_paths)).await;
     if !join_readers(tasks, READERS_GRACE).await {
-        sink.send("run:log", json!({"stream":"stderr","line": "A program that the kit started is still open and holds the kit's output. Meridian reads no more of it."}));
+        sink.send("run:log", json!({"stream":"stderr","line": "A program that the kit started is still open and holds the kit's output. Macabre Bench Tool reads no more of it."}));
     }
     let mut earlier_zips = zip_marker.lock().map(|g| g.clone()).unwrap_or_default();
     let zip = earlier_zips.pop();
@@ -6982,7 +7026,7 @@ fn spawn_unless_aborted(abort_flag: &Mutex<bool>, place: &Mutex<Option<u32>>, co
 /// Spawns a kit run while holding `build_active` through the check, spawn and pid store. `CANCELLED` after an Abort:
 /// getting a run ready takes seconds, and an Abort on the way finds no program that it could end.
 fn spawn_run_under_lock(abort_flag: &Mutex<bool>, build_active: &Arc<Mutex<bool>>, job_pid: &Arc<Mutex<Option<u32>>>, command: &mut tokio::process::Command) -> Result<tokio::process::Child, String> {
-    let active = build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
+    let active = build_active.lock().map_err(|_| "The run state is broken. Restart Macabre Bench Tool.".to_string())?;
     let running = job_pid.lock().ok().and_then(|pid| *pid);
     may_start(running, *active).map_err(|message| message.to_string())?;
     spawn_unless_aborted(abort_flag, job_pid, command).map_err(|err| format!("Failed to start run: {}", err))?
@@ -7559,7 +7603,7 @@ async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child:
     let status = child.wait().await;
     let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
     if !join_readers(tasks, READERS_GRACE).await {
-        app.send("run:log", json!({"stream":"stderr","line": "A program that the build started is still open and holds its output. Meridian reads no more of it."}));
+        app.send("run:log", json!({"stream":"stderr","line": "A program that the build started is still open and holds its output. Macabre Bench Tool reads no more of it."}));
     }
     let text = log.lock().ok().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default();
     (code, text)
@@ -8203,7 +8247,7 @@ mod tests {
 
     #[test]
     fn startup_window_color_matches_active_light_theme() {
-        let themes: Vec<Value> = light_theme_seeds().into_iter().map(|(_, v)| v).collect();
+        let themes: Vec<Value> = added_theme_seeds().into_iter().map(|(_, v)| v).collect();
         let orchid = json!({"theme": "orchid", "projects": [{"theme": "orchid"}]});
         let seafoam = json!({"theme": "seafoam", "projects": [{"theme": "seafoam"}]});
         assert_eq!(startup_window_color(&orchid, &themes), Some(tauri::window::Color(0xDD, 0xD6, 0xE0, 255)));
@@ -8228,19 +8272,19 @@ mod tests {
             names
         };
         seed_theme_files(&dir).unwrap();
-        assert_eq!(files(&dir), ["blue-pink.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
+        assert_eq!(files(&dir), ["blue-pink.json", "crimson-macabre.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
 
         // A folder from an older version, with one light theme the user changed.
-        for name in ["blue-pink.json", "orchid.json"] { fs::remove_file(dir.join(name)).unwrap(); }
+        for name in ["blue-pink.json", "crimson-macabre.json", "orchid.json"] { fs::remove_file(dir.join(name)).unwrap(); }
         fs::write(dir.join("seafoam.json"), "mine").unwrap();
         seed_theme_files(&dir).unwrap();
-        assert_eq!(files(&dir), ["nova-blue.json", "orchid.json", "seafoam.json"]);
+        assert_eq!(files(&dir), ["crimson-macabre.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
         assert_eq!(fs::read_to_string(dir.join("seafoam.json")).unwrap(), "mine");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn old_theme_folders_show_four_themes_with_their_new_names() {
+    fn old_theme_folders_show_the_themes_with_their_new_names() {
         let dir = std::env::temp_dir().join(format!("meridian-theme-names-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -8249,10 +8293,11 @@ mod tests {
         }
         let themes = load_themes_from(dir.clone());
         let names: Vec<&str> = themes.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(names, ["Dora", "Luna", "Orchid", "Seafoam", "Mine"]);
+        assert_eq!(names, ["Crimson Macabre", "Dora", "Luna", "Orchid", "Seafoam", "Mine"]);
+        assert_eq!(resolve_theme_id("Crimson Macabre", &themes), DEFAULT_THEME, "the name that Luna saved");
         assert_eq!(resolve_theme_id("Blue Pink", &themes), "blue-pink");
         assert_eq!(resolve_theme_id("Luna", &themes), "blue-pink");
-        assert_eq!(resolve_theme_id("amber-vibe", &themes), "nova-blue");
+        assert_eq!(resolve_theme_id("amber-vibe", &themes), DEFAULT_THEME);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8441,7 +8486,7 @@ mod tests {
         let read_line = &ported[at..at + ported[at..].find("\n}").unwrap()];
         assert!(read_line.contains("if ($p -match 'Press Enter to use .+, or type another folder') { return '' }"), "{}", read_line);
         assert!(read_line.contains("(Continue|Use it) anyway"), "a work folder with a space is the user's choice: {}", read_line);
-        assert!(read_line.contains("throw \"Setup asked something Meridian can't answer: $p"));
+        assert!(read_line.contains("throw \"Setup asked something Macabre Bench Tool can't answer: $p"));
     }
 
     #[test]
@@ -8632,7 +8677,7 @@ mod tests {
         assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
 
         let message = setup_missing_message(Path::new(""), None, &[]);
-        assert!(message.contains("activity-kit folder next to the Meridian exe"));
+        assert!(message.contains("activity-kit folder next to Meridian.exe"));
     }
 
     #[test]
@@ -9098,8 +9143,8 @@ mod tests {
     fn an_old_stop_file_does_not_end_the_next_run() {
         let tmp = TestDir::new("old-stop");
         assert_eq!(clear_old_stop(tmp.path()), Ok(None));
-        fs::write(tmp.path().join("STOP"), "Run stopped by Meridian disk guard\n").unwrap();
-        assert!(clear_old_stop(tmp.path()).unwrap().unwrap().contains("(Run stopped by Meridian disk guard)"));
+        fs::write(tmp.path().join("STOP"), "Run stopped by the Macabre disk guard\n").unwrap();
+        assert!(clear_old_stop(tmp.path()).unwrap().unwrap().contains("(Run stopped by the Macabre disk guard)"));
         assert!(!tmp.path().join("STOP").exists());
         fs::create_dir(tmp.path().join("STOP")).unwrap();
         assert!(clear_old_stop(tmp.path()).unwrap_err().starts_with("STOP: cannot write to "));
@@ -10038,9 +10083,10 @@ mod tests {
     #[test]
     fn a_run_elsewhere_says_what_it_is() {
         let label = |kind: &str, console: Value| live_elsewhere(&json!({"kind": kind, "console": console}))["label"].clone();
+        assert_eq!((&live_elsewhere(&json!({"progress": 0.5}))["progress"], &live_elsewhere(&json!({}))["progress"]), (&json!(0.5), &Value::Null));
         assert_eq!(label("kit", json!("series-x")), "Activity Kit Series X");
         assert_eq!(label("freecam", json!("series-s")), "Freecam Series S");
-        assert_eq!(label("kit", Value::Null), "Another Meridian window");
+        assert_eq!(label("kit", Value::Null), "Another Macabre window");
     }
 
     #[test]
@@ -10656,6 +10702,7 @@ mod tests {
             let done = Command::new("powershell").args(["-NoProfile", "-Command", &stop_programs_script(&roots, seconds)]).output().unwrap();
             assert!(done.stderr.is_empty(), "{}", String::from_utf8_lossy(&done.stderr));
         };
+        assert_eq!(stop_programs_script(&[], 0).matches("$_.Path").count(), 1);
         std::thread::sleep(Duration::from_millis(1500));
         run(0);
         assert!(children[0].try_wait().unwrap().is_none(), "a program from before the run must stay open");

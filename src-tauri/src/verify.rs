@@ -13,8 +13,8 @@ use crate::quality;
 
 pub(crate) const SUMS: &str = "SHA256SUMS";
 /// A flight's ZIP has some hundred files and its largest is some ten MB. More than this is something else.
-const MOST_FILES: usize = 5000;
-const MOST_BYTES: u64 = 1 << 30;
+pub(crate) const MOST_FILES: usize = 5000;
+pub(crate) const MOST_BYTES: u64 = 1 << 30;
 
 pub(crate) fn sha256(body: &[u8]) -> String { format!("{:x}", Sha256::digest(body)) }
 
@@ -22,27 +22,29 @@ pub(crate) fn sha256(body: &[u8]) -> String { format!("{:x}", Sha256::digest(bod
 pub(crate) fn sums(files: &[(String, String)]) -> String { files.iter().map(|(name, hash)| format!("{hash}  {name}\n")).collect() }
 
 /// What each check found in the ZIP at `path`: `{"schema": 1, "overall", "checks": [{"check", "status", "detail"}]}`.
-pub(crate) fn zip(path: &Path) -> Result<Value, String> {
-    let files = read(path)?;
+pub(crate) fn zip(path: &Path) -> Result<Value, String> { Ok(check(&read(path)?)) }
+
+/// `zip` for files that were read already.
+pub(crate) fn check(files: &Files) -> Value {
     // Read once for the checks that use them. Two checks each made the zones from all frames of the flight, and
     // two each parsed freecam.json. Both come from the files alone, so each check has what it had.
-    let (flight, zones) = (parsed(&files, "freecam.json"), measured_zones(&files));
+    let (flight, zones) = (parsed(files, "freecam.json"), measured_zones(files));
     let checks = [
-        ("Files", packed(&files)),
+        ("Files", packed(files)),
         ("Numbers", numbers(&flight, &zones)),
         ("Extra frames", extra_frames(&zones)),
-        ("Fidelity", fidelity(&flight, &files)),
+        ("Fidelity", fidelity(&flight, files)),
     ];
     let has = |status: &str| checks.iter().any(|(_, (found, _))| *found == status);
     let overall = if has("FAIL") { "FAIL" } else if has("HOLD") { "HOLD" } else { "PASS" };
-    Ok(json!({"schema": 1, "overall": overall,
-        "checks": checks.iter().map(|(name, (status, detail))| json!({"check": name, "status": status, "detail": detail})).collect::<Vec<_>>()}))
+    json!({"schema": 1, "overall": overall,
+        "checks": checks.iter().map(|(name, (status, detail))| json!({"check": name, "status": status, "detail": detail})).collect::<Vec<_>>()})
 }
 
-type Files = BTreeMap<String, Vec<u8>>;
+pub(crate) type Files = BTreeMap<String, Vec<u8>>;
 type Found = (&'static str, String);
 
-fn read(path: &Path) -> Result<Files, String> {
+pub(crate) fn read(path: &Path) -> Result<Files, String> {
     let failed = |err: &dyn std::fmt::Display| format!("Could not read the ZIP: {err}");
     let mut archive = zip::ZipArchive::new(File::open(path).map_err(|err| failed(&err))?).map_err(|err| failed(&err))?;
     if archive.len() > MOST_FILES { return Err(format!("This is no results ZIP: it has {} files.", archive.len())); }
@@ -61,10 +63,10 @@ fn read(path: &Path) -> Result<Files, String> {
 
 fn text(files: &Files, name: &str) -> String { files.get(name).map(|raw| String::from_utf8_lossy(raw).into_owned()).unwrap_or_default() }
 
-fn parsed(files: &Files, name: &str) -> Value { serde_json::from_str(text(files, name).trim_start_matches('\u{feff}')).unwrap_or(Value::Null) }
+pub(crate) fn parsed(files: &Files, name: &str) -> Value { serde_json::from_str(text(files, name).trim_start_matches('\u{feff}')).unwrap_or(Value::Null) }
 
 fn packed(files: &Files) -> Found {
-    if !files.contains_key(SUMS) { return ("HOLD", format!("There is no {SUMS}. The ZIP is from an older Meridian.")); }
+    if !files.contains_key(SUMS) { return ("HOLD", format!("There is no {SUMS}. The ZIP is from an older version of the app.")); }
     let list = text(files, SUMS);
     let wanted: BTreeMap<&str, &str> = list.lines().filter_map(|line| line.split_once("  ")).map(|(hash, name)| (name, hash)).collect();
     let mut wrong: Vec<String> = wanted.iter().filter_map(|(name, hash)| match files.get(*name) {
@@ -127,7 +129,7 @@ fn extra_frames(zones: &[quality::Zone]) -> Found {
 fn fidelity(flight: &Value, files: &Files) -> Found {
     let (made, said) = (crate::fidelity::of(flight), &parsed(files, "fair.json")["fidelity"]);
     if made.is_null() { return ("HOLD", "The flight did not finish or was not checked.".to_string()); }
-    if said.is_null() { return ("HOLD", format!("The ZIP is from an older Meridian. Its findings give {} of {}.", made["score"], made["start"])); }
+    if said.is_null() { return ("HOLD", format!("The ZIP is from an older version of the app. Its findings give {} of {}.", made["score"], made["start"])); }
     if made["score"] == said["score"] && made["points"] == said["points"] { ("PASS", format!("{} of {} points, as its findings give.", made["score"], made["start"])) }
     else { ("FAIL", format!("The ZIP says {}, its findings give {}.", said["score"], made["score"])) }
 }

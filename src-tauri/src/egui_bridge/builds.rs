@@ -187,6 +187,18 @@ pub fn builds_apply_heap(slug: &str) -> Result<(Value, String), String> {
     }
 }
 
+/// Asks the repository of a build for a newer version, on a click only. Says whether there is one, and changes nothing.
+/// It waits for the network, so a worker calls it.
+pub fn builds_check_update(slug: &str) -> Result<(bool, String), String> {
+    let project = crate::active_project(&crate::read_state()).clone();
+    let info = crate::flight_zip::build_info_for(&project, slug.trim(), "", None);
+    let text = |key: &str| info[key].as_str().unwrap_or_default();
+    let name = if text("display").is_empty() { slug } else { text("display") };
+    crate::build_updates::check(text("source"), text("version"), text("commit"))
+        .map(|(newer, said)| (newer, format!("{name}: {said}")))
+        .map_err(|why| format!("{name}: could not check for a newer version: {why}"))
+}
+
 /// Opens the build's folder in the system file manager.
 pub fn builds_open_folder(slug: &str) -> Result<String, String> {
     let answer = crate::open_build_folder(slug.trim().to_string());

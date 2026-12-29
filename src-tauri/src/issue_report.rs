@@ -194,7 +194,7 @@ fn body(report: &Report, reason: &str, system: &System, shown: &[String], total:
     let mut text = String::from("**What happened?**\n\n<!-- What did you do, and what did you expect? -->\n\n### Details\n\n");
     let error = if reason.trim().is_empty() { String::new() } else { format!("`{}`", clip(reason, 160).replace('`', "'")) };
     for (name, value) in [
-        ("Meridian", concat!("v", env!("CARGO_PKG_VERSION"))),
+        ("Macabre Bench Tool", concat!("v", env!("CARGO_PKG_VERSION"), " (a modified Meridian)")),
         ("Kit", kit),
         ("Build", &report.build),
         ("Scene", &report.scene),
@@ -207,7 +207,7 @@ fn body(report: &Report, reason: &str, system: &System, shown: &[String], total:
     }
     if total == 0 { return text; }
     text += &if shown.len() < total {
-        format!("\n### Log (last {} of {} lines)\n\n<!-- Meridian copied the full log. Paste it below if it helps. -->\n", shown.len(), total)
+        format!("\n### Log (last {} of {} lines)\n\n<!-- Macabre Bench Tool copied the full log. Paste it below if it helps. -->\n", shown.len(), total)
     } else {
         "\n### Log\n".to_string()
     };
@@ -299,7 +299,7 @@ fn is_issue_page(url: &str) -> bool {
 
 #[tauri::command]
 pub(crate) fn open_issue_page(url: String) -> Result<(), String> {
-    if !is_issue_page(&url) { return Err("Not a Meridian issue page.".to_string()); }
+    if !is_issue_page(&url) { return Err("Not the issue page of the app.".to_string()); }
     tauri_plugin_opener::open_url(url, None::<&str>).map_err(|err| format!("Could not open the browser: {err}"))
 }
 
@@ -334,7 +334,7 @@ mod tests {
         assert_eq!(fields["title"], "[Bug] prologue-warm failed: PresentMon ETW events lost");
         assert_eq!(fields["labels"], "bug,presentmon");
         for part in [
-            concat!("- Meridian: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: Activity Kit\n", "- Build: funk-larp-06098d-ss\n",
+            concat!("- Macabre Bench Tool: v", env!("CARGO_PKG_VERSION"), " (a modified Meridian)\n"), "- Kit: Activity Kit\n", "- Build: funk-larp-06098d-ss\n",
             "- Scene: prologue-warm\n", "- Error: `STOP: no frame times", "- Windows: Windows 11 (10.0.26200.1)\n", "- RAM: 31.8 GB", "- Rights: Standard\n",
             "a & b = 100% #1 + \u{e9} ?x=y\n",
         ] {

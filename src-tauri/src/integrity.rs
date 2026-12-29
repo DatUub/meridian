@@ -957,7 +957,7 @@ fn check_track(freecam: &Value, run: &Value) -> Vec<String> {
     }
     let known = text_at(freecam, &["measured", "track_sha256"]).and_then(Track::with_sha256);
     if known.is_none() && freecam.get("comparable").and_then(Value::as_bool) == Some(true) {
-        reasons.push("freecam.json comparable is true for a track that Meridian does not know".to_string());
+        reasons.push("freecam.json comparable is true for a track that the app does not know".to_string());
     }
     let reference = freecam.get("reference_track").and_then(Value::as_bool);
     if reference == Some(true) && known != Some(Track::default_track()) {
@@ -2183,7 +2183,7 @@ game.exe,42,0xABC,DXGI,Hardware: Independent Flip,10032500,16.2,10016000,8.2\n";
                 f["measured"]["track_sha256"] = json!(HASH_A);
                 r["track"]["sha256"] = json!(HASH_A);
             })),
-            ("track that Meridian does not know", Box::new(|f, r| {
+            ("track that the app does not know", Box::new(|f, r| {
                 f["track"] = json!("my-track");
                 f["measured"]["track_sha256"] = json!(HASH_A);
                 r["track"] = json!({"name": "my-track", "sha256": HASH_A});

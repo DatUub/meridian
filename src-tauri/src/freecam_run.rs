@@ -594,7 +594,7 @@ impl Flight {
                     if !stopped && self.aborted() {
                         stopped = true;
                         if self.record.as_ref().is_some_and(|record| record.cancel_requested()) {
-                            log(&*self.sink, "stderr", "Freecam: stopped from another Meridian window or program.".to_string());
+                            log(&*self.sink, "stderr", "Freecam: stopped from another window or program of the app.".to_string());
                         }
                         // A backend that knows the word ends itself: it gives the camera back, keeps the zones that
                         // are done and closes the game. Ended from outside, all of the flight is lost.
@@ -852,7 +852,7 @@ async fn start_recorder_with(sink: Arc<dyn EventSink>, state: &AppState, slug: S
     }).await.map_err(|err| err.to_string())?;
     let flight = match prepared { Ok(flight) => Flight { lock, ..flight }, Err(message) => return refuse(message) };
     {
-        let mut active = parts.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
+        let mut active = parts.build_active.lock().map_err(|_| "The run state is broken. Restart Macabre Bench Tool.".to_string())?;
         if let Err(message) = may_start(parts.job_pid.lock().ok().and_then(|pid| *pid), *active) { return refuse(message.to_string()); }
         *active = true;
     }
@@ -887,7 +887,12 @@ pub(crate) fn own_flight(root: &Path, dir: &str) -> Result<PathBuf, String> {
 pub(crate) async fn zip_flight(dir: String) -> Value {
     let project = active_project(&read_state()).clone();
     let root = flights_root(&project);
-    let packed = tokio::task::spawn_blocking(move || flight_zip::write(&own_flight(&root, &dir)?, &project)).await.unwrap_or_else(|err| Err(err.to_string()));
+    let packed = tokio::task::spawn_blocking(move || {
+        let flight = own_flight(&root, &dir)?;
+        // Packed here, it would carry the parts of this PC and pass as a flight of it.
+        if crate::results_import::mark(&flight).is_some() { return Err("This flight was imported. Share the ZIP that it came from.".to_string()); }
+        flight_zip::write(&flight, &project)
+    }).await.unwrap_or_else(|err| Err(err.to_string()));
     match packed {
         Ok((zip, _)) => json!({"ok": true, "zip": display_path(&zip)}),
         Err(message) => json!({"ok": false, "message": message}),
@@ -1001,7 +1006,7 @@ async fn launch_flight(sink: Arc<dyn EventSink>, parts: AppStateParts, slug: Str
         return refuse("Cancelled.".into());
     }
     {
-        let mut active = parts.build_active.lock().map_err(|_| "Meridian's run state is broken. Restart Meridian.".to_string())?;
+        let mut active = parts.build_active.lock().map_err(|_| "The run state is broken. Restart Macabre Bench Tool.".to_string())?;
         let running = parts.job_pid.lock().ok().and_then(|pid| *pid);
         if let Err(message) = may_start(running, *active) {
             drop(active);
@@ -1095,7 +1100,7 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
         .ok_or("The Activity Kit's switches.json could not be read.")?;
     let prefixes = settings_prefixes(&work, &slug, &build_exe, family);
     if prefixes.is_empty() {
-        log(&*sink, "stderr", "Note: Meridian could not find the settings names of this build, so the console settings may not reach it.".into());
+        log(&*sink, "stderr", "Note: Macabre Bench Tool could not find the settings names of this build, so the console settings may not reach it.".into());
     }
     let shader_replace = if family == "cnf" { build_exe.parent().and_then(|dir| preflight::resolve_shader_replace(dir, None)) } else { None };
     let victory_env = if is_victory(&work, &slug, &name, &source, family) {

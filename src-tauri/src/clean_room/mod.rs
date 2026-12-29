@@ -6,6 +6,7 @@
 
 #![allow(dead_code)]
 
+mod capability;
 mod capture;
 mod crash;
 mod preflight;

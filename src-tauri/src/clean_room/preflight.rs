@@ -1,5 +1,8 @@
 //! Clean-room preflight: process tree, environment policy, bounded I/O, headers.
 
+use super::capability::{
+    capability_findings, fixture_provenance, CapabilityProbe, CapabilitySnapshot, ProbeHold,
+};
 use super::receipt::{check_kv_baseline, parse_kv_receipt, shader_math_is_lowered, BaselineVerdict};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -83,18 +86,6 @@ pub struct ImageHeader {
     pub image_size: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapabilitySnapshot {
-    pub os: String,
-    pub gpu_vendor: Option<String>,
-    pub gpu_device: Option<String>,
-    pub driver_version: Option<String>,
-    pub d3d12: Option<bool>,
-    pub vulkan: Option<bool>,
-    pub openxr: Option<bool>,
-    pub capture_tool_present: bool,
-}
-
 #[derive(Debug, Clone)]
 pub struct PreflightReport {
     pub findings: Vec<Finding>,
@@ -102,6 +93,7 @@ pub struct PreflightReport {
     pub game_exit_code: Option<i32>,
     pub env: BTreeMap<String, EnvClass>,
     pub baseline: Option<BaselineVerdict>,
+    pub capability: Option<CapabilitySnapshot>,
 }
 
 impl PreflightReport {
@@ -348,22 +340,7 @@ pub fn read_bounded(path: &Path, budget: &IoBudget, used: &mut usize) -> Result<
 }
 
 pub fn record_capabilities(snapshot: &CapabilitySnapshot) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    if !snapshot.capture_tool_present {
-        findings.push(Finding {
-            code: "capture_missing",
-            level: FindingLevel::Block,
-            detail: "required capture tool is missing".into(),
-        });
-    }
-    if snapshot.openxr == Some(false) {
-        findings.push(Finding {
-            code: "openxr_absent",
-            level: FindingLevel::Warn,
-            detail: "OpenXR runtime is absent; a flat-screen run is still allowed".into(),
-        });
-    }
-    findings
+    capability_findings(snapshot, false, Duration::from_secs(60))
 }
 
 pub fn host_os_snapshot() -> CapabilitySnapshot {
@@ -376,6 +353,25 @@ pub fn host_os_snapshot() -> CapabilitySnapshot {
         vulkan: None,
         openxr: None,
         capture_tool_present: true,
+        provenance: super::capability::CapabilityProvenance {
+            source: super::capability::CapabilitySource::ManualOverride,
+            captured_at_unix_ms: super::capability::now_unix_ms(),
+            adapter_id: None,
+        },
+    }
+}
+
+pub fn fixture_snapshot(capture_tool_present: bool) -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        os: format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+        gpu_vendor: None,
+        gpu_device: None,
+        driver_version: None,
+        d3d12: None,
+        vulkan: None,
+        openxr: None,
+        capture_tool_present,
+        provenance: fixture_provenance(Some("recorded-fixture".into())),
     }
 }
 
@@ -386,6 +382,28 @@ pub fn run_preflight(
     profile: &TestProfile,
     receipt_line: Option<&str>,
     capture_tool_present: bool,
+) -> PreflightReport {
+    run_preflight_with_probe(
+        started_pid,
+        tree,
+        env,
+        profile,
+        receipt_line,
+        &super::capability::SnapshotProbe::new(fixture_snapshot(capture_tool_present)),
+        false,
+        &IoBudget::default(),
+    )
+}
+
+pub fn run_preflight_with_probe(
+    started_pid: u32,
+    tree: &[ProcessNode],
+    env: &[(String, String)],
+    profile: &TestProfile,
+    receipt_line: Option<&str>,
+    probe: &dyn CapabilityProbe,
+    require_live: bool,
+    budget: &IoBudget,
 ) -> PreflightReport {
     let mut findings = Vec::new();
     let game = resolve_title_process(started_pid, tree);
@@ -398,13 +416,20 @@ pub fn run_preflight(
     };
     let (env_classes, env_findings) = classify_environment(env, profile);
     findings.extend(env_findings);
-    if !capture_tool_present {
-        findings.push(Finding {
-            code: "capture_missing",
-            level: FindingLevel::Block,
-            detail: "required capture tool is missing".into(),
-        });
-    }
+    let capability = match probe.probe(budget) {
+        Ok(snapshot) => {
+            findings.extend(capability_findings(
+                &snapshot,
+                require_live,
+                budget.wall_clock,
+            ));
+            Some(snapshot)
+        }
+        Err(hold) => {
+            findings.push(hold.into_finding());
+            None
+        }
+    };
     let parsed = receipt_line.and_then(parse_kv_receipt);
     if parsed.as_ref().is_some_and(shader_math_is_lowered) {
         findings.push(Finding {
@@ -434,5 +459,13 @@ pub fn run_preflight(
         game_exit_code,
         env: env_classes,
         baseline,
+        capability,
     }
+}
+
+pub fn probe_or_hold(
+    probe: &dyn CapabilityProbe,
+    budget: &IoBudget,
+) -> Result<CapabilitySnapshot, ProbeHold> {
+    probe.probe(budget)
 }

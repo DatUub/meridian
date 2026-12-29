@@ -1,8 +1,13 @@
+use super::capability::{
+    fixture_provenance, is_live_telemetry, CapabilityProbe, CapabilityProvenance, CapabilitySnapshot,
+    CapabilitySource, SnapshotProbe, UnlinkedLiveProbe,
+};
 use super::capture::inspect_frames_csv;
 use super::crash::{classify_run, CrashClass, RunObservation};
 use super::preflight::{
-    inspect_image_header, record_capabilities, resolve_title_process, run_preflight, walk_bounded,
-    CapabilitySnapshot, FindingLevel, IoBudget, ProcessNode, TestProfile, TitleIdentity,
+    inspect_image_header, record_capabilities, resolve_title_process, run_preflight,
+    run_preflight_with_probe, walk_bounded, FindingLevel, IoBudget, ProcessNode, TestProfile,
+    TitleIdentity,
 };
 use super::receipt::{check_kv_baseline, parse_kv_receipt, BaselineVerdict};
 use std::fs;
@@ -34,6 +39,48 @@ fn good_csv() -> &'static str {
 
 fn series_s_receipt() -> &'static str {
     "profile=series-s internal=1280x720 output=1920x1080 upscaler=title scale_override=false shader_math_lowered=false native_16=true"
+}
+
+fn recorded_snapshot(openxr: Option<bool>, capture_tool_present: bool) -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        os: "windows x86_64".into(),
+        gpu_vendor: None,
+        gpu_device: None,
+        driver_version: None,
+        d3d12: Some(true),
+        vulkan: Some(true),
+        openxr,
+        capture_tool_present,
+        provenance: fixture_provenance(Some("recorded-fixture".into())),
+    }
+}
+
+fn live_snapshot() -> CapabilitySnapshot {
+    CapabilitySnapshot {
+        os: "windows x86_64".into(),
+        gpu_vendor: Some("fixture-vendor".into()),
+        gpu_device: Some("fixture-device".into()),
+        driver_version: Some("0.0".into()),
+        d3d12: Some(true),
+        vulkan: Some(true),
+        openxr: Some(true),
+        capture_tool_present: true,
+        provenance: CapabilityProvenance {
+            source: CapabilitySource::LiveProbe,
+            captured_at_unix_ms: super::capability::now_unix_ms(),
+            adapter_id: Some("live-adapter".into()),
+        },
+    }
+}
+
+struct LiveLabeledProbe {
+    snapshot: CapabilitySnapshot,
+}
+
+impl CapabilityProbe for LiveLabeledProbe {
+    fn probe(&self, _budget: &IoBudget) -> Result<CapabilitySnapshot, super::capability::ProbeHold> {
+        Ok(self.snapshot.clone())
+    }
 }
 
 #[test]
@@ -183,6 +230,10 @@ fn missing_title_image_is_content_fault() {
     let report = run_preflight(1, &tree, &[], &profile(), Some(series_s_receipt()), true);
     assert!(report.blocked());
     assert!(report.findings.iter().any(|f| f.code == "no_title_image"));
+    assert_eq!(
+        report.capability.as_ref().map(|snap| snap.provenance.source),
+        Some(CapabilitySource::RecordedFixture)
+    );
 }
 
 #[test]
@@ -258,15 +309,109 @@ fn pe_header_records_timestamp_and_image_size() {
 
 #[test]
 fn missing_optional_openxr_is_a_warning() {
-    let findings = record_capabilities(&CapabilitySnapshot {
-        os: "windows x86_64".into(),
-        gpu_vendor: None,
-        gpu_device: None,
-        driver_version: None,
-        d3d12: Some(true),
-        vulkan: Some(true),
-        openxr: Some(false),
-        capture_tool_present: true,
-    });
+    let findings = record_capabilities(&recorded_snapshot(Some(false), true));
     assert!(findings.iter().any(|f| f.code == "openxr_absent" && f.level == FindingLevel::Warn));
+    assert!(findings
+        .iter()
+        .any(|f| f.code == "capability_recorded" && f.level == FindingLevel::Warn));
+}
+
+#[test]
+fn recorded_fixture_provenance_flows_through_preflight() {
+    let tree = [ProcessNode {
+        pid: 2,
+        parent_pid: 1,
+        image_path: "game.exe".into(),
+        title: Some(title()),
+        exit_code: None,
+    }];
+    let report = run_preflight(2, &tree, &[], &profile(), Some(series_s_receipt()), true);
+    let snapshot = report.capability.expect("fixture snapshot");
+    assert_eq!(snapshot.provenance.source, CapabilitySource::RecordedFixture);
+    assert!(!is_live_telemetry(&snapshot));
+    assert!(snapshot.provenance.captured_at_unix_ms > 0);
+    assert_eq!(
+        snapshot.provenance.adapter_id.as_deref(),
+        Some("recorded-fixture")
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "capability_recorded" && f.level == FindingLevel::Warn));
+}
+
+#[test]
+fn snapshot_probe_never_returns_live_telemetry() {
+    let probe = SnapshotProbe::new(live_snapshot());
+    let snapshot = probe.probe(&IoBudget::default()).unwrap();
+    assert_eq!(snapshot.provenance.source, CapabilitySource::RecordedFixture);
+    assert!(!is_live_telemetry(&snapshot));
+}
+
+#[test]
+fn mock_capability_probe_works_across_the_trait_boundary() {
+    let tree = [ProcessNode {
+        pid: 2,
+        parent_pid: 1,
+        image_path: "game.exe".into(),
+        title: Some(title()),
+        exit_code: None,
+    }];
+    let probe = LiveLabeledProbe {
+        snapshot: live_snapshot(),
+    };
+    let report = run_preflight_with_probe(
+        2,
+        &tree,
+        &[],
+        &profile(),
+        Some(series_s_receipt()),
+        &probe,
+        true,
+        &IoBudget::default(),
+    );
+    let snapshot = report.capability.expect("live snapshot");
+    assert_eq!(snapshot.provenance.source, CapabilitySource::LiveProbe);
+    assert!(is_live_telemetry(&snapshot));
+    assert_eq!(snapshot.provenance.adapter_id.as_deref(), Some("live-adapter"));
+    assert!(!report
+        .findings
+        .iter()
+        .any(|f| f.code == "capability_not_live"));
+}
+
+#[test]
+fn recorded_snapshot_is_held_when_live_telemetry_is_required() {
+    let tree = [ProcessNode {
+        pid: 2,
+        parent_pid: 1,
+        image_path: "game.exe".into(),
+        title: Some(title()),
+        exit_code: None,
+    }];
+    let probe = SnapshotProbe::new(recorded_snapshot(Some(true), true));
+    let report = run_preflight_with_probe(
+        2,
+        &tree,
+        &[],
+        &profile(),
+        Some(series_s_receipt()),
+        &probe,
+        true,
+        &IoBudget::default(),
+    );
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.code == "capability_not_live" && f.level == FindingLevel::Hold));
+    assert_eq!(
+        report.capability.as_ref().map(|snap| snap.provenance.source),
+        Some(CapabilitySource::RecordedFixture)
+    );
+}
+
+#[test]
+fn unlinked_live_probe_returns_a_hold() {
+    let hold = UnlinkedLiveProbe.probe(&IoBudget::default()).unwrap_err();
+    assert_eq!(hold.code, "live_probe_unlinked");
 }

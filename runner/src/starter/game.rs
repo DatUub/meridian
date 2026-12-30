@@ -340,10 +340,16 @@ impl Member {
     }
 
     fn is_from_windows(&self) -> bool {
-        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let mut buf = [0u16; 260];
+        let len = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let sysdir = if len > 0 && len < buf.len() {
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            r"C:\Windows\System32".into()
+        };
         ["conhost.exe", "WerFault.exe"]
             .iter()
-            .any(|name| self.path.eq_ignore_ascii_case(&format!(r"{root}\System32\{name}")))
+            .any(|name| self.path.eq_ignore_ascii_case(&format!(r"{sysdir}\{name}")))
     }
 
     /// The file name of its program.

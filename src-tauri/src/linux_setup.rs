@@ -76,6 +76,7 @@ fn find_protons() -> std::collections::HashSet<std::path::PathBuf> {
     let root = crate::run_kit_root(project);
     let configured = crate::linux_config_str(&root, "proton");
     let mut candidates = std::collections::HashSet::new();
+    let canon_roots: Vec<std::path::PathBuf> = roots.iter().filter_map(|r| r.canonicalize().ok()).collect();
     if let Some(path) = configured {
         let path = match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
             (Some(rel), Some(home)) => std::path::PathBuf::from(home).join(rel),
@@ -87,7 +88,11 @@ fn find_protons() -> std::collections::HashSet<std::path::PathBuf> {
             path
         };
         if file.is_file() {
-            candidates.insert(file);
+            if let Ok(canon) = file.canonicalize() {
+                if canon_roots.iter().any(|root| canon.starts_with(root)) {
+                    candidates.insert(canon);
+                }
+            }
         }
     } else {
         for dir in roots {

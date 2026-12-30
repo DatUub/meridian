@@ -50,9 +50,32 @@ pub struct BuildFiles {
     record: Value,
 }
 
+fn safe_build_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.starts_with('-')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn safe_relative_subpath(rel: &str) -> Option<&Path> {
+    if rel.is_empty() || rel.starts_with(r"\\") || rel.starts_with("//") || rel.contains(':') {
+        return None;
+    }
+    let path = Path::new(rel);
+    if path.is_absolute() || !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return None;
+    }
+    Some(path)
+}
+
 impl BuildFiles {
     pub fn open(base: &Path, id: &str) -> Self {
-        let record = read_json(&base.join("build-info").join(format!("{id}.json"))).unwrap_or_default();
+        let record = if safe_build_id(id) {
+            read_json(&base.join("build-info").join(format!("{id}.json"))).unwrap_or_default()
+        } else {
+            Value::Null
+        };
         Self { id: id.to_owned(), base: base.to_owned(), record }
     }
 
@@ -80,10 +103,14 @@ impl BuildFiles {
 
     /// Where the program can be, the copy in the run folder first.
     fn programs(&self) -> impl Iterator<Item = PathBuf> {
-        let run = Some(self.field("runExe")).filter(|name| !name.is_empty())
-            .map(|name| self.base.join(format!("{}-run", self.id)).join(name));
-        let compiled = Some(self.field("exe")).filter(|name| !name.is_empty())
-            .map(|name| self.source().join(name));
+        let run = safe_build_id(&self.id)
+            .then(|| safe_relative_subpath(self.field("runExe")))
+            .flatten()
+            .map(|rel| self.base.join(format!("{}-run", self.id)).join(rel));
+        let compiled = safe_build_id(&self.id)
+            .then(|| safe_relative_subpath(self.field("exe")))
+            .flatten()
+            .map(|rel| self.source().join(rel));
         run.into_iter().chain(compiled)
     }
 

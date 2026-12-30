@@ -310,16 +310,26 @@ function Clear-OrphanBenchEtwSessions {
 # A game exe at a drive root (D:\) would scan the whole drive, and protected folders such as
 # D:\$RECYCLE.BIN throw PermissionDenied: skip the scan there (a fixed line, so the compare below still binds) and ignore unreadable folders.
 $snap = { if ([IO.Path]::GetPathRoot($pkg) -eq $pkg.TrimEnd('\') + '\') { return 'drive root: not scanned' }; Get-ChildItem -LiteralPath $pkg -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
+if ($Proc -cnotmatch '^[A-Za-z0-9._-]+$' -or $Proc -in '.','..') {
+    throw "Refusing invalid process name '$Proc'."
+}
 $before = & $snap
-Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
 # A crashed game can take a while to go (crash dump): wait until none is left, so this run never
 # picks up the last one's process.
 $gone = Get-Date
-while ((Get-Process $Proc -ErrorAction SilentlyContinue) -and ((Get-Date) - $gone).TotalSeconds -lt 60) {
-    Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500
+while ((Get-Process -Name $Proc -ErrorAction SilentlyContinue) -and ((Get-Date) - $gone).TotalSeconds -lt 60) {
+    Get-Process -Name $Proc -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500
 }
 Set-Item "Env:$DataEnv" $DataDir
-$extra = @(foreach ($e in $ExtraEnv) { $k, $v = $e -split '=', 2; if ($k) { Set-Item "Env:$k" $v; $k } })
+$blockedEnv = @('PATH','PATHEXT','COMSPEC','PSMODULEPATH','WINDIR','SYSTEMROOT','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE')
+$extra = @(foreach ($e in $ExtraEnv) {
+    $k, $v = $e -split '=', 2
+    if (-not $k) { continue }
+    $k = $k.Trim()
+    if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$' -or ($blockedEnv -contains $k.ToUpperInvariant()) -or $k -match '^BENCH_') { continue }
+    [Environment]::SetEnvironmentVariable($k, $v, 'Process'); $k
+})
 # The same again for launchers that clear their own variables first: launch_env.ps1 applies these last.
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }

@@ -24,7 +24,7 @@ fn curl_bytes(url: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
     let mut command = Command::new(curl_program());
     {
         let cmd = no_window(&mut command);
-        cmd.args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https"]);
+        cmd.args(["--silent", "--show-error", "--fail", "--proto", "=https", "--max-filesize", "16777216"]);
         cmd.args(["--retry", "2", "--connect-timeout", "15", "--max-time", FORGE_TIMEOUT]);
         cmd.args(extra);
         cmd.args(["--url", url]);
@@ -32,6 +32,9 @@ fn curl_bytes(url: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
     }
     let output = command.output().map_err(|err| format!("Could not start curl: {err}"))?;
     if output.status.success() {
+        if output.stdout.len() > 16 * 1024 * 1024 {
+            return Err("git.gtahub.st response exceeded 16 MB limit".to_string());
+        }
         return Ok(output.stdout);
     }
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();

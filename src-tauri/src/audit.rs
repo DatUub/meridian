@@ -443,7 +443,7 @@ struct Res {
     harmless: [Regex; 4],
     other_counters: [Regex; 4],
     video_texture: Regex,
-    series_s_size: [Regex; 4],
+    series_s_size: [Regex; 5],
     skipped_draws: Regex,
     asked_true: Regex,
     console: Regex,
@@ -542,6 +542,8 @@ impl Res {
                 re(r"(?i)\bmax_render=(1280x720) max_upscale=1920x1080\b")?,
                 re(r"(?i)\bthe title's own (?:FidelityFX )?path\b[^\n]*?\brender=(1280x720) (?:output|upscale)=1920x1080\b")?,
                 re(r"(?i)\bupscaler: the title's own renders (1280x720) for 1920x1080\b")?,
+                // A `KvReceipt`: `mask_sizes` looks at the rest of its line.
+                re(r"(?i)\binternal=(1280x720)\b")?,
             ],
             skipped_draws: re(r"\bvk lists \([^\n]*?\bdispatches=(\d+) draws=(\d+) skipped=\[([\d, ]*)\]")?,
             asked_true: re(r"(?i)asked\W*true")?,
@@ -1640,16 +1642,13 @@ fn mask_sizes(r: &Res, text: &str, li: &LineIndex, console: &str) -> String {
     if console == "series-s" {
         rules.extend(&r.series_s_size);
     }
+    // A receipt that says another size than this console's, or that the scale was changed, keeps its words. The
+    // console is the one that was asked for, not the one that the line names.
     mask(text, li, &rules, |line| {
-        if let Some(rcpt) = parse_kv_receipt(line) {
-            let profile = rcpt.profile.as_deref().unwrap_or(console);
-            if let (Some(i), Some(o)) = (rcpt.internal.as_deref(), rcpt.output.as_deref()) {
-                if matches_console_baseline(profile, i, o) && rcpt.scale_override != Some(true) {
-                    return true;
-                }
-            }
-        }
-        false
+        let Some(rcpt) = parse_kv_receipt(line) else { return false };
+        let Some(internal) = rcpt.internal.as_deref() else { return rcpt.scale_override == Some(true) };
+        rcpt.scale_override == Some(true)
+            || !matches_console_baseline(console, internal, rcpt.output.as_deref().unwrap_or(""))
     })
 }
 
@@ -3408,17 +3407,27 @@ host device: native 16-bit asked=false\n"
     }
 
     #[test]
-    fn mask_sizes_keeps_console_baseline_receipts_unless_scale_is_overridden() {
-        let r = res().expect("scanner");
-        let baseline = "vk: a video-plane-like texture in a slot size=1280x720 profile=series-s internal=1280x720 output=1920x1080 scale_override=false\n";
-        let overridden = "vk: a video-plane-like texture in a slot size=1280x720 profile=series-s internal=1280x720 output=1920x1080 scale_override=true\n";
-        let plain = "vk: a video-plane-like texture in a slot size=1280x720\n";
-        let kept = mask_sizes(r, baseline, &LineIndex::new(baseline), "series-s");
-        let masked_override = mask_sizes(r, overridden, &LineIndex::new(overridden), "series-s");
-        let masked_plain = mask_sizes(r, plain, &LineIndex::new(plain), "series-s");
-        assert!(kept.contains("size=1280x720"), "baseline receipt should keep size=1280x720, got {kept:?}");
-        assert!(!masked_override.contains("size=1280x720"), "scale_override=true should mask size=1280x720, got {masked_override:?}");
-        assert!(!masked_plain.contains("size=1280x720"), "plain video size should still be masked, got {masked_plain:?}");
+    fn a_receipt_with_the_console_s_own_size_is_no_downscale() {
+        let fired = |console: &'static str, line: &str| {
+            let log = format!("{MEASURED_OK}{line}\n");
+            audit(&Input { console, ..base(COLD_OK, &log) }).parity.counts["downscale_detected"] == 1.0
+        };
+        let own = "profile=series-s output=1920x1080 internal=1280x720 upscaler=title_taau scale_override=false native_f16=false";
+        let video = "vk: a video-plane-like texture in a slot size=1280x720";
+        assert!(!fired("series-s", own) && !fired("series-s", video));
+        assert!(!fired("series-s", &format!("{video} {own}")));
+        assert!(!fired("series-x", "profile=series-x output=3840x2160 internal=2560x1440 scale_override=false"));
+        // Of the wrong console, with a changed scale, for another output, without one, or a lower size.
+        assert!(fired("series-x", own), "the Series X renders higher");
+        for line in [
+            own.replace("override=false", "override=true"),
+            own.replace("1920x1080", "3840x2160"),
+            own.replace("output=1920x1080 ", ""),
+            own.replace("1280x720", "960x540"),
+            format!("render size set to 1280x720 {own}"),
+        ] {
+            assert!(fired("series-s", &line), "{line}");
+        }
     }
 
     #[test]

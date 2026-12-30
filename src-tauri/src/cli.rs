@@ -245,7 +245,9 @@ fn answer_to(reply_file: Option<&Path>, result: Result<Value, Refusal>) -> i32 {
 /// Text without account names and folders of this PC.
 fn without_paths(text: &str) -> String {
     static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s])[^"'<>|\r\n:;,*?()]*(?:<user>[^"'<>|\r\n:;,*?()]*)*"#).expect("fixed pattern")
+        regex::Regex::new(
+            r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s]|/(?:home|mnt|run/media|media|var|tmp|opt|root|Users)/)[^"'<>|\r\n:;,*?()]*(?:<user>[^"'<>|\r\n:;,*?()]*)*"#
+        ).expect("fixed pattern")
     });
     PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned()
 }
@@ -957,6 +959,9 @@ mod tests {
         assert_eq!(without_paths(r#"at "\\server\share\a b", then"#), r#"at "<path>", then"#);
         assert_eq!(without_paths("zone 3/6 at 10:30, 59.9 fps"), "zone 3/6 at 10:30, 59.9 fps");
         assert!(!without_paths(r"no C:\Users\someone here\AppData\x.log").contains("someone"));
+        assert_eq!(without_paths("Could not read /home/alice/games/run.json: denied"), "Could not read <path>: denied");
+        assert_eq!(without_paths("at /mnt/fast/meridian/out.log"), "at <path>");
+        assert_eq!(without_paths("from /run/media/alice/usb/build"), "from <path>");
     }
 
     #[test]

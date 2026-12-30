@@ -99,13 +99,18 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
         (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
         (regex(r"(?i)https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"), "<secret>"),
-        (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{16,}"), "<secret>"),
+        (regex(r"\b(?:mfa\.[A-Za-z0-9_-]{84}|[A-Za-z0-9_-]{24,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,})\b"), "<secret>"),
+        (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{16,}"), "<secret>"),
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
-        (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
+        (regex(r"(?i)\b(bearer|basic|bot)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))(\s*[:=]\s*)"[^"\r\n]+""#), r#"$1$2"<secret>""#),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))(\s*[:=]\s*)'[^'\r\n]+'"#), "$1$2'<secret>'"),
         (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*"?'?)[^\s"',;&}]+"#), "$1$2<secret>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
         (regex(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), "<mac>"),
+        (regex(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[2-9]\d|1[0-9])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b"), "<ip>"),
+        (regex(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}::[0-9a-f:]{0,39}\b|\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|\b(?:fe80|fc[0-9a-f]{2}|fd[0-9a-f]{2}|2[0-9a-f]{3})::[0-9a-f:]{1,39}\b"), "<ip>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
     ]);
     let text = CONTROL.replace_all(text, "");
@@ -290,13 +295,34 @@ fn system() -> System {
     }
 }
 
+/// Fail-closed check ensuring no high-risk secret or unredacted home path survives scrubbing.
+pub(crate) fn verify_scrubbed(text: &str) -> Result<(), &'static str> {
+    static LEFTOVERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| vec![
+        ("private key", regex(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+        ("discord webhook", regex(r"(?i)discord(?:app)?\.com/api/webhooks/\d+/")),
+        ("discord token", regex(r"\b(?:mfa\.[A-Za-z0-9_-]{84}|[A-Za-z0-9_-]{24,32}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,})\b")),
+        ("api token", regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{16,}")),
+    ]);
+    static HOME_RAW: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)/home/([^\s/]+)"));
+    for (kind, re) in LEFTOVERS.iter() {
+        if re.is_match(text) {
+            return Err(kind);
+        }
+    }
+    if HOME_RAW.captures_iter(text).any(|c| !c[1].eq_ignore_ascii_case("<user>")) {
+        return Err("home path");
+    }
+    Ok(())
+}
+
 /// The address and the full cleaned log. Opens nothing yet: the page copies the log first, while it still has the focus.
 #[tauri::command]
 pub(crate) async fn prepare_issue_report(report: Report) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         let issue = build_issue(report, &system(), &private_names());
-        json!({"url": issue.url, "log": issue.log, "shortened": issue.shortened})
-    }).await.map_err(|err| err.to_string())
+        verify_scrubbed(&issue.log).map_err(|kind| format!("Refusing to share report: unredacted {kind} remained."))?;
+        Ok(json!({"url": issue.url, "log": issue.log, "shortened": issue.shortened}))
+    }).await.map_err(|err| err.to_string())?
 }
 
 fn is_issue_page(url: &str) -> bool {
@@ -476,4 +502,21 @@ fn linux_identity_and_prefix_are_private() {
     assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
     let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
     assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
+    let net_and_tokens = clean(
+        "ip=192.168.1.42 v6=fe80::1a2b:3c4d full6=2001:0db8:85a3:0000:0000:8a2e:0370:7334 \
+         tok=MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0.AbCdEf.GhIjKlMnOpQrStUvWxYz0123456789 \
+         password=\"my secret with spaces\" build=1.0.2.1 driver=32.0.16.2140 time=12:34:56",
+        &[],
+    );
+    assert!(!net_and_tokens.contains("192.168.1.42"), "{net_and_tokens}");
+    assert!(!net_and_tokens.contains("fe80::1a2b:3c4d"), "{net_and_tokens}");
+    assert!(!net_and_tokens.contains("8a2e:0370:7334"), "{net_and_tokens}");
+    assert!(!net_and_tokens.contains("GhIjKlMnOpQrStUvWxYz0123456789"), "{net_and_tokens}");
+    assert!(!net_and_tokens.contains("my secret with spaces"), "{net_and_tokens}");
+    assert!(net_and_tokens.contains("build=1.0.2.1"), "normal version preserved: {net_and_tokens}");
+    assert!(net_and_tokens.contains("driver=32.0.16.2140"), "driver version preserved: {net_and_tokens}");
+    assert!(net_and_tokens.contains("time=12:34:56"), "timestamp preserved: {net_and_tokens}");
+    assert!(verify_scrubbed(&net_and_tokens).is_ok());
+    assert!(verify_scrubbed("raw /home/alice/file").is_err());
+    assert!(verify_scrubbed("-----BEGIN PRIVATE KEY-----").is_err());
 }

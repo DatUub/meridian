@@ -98,12 +98,14 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
         r#"(?i)([\\/](?:Users|Documents and Settings|home)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
         (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
+        (regex(r"(?i)https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"), "<secret>"),
         (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{16,}"), "<secret>"),
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
         (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*"?'?)[^\s"',;&]+"#), "$1$2<secret>"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*"?'?)[^\s"',;&}]+"#), "$1$2<secret>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
+        (regex(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), "<mac>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
     ]);
     let text = CONTROL.replace_all(text, "");
@@ -472,4 +474,6 @@ fn linux_identity_and_prefix_are_private() {
     assert!(!windows_prefix.contains("bob") && !windows_prefix.contains("SteamLibrary") && !windows_prefix.contains("compatdata") && !windows_prefix.contains("private"), "{windows_prefix}");
     let json_prefix = clean(r#"{"path":"C:\\Users\\bob\\SteamLibrary\\steamapps\\compatdata\\42\\pfx\\drive_c\\private"}"#, &[]);
     assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
+    let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
+    assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
 }

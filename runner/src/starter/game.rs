@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, FreeLibrary, GetLastError,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GetLastError,
     HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
     Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE,
     MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_GUARD, PAGE_NOACCESS,
@@ -682,23 +682,85 @@ pub fn exports(dll: &Path) -> Result<[u64; 2], String> {
     Ok([start, stop])
 }
 
-/// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`.
+/// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`, parsed directly from the
+/// PE32+ export table on disk without loading or executing the DLL in this process.
 pub fn exports_all(dll: &Path) -> Result<[u64; 4], String> {
-    // SAFETY: our own DLL.
-    unsafe {
-        let module = LoadLibraryW(wide(dll.as_os_str()).as_ptr());
-        if module.is_null() {
-            return Err(last_error(&format!("{} can't be loaded", dll.display())));
-        }
-        let mut offsets = [0; 4];
-        for (o, name) in offsets.iter_mut().zip([c"start", c"stop", c"begin_zone", c"end_zone"]) {
-            let f = GetProcAddress(module, name.as_ptr().cast())
-                .ok_or_else(|| last_error("the DLL has no such function"))?;
-            *o = (f as usize - module as usize) as u64;
-        }
-        FreeLibrary(module);
-        Ok(offsets)
+    let bytes = std::fs::read(dll).map_err(|e| format!("{} can't be read: {e}", dll.display()))?;
+    pe64_export_rvas(&bytes, &["start", "stop", "begin_zone", "end_zone"])
+        .map_err(|e| format!("{}: {e}", dll.display()))
+}
+
+fn pe64_export_rvas<const N: usize>(bytes: &[u8], wanted: &[&str; N]) -> Result<[u64; N], String> {
+    let u16_at = |off: usize| -> Result<u16, String> {
+        let s = bytes.get(off..off + 2).ok_or("truncated PE header")?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_at = |off: usize| -> Result<u32, String> {
+        let s = bytes.get(off..off + 4).ok_or("truncated PE header")?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if bytes.get(0..2) != Some(b"MZ") { return Err("not a PE file".into()); }
+    let pe = u32_at(0x3c)? as usize;
+    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") { return Err("missing PE signature".into()); }
+    let nsec = u16_at(pe + 6)? as usize;
+    let opt_size = u16_at(pe + 20)? as usize;
+    let opt = pe + 24;
+    if u16_at(opt)? != 0x20b { return Err("not a 64-bit PE32+ DLL".into()); }
+    let export_rva = u32_at(opt + 112)?;
+    let export_size = u32_at(opt + 116)?;
+    if export_rva == 0 || export_size == 0 { return Err("DLL has no export table".into()); }
+
+    let sec_table = opt + opt_size;
+    let mut sections = Vec::with_capacity(nsec);
+    for i in 0..nsec {
+        let s = sec_table + i * 40;
+        let v_size = u32_at(s + 8)?;
+        let v_addr = u32_at(s + 12)?;
+        let raw_size = u32_at(s + 16)?;
+        let raw_ptr = u32_at(s + 20)?;
+        sections.push((v_addr, v_size.max(raw_size), raw_ptr, raw_size));
     }
+    let rva_to_off = |rva: u32| -> Result<usize, String> {
+        for &(va, span, raw, raw_sz) in &sections {
+            if rva >= va && rva < va.saturating_add(span) {
+                let delta = rva - va;
+                if delta < raw_sz {
+                    return Ok(raw.saturating_add(delta) as usize);
+                }
+            }
+        }
+        Err(format!("RVA {rva:#x} outside PE sections"))
+    };
+
+    let exp = rva_to_off(export_rva)?;
+    let num_funcs = u32_at(exp + 20)? as usize;
+    let num_names = u32_at(exp + 24)? as usize;
+    let funcs_off = rva_to_off(u32_at(exp + 28)?)?;
+    let names_off = rva_to_off(u32_at(exp + 32)?)?;
+    let ords_off = rva_to_off(u32_at(exp + 36)?)?;
+
+    let mut found = [None; N];
+    for i in 0..num_names {
+        let name_rva = u32_at(names_off + i * 4)?;
+        let name_off = rva_to_off(name_rva)?;
+        let tail = bytes.get(name_off..).ok_or("truncated export name")?;
+        let end = tail.iter().position(|&b| b == 0).ok_or("unterminated export name")?;
+        let Ok(name) = std::str::from_utf8(&tail[..end]) else { continue };
+        if let Some(slot) = wanted.iter().position(|&w| w == name) {
+            let ord = u16_at(ords_off + i * 2)? as usize;
+            if ord >= num_funcs { return Err("export ordinal out of bounds".into()); }
+            let fn_rva = u32_at(funcs_off + ord * 4)?;
+            if fn_rva >= export_rva && fn_rva < export_rva.saturating_add(export_size) {
+                return Err(format!("forwarded export '{name}' is not supported"));
+            }
+            found[slot] = Some(u64::from(fn_rva));
+        }
+    }
+    let mut out = [0u64; N];
+    for (i, slot) in found.into_iter().enumerate() {
+        out[i] = slot.ok_or_else(|| format!("the DLL has no '{}' export", wanted[i]))?;
+    }
+    Ok(out)
 }
 
 fn largest_window(pid: u32) -> Option<HWND> {

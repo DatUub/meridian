@@ -7,5 +7,13 @@
 if (-not $benchConsole) { $benchConsole = 'series-s' }
 if ($env:BENCH_CONSOLE -in 'series-s', 'series-x') { $benchConsole = $env:BENCH_CONSOLE }
 if ($env:BENCH_ENV) {
-    foreach ($e in ($env:BENCH_ENV -split ';')) { $k, $v = $e -split '=', 2; if ($k) { Set-Item "Env:$k" $v } }
+    $blocked = @('PATH','PATHEXT','COMSPEC','PSMODULEPATH','WINDIR','SYSTEMROOT','TEMP','TMP','APPDATA','LOCALAPPDATA','USERPROFILE','HOMEDRIVE','HOMEPATH','PROGRAMFILES','PROGRAMFILES(X86)','COMMONPROGRAMFILES')
+    foreach ($e in ($env:BENCH_ENV -split ';')) {
+        $k, $v = $e -split '=', 2
+        if (-not $k) { continue }
+        $k = $k.Trim()
+        if ($k -notmatch '^[A-Za-z_][A-Za-z0-9_]*$') { continue }
+        if ($blocked -contains $k.ToUpperInvariant() -or $k -match '^BENCH_') { continue }
+        [Environment]::SetEnvironmentVariable($k, $v, 'Process')
+    }
 }

@@ -208,7 +208,8 @@ impl Shared {
     /// By the starter: the frame `next`, and counts it on. If it is long
     /// overwritten, the oldest one that is left.
     pub fn read_shown(&self, next: &mut u32) -> Option<Shown> {
-        loop {
+        const MAX_READ_RETRIES: usize = 64;
+        for _ in 0..MAX_READ_RETRIES {
             let count = self.shown_count.load(SeqCst);
             if *next >= count {
                 return None;
@@ -225,6 +226,7 @@ impl Shared {
             }
             // It was overwritten while it was read.
         }
+        None
     }
 }
 

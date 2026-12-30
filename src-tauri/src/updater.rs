@@ -101,6 +101,7 @@ try {
     $old = Join-Path $Target "Dora-Bench.exe"
     if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath (Join-Path $Target "Meridian.exe") -Destination $old -Force }
     $Exe = Join-Path $Target "Meridian.exe"
+    Assert-SafeTree $Exe
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
     Write-Log "updated $Target; starting $Exe"
@@ -109,7 +110,10 @@ try {
     if (-not $safeLog) { exit 1 }
     Assert-SafeTree $Target
     Write-Log ("FAILED: " + $_.Exception.Message)
-    try { Start-Process -FilePath $Exe -WorkingDirectory $Target } catch { }
+    try {
+        if (Test-Path -LiteralPath $Exe) { Assert-SafeTree $Exe } else { Assert-SafeTree ([IO.Path]::GetDirectoryName($Exe)) -ParentsOnly }
+        Start-Process -FilePath $Exe -WorkingDirectory $Target
+    } catch { }
     exit 1
 } finally {
     if (Test-Path -LiteralPath $stage) { Assert-SafeTree $stage; Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
@@ -209,9 +213,28 @@ fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Pa
     }
 }
 
+#[cfg(windows)]
+fn system_powershell() -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        let candidate = PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if candidate.is_file() { return candidate; }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(not(windows))]
+fn system_powershell() -> PathBuf { PathBuf::from("powershell.exe") }
+
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
 fn helper_command(script: &Path, zip: &Path, sha256: &str, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(system_powershell());
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
         .arg(script)
@@ -298,6 +321,9 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .map_err(|err| error_text(err))?
         .ok_or("Meridian is already up to date.")?;
 
+    if update.download_url.scheme() != "https" {
+        return Err("Refusing non-HTTPS update download URL.".into());
+    }
     let bytes = update
         .download(|_chunk, _total| {}, || {})
         .await

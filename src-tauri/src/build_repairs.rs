@@ -76,10 +76,15 @@ fn safe_destination(root: &Path, relative: &Path) -> bool {
     true
 }
 
+const MAX_UNPACK_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UNPACK_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
 /// Unpacks the files of `archive` for which `place` gives a path below `target`.
 fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf>) -> Result<(), String> {
+    use std::io::Read as _;
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    let mut total_bytes: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
         if entry.name().contains([':', '\\']) || entry.name().split('/').any(|part| part == "..") {
@@ -90,8 +95,18 @@ fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf
             continue;
         };
         if !safe_destination(target, &relative) { return Err("Unsafe archive destination".into()); }
+        if entry.size() > MAX_UNPACK_ENTRY_BYTES {
+            return Err("Archive entry exceeds size limit".into());
+        }
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
+        (&mut entry).take(MAX_UNPACK_ENTRY_BYTES + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > MAX_UNPACK_ENTRY_BYTES {
+            return Err("Archive entry exceeds size limit".into());
+        }
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_UNPACK_TOTAL_BYTES {
+            return Err("Archive total unpacked size exceeds limit".into());
+        }
         write_file(&target.join(relative), &bytes)?;
     }
     Ok(())

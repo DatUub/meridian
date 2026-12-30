@@ -98,7 +98,10 @@ if (Test-Path -LiteralPath $biFile) {
 $zipStem = if ($siteVersion -and $siteVersion -notmatch '^(latest|main|master|local|head)$' -and $siteVersion -notmatch '^[0-9a-fA-F]{7,}$') {
     if ($siteVersion -eq $siteId -or $siteVersion.StartsWith("$siteId-", [StringComparison]::OrdinalIgnoreCase)) { $siteVersion } else { "$siteId-$siteVersion" }
 } else { $siteId }
-$zip = "$zips\$zipStem-$console$runTail.zip"
+$zipStem = ($zipStem -replace '[^A-Za-z0-9._-]', '_').Trim('.')
+if (-not $zipStem -or $zipStem -in '.','..') { $zipStem = 'unknown' }
+$safeTail = ($runTail -replace '[^A-Za-z0-9._-]', '_')
+$zip = Join-Path $zips "$zipStem-$console$safeTail.zip"
 Add-PackScrubPath $env:LOCALAPPDATA '<LOCALAPPDATA>'
 Add-PackScrubPath $env:APPDATA '<APPDATA>'
 Add-PackScrubPath $env:TEMP '<TEMP>'

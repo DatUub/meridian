@@ -55,19 +55,35 @@ fn search_path_for(dir_var: &OsStr) -> Option<PathBuf> {
     None
 }
 
-/// First `nvidia-smi.exe` found on PATH, else the System32 copy when present.
+#[cfg(windows)]
+fn system_directory() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 || len >= buf.len() { return None; }
+    Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+}
+
+/// System32 `nvidia-smi.exe` first (to avoid PATH hijacking), else first copy found on PATH.
 pub fn nvidia_smi_path() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(sys) = system_directory() {
+        let candidate = sys.join("nvidia-smi.exe");
+        if candidate.is_file() { return Some(candidate); }
+    }
+    let fallback = Path::new(r"C:\Windows\System32\nvidia-smi.exe");
+    if fallback.is_file() {
+        return Some(fallback.to_path_buf());
+    }
     if let Some(path_var) = env::var_os("PATH") {
         if let Some(found) = search_path_for(&path_var) {
             return Some(found);
         }
     }
-    let fallback = Path::new(r"C:\Windows\System32\nvidia-smi.exe");
-    if fallback.is_file() {
-        Some(fallback.to_path_buf())
-    } else {
-        None
-    }
+    None
 }
 
 fn clean_name_field(raw: &str) -> Option<String> {

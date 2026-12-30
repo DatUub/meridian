@@ -4037,9 +4037,12 @@ fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
                 "telemetry_enabled" => {}
                 // Of the PC, so for all projects.
                 "memory_timings" => st["memory_timings"] = json!(value.as_str().and_then(hw_meta::clean_timings).unwrap_or_default()),
-                _ => {
+                "build_dir" | "game" | "source" | "ref" | "presentmon" | "zip_output"
+                | "code" | "only" | "freecam_runner" | "freecam_route" | "freecam_routes_dir"
+                | "background_image" => {
                     st["projects"][idx][key.as_str()] = value.clone();
                 }
+                _ => {}
             }
         }
     }
@@ -7642,10 +7645,16 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
             }
             if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
-            let display = name.replace('|', " ").replace(['\r', '\n'], " ");
+            let clean_field = |raw: &str| raw.replace('|', " ").replace(['\r', '\n', '\0'], " ").trim().to_string();
+            let safe_slug = clean_field(&slug);
+            let safe_source = clean_field(source.trim());
+            if safe_slug.is_empty() || safe_slug != slug.trim() || safe_source.is_empty() || safe_source != source.trim() {
+                return Ok(json!({"ok": false, "message": "Build slug or source URL contains characters that are not allowed in catalog.txt."}));
+            }
+            let display = clean_field(&name);
             let mut updated = existing_catalog;
             if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
-            updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
+            updated.push_str(&format!("{}|{}|{}||{}|auto\n", safe_slug, display, safe_source, "NVIDIA, AMD"));
             if let Err(err) = fs::write(&catalog_path, updated) {
                 return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
             }
@@ -8078,6 +8087,7 @@ pub fn run() {
                 }
             }
             hw_meta::warm_up_in_background();
+            #[cfg(debug_assertions)]
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
                     let path = PathBuf::from(dir);

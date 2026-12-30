@@ -124,9 +124,7 @@ function Test-NvidiaGpuPresent {
     return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
 }
 function Find-NvidiaProfileInspector {
-    $candidates = @()
-    if ($env:BENCH_NPI_EXE) { $candidates += $env:BENCH_NPI_EXE }
-    $candidates += @(
+    $candidates = @(
         (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
         (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
         (Join-Path $Kit 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),

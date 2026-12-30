@@ -133,14 +133,24 @@ mod win {
 
     /// The LOCALAPPDATA Windows gave this signed-in user.
     pub fn local_app_data_of(account: &str) -> Option<PathBuf> {
+        use std::os::windows::fs::MetadataExt;
         const USERS: *mut c_void = 0x8000_0003_u32 as i32 as isize as *mut c_void;
         const TEXT_ONLY: u32 = 2;
+        const REPARSE_POINT: u32 = 0x400;
         let key = wide(&format!("{}\\Volatile Environment", sid_of(account)?));
         let mut data = [0u16; 1024];
         let mut bytes = std::mem::size_of_val(&data) as u32;
         let status = unsafe { RegGetValueW(USERS, key.as_ptr(), wide("LOCALAPPDATA").as_ptr(), TEXT_ONLY, null_mut(), data.as_mut_ptr().cast(), &mut bytes) };
         if status != 0 { return None; }
-        Some(PathBuf::from(unsafe { read_wide(data.as_ptr()) })).filter(|dir| dir.is_dir())
+        let raw = unsafe { read_wide(data.as_ptr()) };
+        if raw.starts_with(r"\\") || raw.starts_with("//") { return None; }
+        let dir = PathBuf::from(&raw);
+        if !dir.is_absolute() || !dir.is_dir() { return None; }
+        for ancestor in dir.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            let Ok(meta) = std::fs::symlink_metadata(ancestor) else { return None; };
+            if meta.is_symlink() || (meta.file_attributes() & REPARSE_POINT) != 0 { return None; }
+        }
+        Some(dir)
     }
 }
 

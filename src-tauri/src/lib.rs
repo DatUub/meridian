@@ -4457,17 +4457,39 @@ fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
     Ok(json!({"ok": true, "state": full_state(active_project(&st), &st, json!({}), "Queue reordered")}))
 }
 
+/// Removes one row from the project's run queue without touching build files, local builds or the registry.
+/// A row that is running or being built stays in the queue until it ends or is stopped.
+fn remove_queue_entry(project: &mut Value, id: &str) -> Result<Option<String>, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("Select a queued build first.".to_string());
+    }
+    let Some(queue) = project.get_mut("run_queue").and_then(Value::as_array_mut) else {
+        return Ok(None);
+    };
+    let Some(pos) = queue.iter().position(|it| it.get("id").and_then(Value::as_str) == Some(id)) else {
+        return Ok(None);
+    };
+    let status = queue[pos].get("status").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(status.as_str(), "running" | "active" | "building") {
+        return Err("This build is running. Stop it before removing it from the run queue.".to_string());
+    }
+    let name = queue[pos].get("name").or_else(|| queue[pos].get("slug"))
+        .and_then(Value::as_str).unwrap_or("build").to_string();
+    queue.remove(pos);
+    Ok(Some(name))
+}
+
 #[tauri::command]
 fn remove_queue_item(id: String) -> Result<Value, String> {
     let _change = changing_state();
     let mut st = read_state();
-    {
-        let idx = active_index(&st);
-        if let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() {
-            queue.retain(|it| it.get("id").and_then(|v| v.as_str()) != Some(id.as_str()));
-        }
+    let idx = active_index(&st);
+    let removed = remove_queue_entry(&mut st["projects"][idx], &id)?;
+    if let Some(name) = removed {
+        write_state(&st)?;
+        return Ok(json!({"ok": true, "message": format!("Removed {} from the run queue.", name)}));
     }
-    write_state(&st)?;
     Ok(json!({"ok": true, "message": "Queue item removed"}))
 }
 
@@ -11337,6 +11359,47 @@ exit 0
         assert_eq!([seen(0, 0), seen(0, 1), seen(0, 2), seen(2, 0)], [("error", false), ("completed", true), ("waiting", true), ("error", false)]);
         assert!(state["projects"][1].get("run_queue").is_none());
         assert!(!mark_interrupted(&mut state));
+    }
+
+    #[test]
+    fn removing_queue_rows_persists_without_deleting_builds() {
+        let tmp = TestDir::new("queue-remove");
+        let path = tmp.path().join("projects.json");
+        let exe = tmp.path().join("alpha.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let state = json!({
+            "active": 0,
+            "projects": [{
+                "name": "Kit",
+                "run_queue": [
+                    {"id": "q-queued", "slug": "alpha", "name": "Alpha", "status": "queued", "paused": false, "last_result": ""},
+                    {"id": "q-paused", "slug": "beta", "name": "Beta", "status": "queued", "paused": true, "last_result": ""},
+                    {"id": "q-error", "slug": "gamma", "name": "Gamma", "status": "error", "last_result": "Build failed (exit 1): boom"},
+                    {"id": "q-running", "slug": "delta", "name": "Delta", "status": "running"}
+                ],
+                "local_builds": [{"slug": "alpha", "name": "Alpha", "exe": exe.to_string_lossy()}],
+                "build_registry": {"alpha": {"slug": "alpha", "nvidia_heap_mb": 2048}}
+            }]
+        });
+        write_state_to(&path, &state).unwrap();
+        for (id, name) in [("q-queued", "Alpha"), ("q-paused", "Beta"), ("q-error", "Gamma")] {
+            let mut loaded = read_state_from(&path);
+            let idx = active_index(&loaded);
+            assert_eq!(remove_queue_entry(&mut loaded["projects"][idx], id).unwrap().as_deref(), Some(name));
+            write_state_to(&path, &loaded).unwrap();
+            let after = read_state_from(&path);
+            let rows = after["projects"][0]["run_queue"].as_array().unwrap();
+            assert!(!rows.iter().any(|row| row["id"] == id), "{id} stays gone after reload");
+            assert_eq!(after["projects"][0]["local_builds"], state["projects"][0]["local_builds"], "build library stays");
+            assert_eq!(after["projects"][0]["build_registry"], state["projects"][0]["build_registry"], "build settings stay");
+            assert!(exe.is_file(), "build files stay on disk");
+        }
+        let mut loaded = read_state_from(&path);
+        let before = loaded["projects"][0]["run_queue"].clone();
+        let err = remove_queue_entry(&mut loaded["projects"][0], "q-running").unwrap_err();
+        assert!(err.contains("running"), "{err}");
+        assert_eq!(loaded["projects"][0]["run_queue"], before, "the active row stays in the queue");
+        assert_eq!(remove_queue_entry(&mut loaded["projects"][0], "missing").unwrap(), None);
     }
 
     #[test]

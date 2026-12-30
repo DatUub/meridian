@@ -105,7 +105,40 @@
     </div>
   </section>
 
-  <div class="toast hidden" id="toast"></div>
+  <div class="notice-layer" id="noticeLayer" aria-live="polite">
+    <div class="glass-card inline-notice hidden" id="benchInlineNotice" role="status"></div>
+    <div class="glass-card inline-notice hidden" id="freecamNotice" role="status"></div>
+  </div>
+
+  <div class="modal-backdrop hidden" id="confirmBackdrop">
+    <div class="modal confirm-modal glass-panel" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+      <div class="modal-header">
+        <h2 id="confirmTitle">Confirm</h2>
+        <button class="icon-btn" id="confirmClose" aria-label="Close">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+      <p class="modal-copy confirm-message" id="confirmMessage"></p>
+      <div class="modal-actions">
+        <button class="btn btn-danger" id="confirmOk">Confirm</button>
+        <button class="btn" id="confirmCancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="queue-error-popover hidden" id="queueErrorPopover" role="dialog" aria-modal="false" aria-labelledby="queueErrorTitle" tabindex="-1">
+    <div class="queue-error-popover-head">
+      <span class="queue-error-tag is-error" id="queueErrorTag">Error</span>
+      <strong id="queueErrorTitle">Run details</strong>
+      <button class="icon-btn queue-error-close" id="queueErrorClose" type="button" aria-label="Close details">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+    <div class="queue-error-detail" id="queueErrorMsg"></div>
+    <div class="queue-error-popover-actions" id="queueErrorActions"></div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
   <script src="frames.js"></script>
   <script src="app.js"></script>
 </body>

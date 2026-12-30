@@ -351,14 +351,15 @@ impl MeridianApp {
                         });
                     });
             } else {
-                // One fixed grid for header and rows, with errors spanning all columns.
+                // One fixed grid for header and rows; rows stay single-height and errors open in an overlay.
                 let gap = ui.spacing().item_spacing.x;
                 let handle_w = 24.0;
-                let grid_w = (ui.available_width() - 20.0 - handle_w - 4.0 * gap).max(280.0);
-                let build_w = grid_w * 0.38;
-                let rev_w = grid_w * 0.27;
-                let kit_w = grid_w * 0.19;
-                let status_w = (grid_w - build_w - rev_w - kit_w).max(0.0);
+                let action_w = 68.0;
+                let grid_w = (ui.available_width() - 20.0 - handle_w - action_w - 5.0 * gap).max(320.0);
+                let build_w = grid_w * 0.32;
+                let rev_w = grid_w * 0.21;
+                let kit_w = grid_w * 0.16;
+                let status_w = (grid_w - build_w - rev_w - kit_w).max(140.0);
                 Frame::new().inner_margin(Margin::symmetric(10, 0)).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         cell(ui, handle_w, 20.0, |_| {});
@@ -367,6 +368,7 @@ impl MeridianApp {
                             (rev_w, "COMMIT/TAG"),
                             (kit_w, "TEST KIT"),
                             (status_w, "STATUS"),
+                            (action_w, "ACTION"),
                         ] {
                             cell(ui, width, 20.0, |ui| widgets::section_label(ui, &p, label));
                         }
@@ -385,6 +387,10 @@ impl MeridianApp {
                             let id_key = queue_row_key(row, index);
                             let selected = queue_selected.contains(&id_key);
                             let dragging = queue_drag.as_ref().is_some_and(|drag| drag.id == id_key);
+                            let last_result = s(row, "lastResult").trim().to_string();
+                            let show_open = open_errors.contains(&id_key);
+                            let active = queue_row_active(row);
+                            let mut child_clicked = false;
                             let (response, handle) = widgets::table_row(ui, &p, ("queue_row", index), 42.0, selected, |ui| {
                                 let handle = cell(ui, handle_w, 42.0, |ui| drag_handle(ui, &p, &id_key, dragging));
                                 let name = if s(row, "name").is_empty() { s(row, "slug") } else { s(row, "name") };
@@ -403,7 +409,32 @@ impl MeridianApp {
                                 });
                                 cell(ui, status_w, 42.0, |ui| {
                                     let (label, tone) = queue_label(row);
-                                    widgets::status_badge(ui, &p, &label, tone, true);
+                                    let badge = widgets::status_badge(ui, &p, &label, tone, true);
+                                    if !last_result.is_empty() {
+                                        let badge_click = ui
+                                            .interact(badge.rect, ui.make_persistent_id(("queue_status_click", &id_key)), egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("Show full result");
+                                        let link_click = widgets::link_button(ui, &p, if show_open { "Hide" } else { "Show full" }, true)
+                                            .on_hover_text("Show full result details")
+                                            .clicked();
+                                        if badge_click.clicked() || link_click {
+                                            child_clicked = true;
+                                            if show_open { open_errors.remove(&id_key); } else { open_errors.insert(id_key.clone()); }
+                                        }
+                                    }
+                                });
+                                cell(ui, action_w, 42.0, |ui| {
+                                    let remove = widgets::small_button(ui, &p, "Remove", ButtonKind::Danger, !active);
+                                    let remove = if active {
+                                        remove.on_disabled_hover_text("This build is running. Stop it before removing it from the queue.")
+                                    } else {
+                                        remove.on_hover_text("Remove from the run queue")
+                                    };
+                                    if remove.clicked() {
+                                        child_clicked = true;
+                                        queue_request = Some(("remove", vec![id_key.clone()]));
+                                    }
                                 });
                                 handle
                             });
@@ -424,7 +455,7 @@ impl MeridianApp {
                             if handle.drag_stopped() {
                                 drag_stopped = true;
                             }
-                            if response.clicked() {
+                            if response.clicked() && !child_clicked {
                                 if queue_selected.contains(&id_key) {
                                     queue_selected.remove(&id_key);
                                 } else {
@@ -443,53 +474,33 @@ impl MeridianApp {
                                 } else {
                                     "Remove".to_string()
                                 };
-                                if widgets::small_button(ui, &p, &label, ButtonKind::Danger, true)
-                                    .on_hover_text("Remove from the run queue")
-                                    .clicked()
-                                {
+                                let remove = widgets::small_button(ui, &p, &label, ButtonKind::Danger, !active);
+                                let remove = if active {
+                                    remove.on_disabled_hover_text("This build is running. Stop it before removing it from the queue.")
+                                } else {
+                                    remove.on_hover_text("Remove from the run queue")
+                                };
+                                if remove.clicked() {
                                     queue_request = Some(("remove", remove_ids.clone()));
                                     ui.close_menu();
                                 }
                             });
-                            let last_result = s(row, "lastResult").trim();
-                            if !last_result.is_empty() {
-                                let is_error = {
-                                    let st = s(row, "status").to_ascii_lowercase();
-                                    st.contains("error") || st.contains("fail") || st.contains("cancel")
-                                };
-                                let expanded = open_errors.contains(&id_key);
-                                let tone = if is_error { Tone::Red } else { Tone::Amber };
-                                let (_, _, fg) = p.tone(tone);
-                                Frame::new()
-                                    .fill(fg.gamma_multiply(0.055))
-                                    .corner_radius(egui::CornerRadius::same(5))
-                                    .inner_margin(Margin::symmetric(10, 5))
-                                    .show(ui, |ui| {
-                                        let width = ui.available_width();
-                                        ui.set_min_width(width);
-                                        let mut toggle = false;
-                                        ui.horizontal(|ui| {
-                                            let msg_w = (ui.available_width() - widgets::COMPACT_ACTION_WIDTH - ui.spacing().item_spacing.x).max(80.0);
-                                            ui.allocate_ui_with_layout(Vec2::new(msg_w, 22.0), Layout::left_to_right(Align::Center), |ui| {
-                                                let message = Label::new(RichText::new(last_result).font(crate::theme::regular(11.5)).color(fg)).selectable(false);
-                                                ui.add(if expanded { message.wrap() } else { message.truncate() });
-                                            });
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                toggle = widgets::link_button(ui, &p, if expanded { "Show less" } else { "Show full" }, true).clicked();
-                                            });
-                                        });
-                                        if toggle {
-                                            if expanded {
-                                                open_errors.remove(&id_key);
-                                            } else {
-                                                open_errors.insert(id_key.clone());
-                                            }
-                                        }
-                                    });
-                                ui.add_space(3.0);
-                            }
                         }
                     });
+                if let Some(open_id) = open_errors.iter().next().cloned() {
+                    if let Some((_, anchor)) = row_rects.iter().find(|(id, _)| *id == open_id) {
+                        if let Some(row) = queue_for_ui
+                            .iter()
+                            .enumerate()
+                            .find(|(index, row)| queue_row_key(row, *index) == open_id)
+                            .map(|(_, row)| row)
+                        {
+                            if draw_queue_error_popover(ui.ctx(), &p, &open_id, row, *anchor) {
+                                open_errors.remove(&open_id);
+                            }
+                        }
+                    }
+                }
                 if let Some(mut drag) = queue_drag.clone() {
                     if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                         drag.slot = row_rects.iter().filter(|(_, rect)| pos.y > rect.center().y).count();
@@ -617,6 +628,68 @@ fn queue_row_key(row: &Value, index: usize) -> String {
     } else {
         id.to_string()
     }
+}
+
+/// Only the row that is running or being built may not be removed from the queue.
+fn queue_row_active(row: &Value) -> bool {
+    matches!(s(row, "status").trim().to_ascii_lowercase().as_str(), "running" | "active" | "building")
+}
+
+/// Compact anchored popover for a queue row's full error/result text. Returns true to close it.
+fn draw_queue_error_popover(
+    ctx: &egui::Context,
+    p: &Palette,
+    id_key: &str,
+    row: &Value,
+    anchor: egui::Rect,
+) -> bool {
+    let last_result = s(row, "lastResult").trim();
+    if last_result.is_empty() {
+        return false;
+    }
+    let is_error = {
+        let st = s(row, "status").to_ascii_lowercase();
+        st.contains("error") || st.contains("fail") || st.contains("cancel")
+    };
+    let tone = if is_error { Tone::Red } else { Tone::Amber };
+    let screen = ctx.screen_rect();
+    let width = 400.0_f32.min((screen.width() - 24.0).max(240.0));
+    let est_height = 150.0;
+    let x = (anchor.right() - width).clamp(screen.left() + 8.0, (screen.right() - width - 8.0).max(screen.left() + 8.0));
+    let y = if anchor.bottom() + est_height > screen.bottom() - 8.0 {
+        (anchor.top() - est_height - 4.0).max(screen.top() + 8.0)
+    } else {
+        anchor.bottom() + 4.0
+    };
+    let mut closed = false;
+    egui::Area::new(egui::Id::new(("queue_error_popover", id_key)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(x, y))
+        .movable(false)
+        .interactable(true)
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(p.card)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.horizontal(|ui| {
+                        widgets::status_badge(ui, p, if is_error { "Error" } else { "Note" }, tone, false);
+                        let name = if s(row, "name").is_empty() { s(row, "slug") } else { s(row, "name") };
+                        ui.add(Label::new(RichText::new(name).size(13.0).color(p.text)).truncate().selectable(false));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if widgets::link_button(ui, p, "Close", true).clicked() {
+                                closed = true;
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(Label::new(RichText::new(last_result).size(12.0).color(p.text)).wrap().selectable(true));
+                });
+        });
+    closed || ctx.input(|i| i.key_pressed(egui::Key::Escape))
 }
 
 /// Whether this row runs, and with a kit that records with PresentMon. A Freecam flight does not use it.
@@ -877,11 +950,21 @@ mod live_tests {
 #[cfg(test)]
 mod queue_tests {
     use super::{
-        console_body_height, drag_target, needs_presentmon, queue_rows_height, selected_pause_label, BenchUi,
-        LIVE_LOG_LIMIT,
+        console_body_height, drag_target, needs_presentmon, queue_row_active, queue_rows_height,
+        selected_pause_label, BenchUi, LIVE_LOG_LIMIT,
     };
     use crate::theme::Tone;
     use serde_json::json;
+
+    #[test]
+    fn only_the_running_or_building_row_cannot_be_removed() {
+        for status in ["Running", "running", "Active", "building"] {
+            assert!(queue_row_active(&json!({"status": status})), "{status}");
+        }
+        for status in ["Queued", "Paused", "Error", "Cancelled", "Done", "ready", ""] {
+            assert!(!queue_row_active(&json!({"status": status})), "{status}");
+        }
+    }
 
     #[test]
     fn only_rows_that_run_with_presentmon_need_it() {

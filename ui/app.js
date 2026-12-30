@@ -30,7 +30,6 @@
   let completedFlight = false;
   let renderedView = null;
   let settingsDraft = {};
-  let toastTimer = null;
   let liveLogLines = [];
   let liveLogFrame = 0; // the frame that will show the new lines, when one is asked for
   let benchNotice = "";
@@ -54,6 +53,10 @@
   let pcSpec = {};
   let capture = null;
   const reportLog = []; // more lines than the console shows, for "Report Issue"
+  let confirmResolver = null;
+  let confirmTrigger = null;
+  let queueErrorId = null;
+  let queueErrorTrigger = null;
 
   function pushLiveLog(text) {
     const now = new Date();
@@ -92,7 +95,7 @@
         // it exits, so the queue row never becomes a failed run. Surface the same yellow
         // banner with the Fix Permissions (Admin) button for those blocks too.
         if (/STOP:/i.test(line) && (PERM_BLOCK_RE.test(line) || /no frame times/i.test(line))) {
-          benchNotice = line;
+          showBenchNotice(line);
           renderAll();
         }
       });
@@ -139,8 +142,8 @@
         pushLiveLog("[run:completed] " + JSON.stringify(payload));
         await refreshState();
         if (payload.freecam) {
-          freecamNotice = payload.ok ? "" : payload.reason || "The freecam flight did not finish.";
           await loadFreecam();
+          showFreecamNotice(payload.ok ? "" : payload.reason || "The freecam flight did not finish.");
           const zips = (payload.zips || []).map((zip) => ` Results ZIP: ${cleanPath(zip)}`).join("");
           toast(`${payload.ok ? "Freecam flight complete." : payload.reason || "The freecam flight did not finish."}${zips}`);
           if (payload.zips?.length) showRunCard(payload.zips[payload.zips.length - 1], payload);
@@ -381,8 +384,9 @@
           res = await tauriInvoke("pause_resume_queue", { ids });
         } else if (action === "remove") {
           if (!ids.length) return { ok: false, message: "Select a queued item first." };
-          for (const id of ids) await tauriInvoke("remove_queue_item", { id });
-          res = { ok: true, message: "Queue item removed" };
+          let last = null;
+          for (const id of ids) last = await tauriInvoke("remove_queue_item", { id });
+          res = last && last.ok !== false ? last : { ok: true, message: "Queue item removed" };
         } else if (action === "run_selected") {
           const item = (state?.queue || []).find((q) => ids.includes(q.id));
           if (!item) return { ok: false, message: "Select a queued item first." };
@@ -500,13 +504,149 @@
     return (window.pywebview && window.pywebview.api) ? window.pywebview.api : null;
   }
 
-  function toast(message) {
-    const el = $("#toast");
-    if (!el) return;
-    el.textContent = String(message || "");
-    el.classList.remove("hidden");
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+  // Toasts live in one fixed overlay stack, so showing or dismissing one never shifts the page.
+  function toast(message, options = {}) {
+    const stack = $("#toastStack");
+    const text = String(message ?? "").trim();
+    if (!stack || !text) return;
+    const item = document.createElement("div");
+    item.className = "toast" + (options.tone ? ` toast-${options.tone}` : "");
+    item.setAttribute("role", "status");
+    const body = document.createElement("span");
+    body.className = "toast-text";
+    body.textContent = text;
+    const dismiss = document.createElement("button");
+    dismiss.type = "button";
+    dismiss.className = "toast-dismiss";
+    dismiss.setAttribute("aria-label", "Dismiss notification");
+    dismiss.title = "Dismiss";
+    dismiss.textContent = "\u00d7";
+    const remove = () => {
+      clearTimeout(item._timer);
+      if (item.isConnected) item.remove();
+    };
+    dismiss.onclick = remove;
+    item.append(body, dismiss);
+    stack.appendChild(item);
+    while (stack.children.length > 5) stack.firstElementChild.remove();
+    const ms = Number.isFinite(options.duration) ? options.duration : 4200;
+    item._timer = setTimeout(remove, ms);
+  }
+
+  // Fixed backdrop + centered dialog for destructive prompts. Escape / Cancel resolve false,
+  // and focus returns to the control that opened it.
+  function confirmDialog(options = {}) {
+    const backdrop = $("#confirmBackdrop");
+    const title = $("#confirmTitle");
+    const message = $("#confirmMessage");
+    const ok = $("#confirmOk");
+    const cancel = $("#confirmCancel");
+    if (!backdrop || !title || !message || !ok || !cancel) return Promise.resolve(false);
+    if (confirmResolver) finishConfirm(false);
+    const opts = typeof options === "string" ? { message: options } : (options || {});
+    const active = document.activeElement;
+    confirmTrigger = opts.trigger && opts.trigger.isConnected ? opts.trigger : (active && active !== document.body ? active : null);
+    title.textContent = opts.title || "Confirm";
+    message.textContent = String(opts.message || "");
+    ok.textContent = opts.confirmLabel || "Confirm";
+    ok.className = "btn " + (opts.danger === false ? "btn-primary" : "btn-danger");
+    ok.hidden = opts.hideConfirm === true;
+    cancel.textContent = opts.cancelLabel || "Cancel";
+    cancel.hidden = opts.hideCancel === true;
+    backdrop.classList.remove("hidden");
+    (opts.hideCancel ? ok : cancel).focus();
+    return new Promise((resolve) => { confirmResolver = resolve; });
+  }
+
+  function confirmIsOpen() {
+    const backdrop = $("#confirmBackdrop");
+    return Boolean(backdrop && !backdrop.classList.contains("hidden"));
+  }
+
+  function finishConfirm(confirmed) {
+    const resolve = confirmResolver;
+    confirmResolver = null;
+    const backdrop = $("#confirmBackdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+    const trigger = confirmTrigger;
+    confirmTrigger = null;
+    if (resolve) resolve(Boolean(confirmed));
+    if (trigger && trigger.isConnected && typeof trigger.focus === "function") {
+      try { trigger.focus({ preventScroll: true }); } catch (_) { try { trigger.focus(); } catch (_) {} }
+    }
+  }
+
+  function queueErrorRow(id) {
+    return (state?.queue || []).find((row) => String(row.id) === String(id)) || null;
+  }
+
+  function queueRowIsActive(row) {
+    const status = String((row && row.status) || "").trim().toLowerCase();
+    return status === "running" || status === "active" || status === "building";
+  }
+
+  function openQueueErrorPopover(id, trigger) {
+    const row = queueErrorRow(id);
+    const pop = $("#queueErrorPopover");
+    if (!row || !pop) return;
+    const detail = String(row.lastResult || "").trim();
+    if (!detail) return;
+    const isError = /error|fail|cancel/i.test(String(row.status || ""));
+    const tag = $("#queueErrorTag");
+    if (tag) {
+      tag.textContent = isError ? "Error" : "Note";
+      tag.classList.toggle("is-error", isError);
+    }
+    const title = $("#queueErrorTitle");
+    if (title) title.textContent = row.name || row.slug || "Run Queue";
+    const msg = $("#queueErrorMsg");
+    if (msg) msg.textContent = detail;
+    const actions = $("#queueErrorActions");
+    if (actions) actions.innerHTML = PERM_BLOCK_RE.test(detail) ? permFixButtonHtml(detail) : "";
+    queueErrorId = String(id);
+    queueErrorTrigger = trigger || null;
+    pop.classList.remove("hidden");
+    $$("[data-queue-error-open]").forEach((el) => {
+      el.setAttribute("aria-expanded", el.dataset.queueErrorOpen === queueErrorId ? "true" : "false");
+    });
+    positionQueueErrorPopover(trigger || pop);
+    pop.focus({ preventScroll: true });
+  }
+
+  function positionQueueErrorPopover(anchor) {
+    const pop = $("#queueErrorPopover");
+    if (!pop || pop.classList.contains("hidden")) return;
+    const margin = 12;
+    const rect = anchor && typeof anchor.getBoundingClientRect === "function"
+      ? anchor.getBoundingClientRect()
+      : { left: margin, right: margin, top: margin, bottom: margin };
+    const viewportW = window.innerWidth || document.documentElement.clientWidth || 1024;
+    const viewportH = window.innerHeight || document.documentElement.clientHeight || 768;
+    const width = Math.min(440, viewportW - margin * 2);
+    pop.style.width = `${width}px`;
+    const height = pop.offsetHeight || 120;
+    let left = rect.right - width;
+    if (left < margin) left = margin;
+    if (left + width > viewportW - margin) left = viewportW - width - margin;
+    let top = rect.bottom + 8;
+    if (top + height > viewportH - margin) top = rect.top - height - 8;
+    if (top < margin) top = margin;
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  }
+
+  function closeQueueErrorPopover(restoreFocus = true) {
+    const pop = $("#queueErrorPopover");
+    if (!pop) return;
+    const wasOpen = !pop.classList.contains("hidden");
+    pop.classList.add("hidden");
+    $$("[data-queue-error-open]").forEach((el) => el.setAttribute("aria-expanded", "false"));
+    const trigger = queueErrorTrigger;
+    queueErrorId = null;
+    queueErrorTrigger = null;
+    if (wasOpen && restoreFocus && trigger && trigger.isConnected && typeof trigger.focus === "function") {
+      try { trigger.focus({ preventScroll: true }); } catch (_) { try { trigger.focus(); } catch (_) {} }
+    }
   }
 
   function gateBase(value) {
@@ -705,12 +845,19 @@
   let allowNotice = ""; // what the button did, until Meridian is closed
 
   async function allowWithoutAdmin(btn) {
-    if (!window.confirm("Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.")) return;
+    const confirmed = await confirmDialog({
+      title: "Allow without administrator rights",
+      message: "Meridian adds your Windows account to the Windows group \"Performance Log Users\". Every program you start can then record performance data of this PC without administrator rights.\n\nWindows asks for administrator approval once. Sign out of Windows and back in afterwards.",
+      confirmLabel: "Continue",
+      trigger: btn,
+    });
+    if (!confirmed) return;
     btn.disabled = true;
     const result = await call("allow_without_admin");
     btn.disabled = false;
     if (!result || !result.ok) return;
-    allowNotice = benchNotice = result.message;
+    allowNotice = result.message;
+    showBenchNotice(result.message);
     renderAll();
   }
 
@@ -732,9 +879,8 @@
       const res = await bridge.repair_results_permissions(paths);
       const message = res && res.message ? res.message : "Permission reset finished";
       if (res && res.ok) {
-        // Inline status: the yellow banner swaps to the repair result, and Run Selected
-        // can be clicked again right away.
-        benchNotice = message;
+        // The fixed notice swaps to the repair result, and Run Selected can be clicked again right away.
+        showBenchNotice(message);
         renderAll();
       }
       toast(message);
@@ -751,6 +897,10 @@
   // The button appears in several rendered views (queue rows, inline notices), so the
   // click is delegated once at document level instead of wired per render.
   document.addEventListener("click", (ev) => {
+    const dismissNotice = ev.target.closest("[data-dismiss-bench-notice]");
+    if (dismissNotice) { showBenchNotice(""); return; }
+    const dismissFreecam = ev.target.closest("[data-dismiss-freecam-notice]");
+    if (dismissFreecam) { showFreecamNotice(""); return; }
     const btn = ev.target.closest("[data-fix-perms]");
     if (btn) fixPermissions(btn);
     const allow = ev.target.closest("[data-allow-no-admin]");
@@ -809,10 +959,11 @@
   function showBenchNotice(message) {
     benchNotice = message || "";
     const el = $("#benchInlineNotice");
-    if (el) {
-      el.innerHTML = noticeHtml(benchNotice);
-      el.classList.toggle("hidden", !benchNotice);
-    }
+    if (!el) return;
+    el.innerHTML = benchNotice
+      ? `<div class="notice-body">${noticeHtml(benchNotice)}</div><button class="icon-btn notice-close" type="button" data-dismiss-bench-notice="1" aria-label="Dismiss notice" title="Dismiss">\u00d7</button>`
+      : "";
+    el.classList.toggle("hidden", !benchNotice);
   }
 
   function hardwareSpec() {
@@ -923,7 +1074,6 @@
     return `<div class="view benchmarks-view">
       ${renderHardwareStrip()}
       ${renderRunSetupBar()}
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
       <div class="glass-card status-strip" id="statusStrip">
         <div class="strip-title">LIVE RUN STATUS</div>
         <span class="state" id="liveState">IDLE</span>
@@ -1033,7 +1183,14 @@
         const list = (rows) => rows.slice(0, 12).map(line).concat(rows.length > 12 ? [`and ${rows.length - 12} more`] : []);
         const left = skipped.length ? ["", "These stay, because other files are in them or they cannot be checked:", ...list(skipped)] : [];
         if (!files) {
-          if (left.length) window.alert(["There is no shader cache to delete.", ...left].join("\n"));
+          if (left.length) await confirmDialog({
+            title: "There is no shader cache to delete.",
+            message: left.join("\n"),
+            confirmLabel: "OK",
+            hideCancel: true,
+            danger: false,
+            trigger: btn,
+          });
           else toast(oldOnly ? "Old builds have no shader caches." : "There are no shader caches.");
           return;
         }
@@ -1041,7 +1198,9 @@
           `Delete ${preview.report.gb.toFixed(2)} GB of shader caches (${files.toLocaleString("en-US")} files)?`, "", ...list(caches), ...left, "",
           "Games, saves, builds and results stay. The next run of these builds makes their shaders again, so it takes longer to start.",
         ];
-        if (window.confirm(question.join("\n"))) await call("clean_shader_caches", oldOnly, false);
+        if (await confirmDialog({ title: "Clean shader caches", message: question.join("\n"), confirmLabel: "Delete caches", trigger: btn })) {
+          await call("clean_shader_caches", oldOnly, false);
+        }
       } finally {
         cleanButtons.forEach((other) => { other.disabled = Boolean(state.live && state.live.running); });
       }
@@ -1289,13 +1448,11 @@
     </div>`;
     if (tab === "browser") {
       return `<div class="view builds-view">
-        <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
         ${tabs}
         ${renderForgeBrowser()}
       </div>`;
     }
     return `<div class="view builds-view">
-      <div class="glass-card inline-notice ${benchNotice ? "" : "hidden"}" id="benchInlineNotice" role="status">${noticeHtml(benchNotice)}</div>
       ${tabs}
       <div class="glass-card build-config-card" id="buildConfigPanel">${renderBuildConfigPanel()}</div>
       <div class="glass-card builds-list-card">
@@ -1784,7 +1941,7 @@
           "Results stay. A program you added from another folder stays too.",
         ];
         if (folder) confirmLines.push("", `Program: ${folder}`);
-        if (!window.confirm(confirmLines.join("\n"))) return;
+        if (!await confirmDialog({ title: "Remove build", message: confirmLines.join("\n"), confirmLabel: "Remove from Meridian", trigger: btn })) return;
         const result = await call("delete_build", slug);
         if (result && result.ok) {
           if (selectedBuildSlug === slug) selectedBuildSlug = null;
@@ -1796,7 +1953,7 @@
     if (consoleEl) consoleEl.scrollTop = consoleEl.scrollHeight;
   }
 
-  function queueStatusBadge(row) {
+  function queueStatusBadge(row, detail = null) {
     const raw = String((row && row.status) || "").trim();
     const lower = raw.toLowerCase();
     let label = "Ready";
@@ -1809,6 +1966,10 @@
     else if (lower === "paused") { label = "Paused"; cls = "paused"; }
     else if (lower === "queued" || lower === "ready" || lower === "") { label = "Ready"; cls = "ready"; }
     else { label = raw; cls = "neutral"; }
+    if (detail) {
+      const expanded = queueErrorId === String(detail.id) ? "true" : "false";
+      return `<button type="button" class="queue-badge queue-badge-btn ${cls}" data-queue-error-open="${esc(detail.id)}" aria-haspopup="dialog" aria-expanded="${expanded}" title="Show ${detail.isError ? "error" : "result"} details"><i aria-hidden="true"></i>${esc(label)}</button>`;
+    }
     return `<span class="queue-badge ${cls}"><i aria-hidden="true"></i>${esc(label)}</span>`;
   }
 
@@ -1825,26 +1986,23 @@
     const body = rows.length ? rows.map((row) => {
       const err = String(row.lastResult || "").trim();
       const selected = selectedQueue.has(row.id);
-      const main = `<tr data-queue-id="${esc(row.id)}" class="queue-row ${selected ? "selected" : ""}">
+      const active = queueRowIsActive(row);
+      const isError = /error|fail|cancel/i.test(String(row.status || ""));
+      const badge = queueStatusBadge(row, err ? { id: row.id, isError } : null);
+      const showFull = err ? `<button class="link-btn queue-error-link" type="button" data-queue-error-open="${esc(row.id)}" aria-haspopup="dialog" aria-expanded="${queueErrorId === String(row.id) ? "true" : "false"}" title="Show full ${isError ? "error" : "result"}">Show full</button>` : "";
+      const remove = `<button class="btn btn-sm btn-danger queue-row-remove" type="button" data-queue-remove="${esc(row.id)}" ${active
+        ? 'disabled aria-disabled="true" title="This build is running. Stop it before removing it from the queue."'
+        : 'title="Remove from the run queue. Build files stay on disk."'}>Remove</button>`;
+      return `<tr data-queue-id="${esc(row.id)}" class="queue-row ${selected ? "selected" : ""}">
         <td class="queue-build-cell"><strong>${esc(row.name)}</strong><div class="build-meta">${esc(row.slug)}</div></td>
         <td class="mono queue-ref-cell">${esc(row.revision)}</td>
         <td class="queue-kit-cell">${esc(row.testKit)}</td>
-        <td class="queue-status-cell">${queueStatusBadge(row)}</td>
-      </tr>`;
-      if (!err) return main;
-      const isError = /error|fail|cancel/i.test(String(row.status || ""));
-      const tag = isError ? "Error" : "Note";
-      return `${main}<tr class="queue-error-row" data-queue-error-row="${esc(row.id)}">
-        <td colspan="4"><div class="queue-error-box">
-          <span class="queue-error-tag ${isError ? "is-error" : ""}">${tag}</span>
-          <span class="queue-error-msg" title="${esc(err)}">${esc(err)}</span>
-          ${PERM_BLOCK_RE.test(err) ? permFixButtonHtml(err) : ""}
-          <button class="link-btn queue-error-toggle" type="button" data-queue-error-toggle="${esc(row.id)}" aria-expanded="false">Show full</button>
-        </div></td>
+        <td class="queue-status-cell"><div class="queue-status-wrap">${badge}${showFull}</div></td>
+        <td class="queue-actions-cell">${remove}</td>
       </tr>`;
     }).join("") : "";
     const table = rows.length ? `<div class="table-wrap queue-table-wrap"><table class="queue-table">
-        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th></tr></thead>
+        <thead><tr><th>Build</th><th>Commit/Tag</th><th>Test Kit</th><th>Status</th><th>Action</th></tr></thead>
         <tbody>${body}</tbody>
       </table></div>` : `<div class="queue-empty">
         <div class="queue-empty-title">Run queue is empty</div>
@@ -1857,7 +2015,7 @@
     return `<div class="glass-card queue-card">
       <div class="queue-head">
         <div><h2 class="card-title">Run Queue</h2>
-        <p class="card-sub">Select rows to reorder, pause, remove or run.</p></div>
+        <p class="card-sub">Select rows to reorder, pause or run, or remove one row with its button.</p></div>
         <span class="queue-count">${rows.length} ${rows.length === 1 ? "build" : "builds"}</span>
       </div>
       ${table}
@@ -1867,7 +2025,7 @@
           <button class="btn btn-sm" data-queue-action="up">Up</button>
           <button class="btn btn-sm" data-queue-action="down">Down</button>
           <button class="btn btn-sm" data-queue-action="pause">Pause / Resume</button>
-          <button class="btn btn-sm btn-danger" data-queue-action="remove">Remove</button>
+          <button class="btn btn-sm btn-danger" data-queue-action="remove">Remove Selected</button>
         </div>
         <div class="toolbar-group">
           <button class="btn btn-sm" data-queue-action="run_selected">Run Selected</button>
@@ -1891,14 +2049,31 @@
         if (!starting) startCall("queue_action", "run_selected", [row.dataset.queueId]);
       };
     });
-    $$("[data-queue-error-toggle]", $("#viewRoot")).forEach((btn) => {
+    $$("[data-queue-error-open]", $("#viewRoot")).forEach((btn) => {
       btn.onclick = (event) => {
         event.stopPropagation();
-        const row = btn.closest("tr");
-        if (!row) return;
-        const open = row.classList.toggle("expanded");
-        btn.setAttribute("aria-expanded", open ? "true" : "false");
-        btn.textContent = open ? "Show less" : "Show full";
+        const id = btn.dataset.queueErrorOpen;
+        if (queueErrorId === String(id)) closeQueueErrorPopover(true);
+        else openQueueErrorPopover(id, btn);
+      };
+    });
+    $$("[data-queue-remove]", $("#viewRoot")).forEach((btn) => {
+      btn.onclick = async (event) => {
+        event.stopPropagation();
+        if (btn.disabled) return;
+        const id = btn.dataset.queueRemove;
+        const row = queueErrorRow(id);
+        if (!row || queueRowIsActive(row)) return;
+        btn.disabled = true;
+        try {
+          const result = await call("queue_action", "remove", [id]);
+          if (!result || result.ok === false) {
+            if (btn.isConnected && queueErrorRow(id)) btn.disabled = false;
+          }
+        } catch (err) {
+          btn.disabled = false;
+          toast(String(err && err.message ? err.message : err));
+        }
       };
     });
     $$("[data-queue-action]", $("#viewRoot")).forEach((btn) => {
@@ -1909,6 +2084,7 @@
           toast("Select a queue item first");
           return;
         }
+        if (action === "run_queue") toast("Preparing queued runs.");
         if (action !== "run_selected" && action !== "run_queue") call("queue_action", action, ids);
         else if (!starting) startCall("queue_action", action, ids);
       };
@@ -2557,8 +2733,10 @@
     const brokenNotice = broken.length
       ? `Warning: ${broken.map((item) => `${item.label || "run"} (${item.status || "no readable results"})`).join(", ")} could not be read, so it contributes no results.`
       : "";
-    const notices = `${staleNotice ? `<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>` : ""}
-      ${brokenNotice ? `<div class="glass-card inline-notice" role="alert">${esc(brokenNotice)}</div>` : ""}`;
+    const noticeParts = [];
+    if (staleNotice) noticeParts.push(`<div class="glass-card inline-notice" role="status">${esc(staleNotice)}</div>`);
+    if (brokenNotice) noticeParts.push(`<div class="glass-card inline-notice" role="alert">${esc(brokenNotice)}</div>`);
+    const notices = noticeParts.length ? `<div class="fixed-notices">${noticeParts.join("")}</div>` : "";
     if (resultsMode === "compare") return renderCompare("savegame", runs.map(kitEntry));
     if (resultsMode === "ranking") {
       return runs.length ? `${notices}${renderRanking(runs, openRun || defaultRunForList)}${renderKitHistory(data.history || [], passNames, activePass)}`
@@ -3584,7 +3762,6 @@
           <button class="btn" id="freecamAbort" ${running ? "" : "disabled"}>Abort</button>
           <button class="link-btn" id="freecamConsoleLink">Live Console</button>
         </div>
-        <div class="flight-why ${freecamNotice ? "" : "hidden"}" id="freecamNotice" role="status">${noticeHtml(freecamNotice)}</div>
         <div class="glass-card status-strip" id="statusStrip">
           <div class="strip-title">LIVE RUN STATUS</div>
           <span class="state" id="liveState">IDLE</span>
@@ -3605,7 +3782,12 @@
   function showFreecamNotice(message) {
     freecamNotice = message || "";
     const el = $("#freecamNotice");
-    if (el) { el.innerHTML = noticeHtml(freecamNotice); el.classList.toggle("hidden", !freecamNotice); }
+    if (el) {
+      el.innerHTML = freecamNotice
+        ? `<div class="notice-body">${noticeHtml(freecamNotice)}</div><button class="icon-btn notice-close" type="button" data-dismiss-freecam-notice="1" aria-label="Dismiss notice" title="Dismiss">\u00d7</button>`
+        : "";
+      el.classList.toggle("hidden", !freecamNotice);
+    }
   }
 
   function setFreecamRunning(running) {
@@ -3619,9 +3801,16 @@
   function wireFreecam() {
     const on = (sel, event, fn) => { const el = $(sel); if (el) el[event] = () => fn(el); };
     on("#freecamRoute", "onchange", async (el) => { await call("set_freecam_route", el.value); await loadFreecam(); });
-    on("#freecamRouteDelete", "onclick", async () => {
+    on("#freecamRouteDelete", "onclick", async (deleteBtn) => {
       const route = freecam.routes.find((r) => r.file === freecam.route);
-      if (!route || !window.confirm(`Delete the route "${route.name}"? This cannot be undone. Results of earlier flights stay.`)) return;
+      if (!route) return;
+      const confirmed = await confirmDialog({
+        title: "Delete route",
+        message: `Delete the route "${route.name}"? This cannot be undone. Results of earlier flights stay.`,
+        confirmLabel: "Delete route",
+        trigger: deleteBtn,
+      });
+      if (!confirmed) return;
       await call("delete_route", route.file);
       await loadFreecam();
     });
@@ -3636,9 +3825,19 @@
     on("#recorderRecord", "onclick", () => call("tell_recorder", "record"));
     on("#recorderEnd", "onclick", () => call("tell_recorder", "end"));
     on("#recorderSave", "onclick", () => call("tell_recorder", "save", routeName));
-    on("#recorderDiscard", "onclick", () => { if (window.confirm("Discard this recording?")) call("tell_recorder", "discard"); });
-    on("#recorderClose", "onclick", () => {
-      if (recorder.phase === "recorded" && !window.confirm("The recording is not saved. Close the recorder and lose it?")) return;
+    on("#recorderDiscard", "onclick", async (discardBtn) => {
+      if (await confirmDialog({ title: "Discard recording", message: "Discard this recording?", confirmLabel: "Discard", trigger: discardBtn })) call("tell_recorder", "discard");
+    });
+    on("#recorderClose", "onclick", async (closeBtn) => {
+      if (recorder.phase === "recorded") {
+        const confirmed = await confirmDialog({
+          title: "Close recorder",
+          message: "The recording is not saved. Close the recorder and lose it?",
+          confirmLabel: "Close recorder",
+          trigger: closeBtn,
+        });
+        if (!confirmed) return;
+      }
       call("tell_recorder", "stop");
     });
     on("#freecamBuild", "onchange", (el) => { freecamForm.slug = el.value; });
@@ -4159,7 +4358,13 @@
       if (updateState.busy || !updateState.available) return;
       const bridge = api();
       if (!bridge || typeof bridge.install_app_update !== "function") return;
-      if (!window.confirm(`Install Meridian ${updateState.version}? Meridian will close and restart.`)) return;
+      const confirmed = await confirmDialog({
+        title: "Install update",
+        message: `Install Meridian ${updateState.version}? Meridian will close and restart.`,
+        confirmLabel: "Install and restart",
+        trigger: installUpdate,
+      });
+      if (!confirmed) return;
       updateState = { ...updateState, busy: true, status: `Downloading Meridian ${updateState.version}...`, error: "" };
       syncUpdateCard();
       try {
@@ -4208,6 +4413,7 @@
   function renderView() {
     const root = $("#viewRoot");
     if (!root || !state) return;
+    closeQueueErrorPopover(false);
     // Nearly every action, and news from a run, draws the view again. While the view stays the same, so do the
     // place the person scrolled to and the field they type in. Before, every view but Results and Freecam jumped
     // to the top, and a search box lost the focus in the middle of a word.
@@ -4309,6 +4515,18 @@
     const modalClose = $("#modalClose"); if (modalClose) modalClose.onclick = closeModal;
     const cancel = $("#cancelModal"); if (cancel) cancel.onclick = closeModal;
     const backdrop = $("#modalBackdrop"); if (backdrop) backdrop.onclick = (e) => { if (e.target === backdrop) closeModal(); };
+    const confirmClose = $("#confirmClose"); if (confirmClose) confirmClose.onclick = () => finishConfirm(false);
+    const confirmCancel = $("#confirmCancel"); if (confirmCancel) confirmCancel.onclick = () => finishConfirm(false);
+    const confirmOk = $("#confirmOk"); if (confirmOk) confirmOk.onclick = () => finishConfirm(true);
+    const confirmBackdrop = $("#confirmBackdrop"); if (confirmBackdrop) confirmBackdrop.onclick = (e) => { if (e.target === confirmBackdrop) finishConfirm(false); };
+    const queueErrorClose = $("#queueErrorClose"); if (queueErrorClose) queueErrorClose.onclick = () => closeQueueErrorPopover(true);
+    document.addEventListener("pointerdown", (e) => {
+      if (!queueErrorId) return;
+      if (e.target.closest("#queueErrorPopover") || e.target.closest("[data-queue-error-open]")) return;
+      closeQueueErrorPopover(false);
+    });
+    window.addEventListener("resize", () => { if (queueErrorId) closeQueueErrorPopover(false); });
+    window.addEventListener("scroll", () => { if (queueErrorId) closeQueueErrorPopover(false); }, true);
     const submit = $("#submitUrls");
     if (submit) submit.onclick = async () => {
       const text = $("#buildUrls").value.trim();
@@ -4331,7 +4549,12 @@
     const cardFolder = $("#runCardFolder"); if (cardFolder) cardFolder.onclick = () => openResultZip(completedZip, true);
     const cardZip = $("#runCardZip"); if (cardZip) cardZip.onclick = () => openResultZip(completedZip, false);
     const cardView = $("#runCardView"); if (cardView) cardView.onclick = viewCompletedRun;
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      if (confirmIsOpen()) { finishConfirm(false); return; }
+      if (queueErrorId) { closeQueueErrorPopover(true); return; }
+      closeModal();
+    });
     document.addEventListener("contextmenu", (e) => {
       if (!e.target.closest("input, textarea, [contenteditable='true']")) {
         e.preventDefault();

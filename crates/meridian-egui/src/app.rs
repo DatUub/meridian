@@ -584,13 +584,24 @@ impl MeridianApp {
         refresh
     }
 
-    pub(crate) fn show_notice_bar(&mut self, ui: &mut Ui) {
+    /// Notices are a fixed overlay toast, so showing or dismissing one never shifts the page.
+    pub(crate) fn show_notice_overlay(&mut self, ctx: &Context) {
         let Some(notice) = self.notice.clone() else { return; };
         let p = self.palette.clone();
-        if widgets::notice_banner(ui, &p, &notice.text, notice.tone) {
+        let mut dismiss = false;
+        egui::Area::new(egui::Id::new("meridian_notice_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, [-18.0, 64.0])
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.set_max_width(460.0);
+                dismiss = widgets::notice_banner(ui, &p, &notice.text, notice.tone);
+            });
+        if dismiss {
             self.notice = None;
         }
-        ui.add_space(10.0);
     }
 
     /// Takes the new live status and says whether a run ended since the last one. The Freecam page writes each status it
@@ -725,7 +736,6 @@ impl eframe::App for MeridianApp {
                     .id_salt(("view_scroll", self.view.title(), (self.view == View::Kit).then_some(self.kit_tab), self.view == View::Tools && self.show_mcp))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.show_notice_bar(ui);
                         match self.view {
                             View::Benchmarks => self.view_benchmarks(ui),
                             View::Builds => self.view_builds(ui),
@@ -737,6 +747,7 @@ impl eframe::App for MeridianApp {
                         ui.add_space(20.0);
                     });
             });
+        self.show_notice_overlay(ctx);
         if refresh {
             self.refresh_snapshot(ctx);
         }

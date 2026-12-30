@@ -779,64 +779,71 @@ fn render_my_builds(
     });
     ui.add_space(4.0);
 
-    // Remove confirmation.
+    // Remove confirmation: a fixed centered modal over the page (Escape or No/Enter closes it).
     if let Some(target) = state.confirm_delete.clone() {
-        widgets::card(ui, p, |ui| {
-            ui.horizontal(|ui| {
-                widgets::heading(
-                    ui,
-                    p,
-                    &format!("Remove \"{}\" from Meridian?", target.name),
-                    14.0,
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    widgets::status_badge(ui, p, "Cannot be undone", Tone::Red, false);
+        let modal = egui::Modal::new(egui::Id::new("confirm_delete_build"))
+            .frame(egui::Frame::NONE)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(440.0);
+                widgets::card(ui, p, |ui| {
+                    ui.horizontal(|ui| {
+                        widgets::heading(
+                            ui,
+                            p,
+                            &format!("Remove \"{}\" from Meridian?", target.name),
+                            14.0,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            widgets::status_badge(ui, p, "Cannot be undone", Tone::Red, false);
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        Label::new(RichText::new("This deletes its source, build and shader caches in Meridian's build folder. It cannot be undone, and changes you made to the source there are lost.")
+                            .size(12.0).color(p.muted))
+                            .wrap()
+                            .selectable(false),
+                    );
+                    ui.add_space(4.0);
+                    widgets::muted(
+                        ui,
+                        p,
+                        "Results stay. A program you added from another folder stays too.",
+                        12.0,
+                    );
+                    if !target.folder.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            Label::new(
+                                RichText::new(format!("Program: {}", target.folder))
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(p.dim),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let busy = state.delete_job.is_some();
+                        if widgets::small_button(ui, p, "Remove from Meridian", ButtonKind::Danger, !busy)
+                            .clicked()
+                        {
+                            actions.delete_now = Some(target.clone());
+                        }
+                        if widgets::small_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
+                            actions.cancel_delete = true;
+                        }
+                        if busy {
+                            widgets::muted(ui, p, "Removing build and its files...", 12.0);
+                        }
+                    });
                 });
             });
-            ui.add_space(6.0);
-            ui.add(
-                Label::new(RichText::new("This deletes its source, build and shader caches in Meridian's build folder. It cannot be undone, and changes you made to the source there are lost.")
-                    .size(12.0).color(p.muted))
-                    .wrap()
-                    .selectable(false),
-            );
-            ui.add_space(4.0);
-            widgets::muted(
-                ui,
-                p,
-                "Results stay. A program you added from another folder stays too.",
-                12.0,
-            );
-            if !target.folder.is_empty() {
-                ui.add_space(4.0);
-                ui.add(
-                    Label::new(
-                        RichText::new(format!("Program: {}", target.folder))
-                            .size(11.5)
-                            .monospace()
-                            .color(p.dim),
-                    )
-                    .wrap()
-                    .selectable(false),
-                );
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                let busy = state.delete_job.is_some();
-                if widgets::small_button(ui, p, "Remove from Meridian", ButtonKind::Danger, !busy)
-                    .clicked()
-                {
-                    actions.delete_now = Some(target.clone());
-                }
-                if widgets::small_button(ui, p, "Cancel", ButtonKind::Secondary, true).clicked() {
-                    actions.cancel_delete = true;
-                }
-                if busy {
-                    widgets::muted(ui, p, "Removing build and its files...", 12.0);
-                }
-            });
-        });
-        ui.add_space(4.0);
+        if modal.should_close() {
+            actions.cancel_delete = true;
+        }
     }
 
     // Builds list card.

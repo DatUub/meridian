@@ -1,4 +1,4 @@
-# Packs one bench run into zips\<Name>.zip, under 20 MB: every result file (json, csv, the bench logs),
+# Packs one bench run into zips\<build>-<version>-<ss or sx>.zip, under 20 MB: every result file (json, csv, the bench logs),
 # the screenshots and contact sheets as JPEG, and the game's own logs written during the run (crash logs too).
 # Left out: the save copies (data_*), which are the game's save files, not results, and crash artifacts
 # (*.dmp, *.mdmp, *.etl, *.etl.tmp, *.evtx), which are huge and not a result.
@@ -90,6 +90,7 @@ $runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] } else { '' }
 $biFile = Join-Path $BuildsDir "build-info\$buildKey.json"
 $siteId = $buildKey
 $siteVersion = ''
+$biInfo = $null
 if (Test-Path -LiteralPath $biFile) {
     $biInfo = Get-Content -LiteralPath $biFile -Raw | ConvertFrom-Json
     $siteId = Get-ActivitySiteId $biInfo $buildKey
@@ -99,6 +100,22 @@ $zipStem = if ($siteVersion -and $siteVersion -notmatch '^(latest|main|master|lo
     if ($siteVersion -eq $siteId -or $siteVersion.StartsWith("$siteId-", [StringComparison]::OrdinalIgnoreCase)) { $siteVersion } else { "$siteId-$siteVersion" }
 } else { $siteId }
 $zip = "$zips\$zipStem-$console$runTail.zip"
+# Two builds can come to the same name: two commits of one repository have the same site id and no version. A ZIP
+# there is only replaced by a run of its own build; another build's stays, and this run gets the name of its folder.
+$owner = if ($biInfo -and $biInfo.name) { [string]$biInfo.name } else { $buildKey }
+function Test-OwnZip([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $true }
+    $archive = $null; $reader = $null
+    try {
+        $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+        $entry = $archive.GetEntry('build-info.json')
+        # Without the file it is of a build that the kit knows nothing about, and those have the name of their folder.
+        if (-not $entry) { return (-not $biInfo -and [IO.Path]::GetFileNameWithoutExtension($Path) -eq $Name) }
+        $reader = New-Object IO.StreamReader($entry.Open(), [Text.Encoding]::UTF8)
+        return ([string]($reader.ReadToEnd() | ConvertFrom-Json).name -eq $owner)
+    } catch { return $false } finally { if ($reader) { $reader.Dispose() }; if ($archive) { $archive.Dispose() } }
+}
+for ($n = 1; -not (Test-OwnZip $zip); $n++) { $zip = if ($n -eq 1) { "$zips\$Name.zip" } else { "$zips\$Name-$n.zip" } }
 Add-PackScrubPath $env:LOCALAPPDATA '<LOCALAPPDATA>'
 Add-PackScrubPath $env:APPDATA '<APPDATA>'
 Add-PackScrubPath $env:TEMP '<TEMP>'
@@ -221,7 +238,7 @@ function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap, [bool]$agai
             $packed = Get-Content -LiteralPath "$tmp\build-info.json" -Raw | ConvertFrom-Json
             $packed | Add-Member -NotePropertyName site_id -NotePropertyValue $siteId -Force
             if ($siteVersion) { $packed.version = $siteVersion }
-            ($packed | ConvertTo-Json -Depth 8) | Set-Content -LiteralPath "$tmp\build-info.json" -Encoding utf8
+            [IO.File]::WriteAllText("$tmp\build-info.json", ($packed | ConvertTo-Json -Depth 8), (New-Object System.Text.UTF8Encoding($false)))
         }
     }
     if ($gameLogs.Count -and -not $again) {

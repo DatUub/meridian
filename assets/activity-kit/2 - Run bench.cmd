@@ -4,7 +4,9 @@ rem Frame times need administrator rights: ask Windows for them (you'll see a Ye
 fltmc >nul 2>&1
 if errorlevel 1 (
   echo Asking Windows for administrator rights, needed to record frame times...
-  powershell -NoProfile -Command "try { Start-Process -FilePath '%~f0' -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
+  rem In a variable: a ' in the name of a folder would end the text in the command.
+  set "BENCH_CMD_FILE=%~f0"
+  powershell -NoProfile -Command "try { Start-Process -FilePath $env:BENCH_CMD_FILE -Verb RunAs -ErrorAction Stop; exit 0 } catch { exit 1 }"
   if not errorlevel 1 exit /b
   echo No administrator rights: the bench runs anyway, but without frame times.
   echo.

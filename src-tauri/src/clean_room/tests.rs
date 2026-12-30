@@ -511,6 +511,8 @@ fn shadow_audit_and_crash_diffs_are_privacy_safe() {
     let scrubbed = privacy_safe("open C:\\Users\\Bob\\secret.txt and /home/bob/game.log");
     assert!(!scrubbed.contains("Bob"));
     assert!(!scrubbed.contains("bob"));
+    let twice = super::crash::scrub_pii("C:\\Users\\Bob\\a C:\\Users\\Bob\\b /home/bob/c /home/bob");
+    assert_eq!(twice, "C:\\Users\\<user>\\a C:\\Users\\<user>\\b /home/<user>/c /home/<user>");
 }
 
 #[test]

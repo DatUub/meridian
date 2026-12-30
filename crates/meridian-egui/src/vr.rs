@@ -107,29 +107,36 @@ fn active_runtime_manifest() -> Option<(PathBuf, String)> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let output = std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["query", r"HKLM\SOFTWARE\Khronos\OpenXR\1", "/v", "ActiveRuntime"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if let Some((name, value)) = line.split_once("REG_SZ") {
-                if name.contains("ActiveRuntime") {
-                    let value = value.trim();
-                    if !value.is_empty() {
-                        return Some((PathBuf::from(value), "Windows registry".to_string()));
-                    }
-                }
-            }
+        if let Some(value) = machine_text(r"SOFTWARE\Khronos\OpenXR\1", "ActiveRuntime") {
+            return Some((PathBuf::from(value), "Windows registry".to_string()));
         }
     }
     None
+}
+
+/// A text value of HKEY_LOCAL_MACHINE. Read by Windows itself: this ran `reg` by its name at each start, and Windows
+/// looks for a program with that name beside Meridian first.
+#[cfg(windows)]
+fn machine_text(key: &str, name: &str) -> Option<String> {
+    use std::ffi::c_void;
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(key: *mut c_void, sub_key: *const u16, value: *const u16, flags: u32,
+            kind: *mut u32, data: *mut c_void, bytes: *mut u32) -> i32;
+    }
+    const MACHINE: *mut c_void = 0x8000_0002_u32 as i32 as isize as *mut c_void;
+    const TEXT_ONLY: u32 = 2;
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let mut data = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&data) as u32;
+    let status = unsafe {
+        RegGetValueW(MACHINE, wide(key).as_ptr(), wide(name).as_ptr(), TEXT_ONLY, std::ptr::null_mut(), data.as_mut_ptr().cast(), &mut bytes)
+    };
+    if status != 0 {
+        return None;
+    }
+    let end = data.iter().position(|unit| *unit == 0).unwrap_or(data.len());
+    Some(String::from_utf16_lossy(&data[..end]).trim().to_string()).filter(|text| !text.is_empty())
 }
 
 pub(crate) fn parse_runtime_manifest(text: &str, source: String) -> Option<RuntimeProbe> {
@@ -636,6 +643,13 @@ fn round6(value: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn values_of_the_registry_are_read_without_another_program() {
+        assert!(machine_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "SystemRoot").is_some_and(|root| std::path::Path::new(&root).is_dir()));
+        assert_eq!(machine_text(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "no such value"), None);
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()

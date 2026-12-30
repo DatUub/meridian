@@ -1,0 +1,161 @@
+# Starts a build's own programs without administrator rights. The bench may have them, because PresentMon needs
+# them to record, and a build is a program from anybody. Without administrator rights nothing changes here.
+# The build gets a copy of this program's own token in which the Administrators group only counts for refusals,
+# with the privileges and the integrity level of a normal program: the same account, in the same session. All that
+# it starts itself has the same rights. The flight runner does the same (runner/src/starter/rights.rs).
+function Test-HasAdmin {
+    ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+if (-not ('BenchRights' -as [type])) {
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+
+public sealed class BenchProcess {
+    [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr h, uint ms);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr h, out int code);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr h, uint code);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    readonly IntPtr handle;
+    public BenchProcess(IntPtr handle, int id) { this.handle = handle; Id = id; }
+    ~BenchProcess() { CloseHandle(handle); }
+    public int Id { get; private set; }
+    public IntPtr Handle { get { return handle; } }
+    public bool HasExited { get { return WaitForSingleObject(handle, 0) == 0; } }
+    public bool WaitForExit(int ms) { return WaitForSingleObject(handle, ms < 0 ? 0xFFFFFFFF : (uint)ms) == 0; }
+    public void WaitForExit() { WaitForExit(-1); }
+    public void Kill() { TerminateProcess(handle, 1); }
+    public int ExitCode {
+        get { int code; if (!GetExitCodeProcess(handle, out code)) throw new Win32Exception(); return code; }
+    }
+}
+
+public static class BenchRights {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct STARTUPINFO {
+        public int cb; public string a, b, c; public int d, e, f, g, h, i, j, flags; public short show, k;
+        public IntPtr l, input, output, error;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct PROCESS_INFORMATION { public IntPtr process, thread; public int pid, tid; }
+    [StructLayout(LayoutKind.Sequential)] struct LABEL { public IntPtr sid; public uint attributes; }
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr LocalFree(IntPtr p);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool OpenProcessToken(IntPtr p, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool CreateRestrictedToken(IntPtr token, uint flags,
+        uint disable, IntPtr a, uint delete, IntPtr b, uint restrict, IntPtr c, out IntPtr made);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int kind, ref LABEL value, int size);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool SetTokenInformation(IntPtr token, int kind, ref IntPtr value, int size);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSidToSid(string text, out IntPtr sid);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool ConvertStringSecurityDescriptorToSecurityDescriptor(
+        string text, uint revision, out IntPtr made, IntPtr size);
+    [DllImport("advapi32.dll", SetLastError = true)] static extern bool GetSecurityDescriptorDacl(IntPtr from, out bool present, out IntPtr acl, out bool byDefault);
+    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern bool CreateProcessAsUser(IntPtr token,
+        string exe, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr environment, string folder,
+        ref STARTUPINFO how, out PROCESS_INFORMATION made);
+
+    static void Must(bool ok) { if (!ok) throw new Win32Exception(); }
+
+    static IntPtr Reduced() {
+        IntPtr own, token, sid = IntPtr.Zero, access = IntPtr.Zero, acl;
+        bool present, byDefault;
+        Must(OpenProcessToken(GetCurrentProcess(), 0x8B, out own));   // duplicate, assign, query, set defaults
+        try { Must(CreateRestrictedToken(own, 4, 0, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, out token)); }   // LUA_TOKEN
+        finally { CloseHandle(own); }
+        try {
+            // What the build makes belongs to the user, not to the administrators.
+            string user = WindowsIdentity.GetCurrent().User.Value;
+            Must(ConvertStringSidToSid(user, out sid));
+            Must(SetTokenInformation(token, 4, ref sid, IntPtr.Size));
+            Must(ConvertStringSecurityDescriptorToSecurityDescriptor("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;" + user + ")", 1, out access, IntPtr.Zero));
+            Must(GetSecurityDescriptorDacl(access, out present, out acl, out byDefault));
+            Must(SetTokenInformation(token, 6, ref acl, IntPtr.Size));
+            LocalFree(sid); sid = IntPtr.Zero;
+            // The integrity level of a program that was started normally.
+            Must(ConvertStringSidToSid("S-1-16-8192", out sid));
+            LABEL label = new LABEL(); label.sid = sid; label.attributes = 0x20;
+            Must(SetTokenInformation(token, 25, ref label, Marshal.SizeOf(typeof(LABEL))));
+            return token;
+        } catch { CloseHandle(token); throw; }
+        finally { LocalFree(sid); LocalFree(access); }
+    }
+
+    // `line` is the whole command line. The environment is that of this program.
+    public static BenchProcess Start(string line, string folder, string outFile, string errFile) {
+        IntPtr token = Reduced();
+        try {
+            using (FileStream input = new FileStream(Path.GetTempFileName(), FileMode.Open, FileAccess.Read,
+                       FileShare.ReadWrite | FileShare.Delete | FileShare.Inheritable, 4096, FileOptions.DeleteOnClose))
+            using (FileStream output = Output(outFile))
+            using (FileStream error = Output(errFile)) {
+                STARTUPINFO how = new STARTUPINFO();
+                how.cb = Marshal.SizeOf(typeof(STARTUPINFO));
+                how.flags = 0x100;   // the three files below
+                how.input = input.SafeFileHandle.DangerousGetHandle();
+                how.output = output.SafeFileHandle.DangerousGetHandle();
+                how.error = error.SafeFileHandle.DangerousGetHandle();
+                PROCESS_INFORMATION made;
+                // CREATE_NO_WINDOW
+                Must(CreateProcessAsUser(token, null, new StringBuilder(line), IntPtr.Zero, IntPtr.Zero, true, 0x08000000,
+                    IntPtr.Zero, folder, ref how, out made));
+                CloseHandle(made.thread);
+                return new BenchProcess(made.process, made.pid);
+            }
+        } finally { CloseHandle(token); }
+    }
+
+    // Also while a program that the build has left behind still writes to it.
+    public static string Read(string file, Encoding encoding) {
+        using (FileStream from = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (StreamReader reader = new StreamReader(from, encoding)) { return reader.ReadToEnd(); }
+    }
+
+    static FileStream Output(string file) {
+        return new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete | FileShare.Inheritable);
+    }
+}
+'@
+}
+# Starts a program of a build, with its output in files. $ArgumentLine is ready for a command line. The answer has
+# Id, Handle, HasExited, ExitCode, WaitForExit and Kill, as a process has.
+# $GitFolder: the source that is compiled. Git refuses a folder that belongs to the administrators to everybody else,
+# and a clone made with administrator rights does; many builds ask git for their version.
+function Start-BuildProcess([string]$FilePath, [string]$ArgumentLine, [string]$OutFile, [string]$ErrFile, [string]$GitFolder = '') {
+    # A full path as it is: Get-Command would take a [ in it for a pattern.
+    $program = if ([IO.Path]::IsPathRooted($FilePath)) { $FilePath } else { @(Get-Command -Name $FilePath -CommandType Application -ErrorAction Stop)[0].Path }
+    $folder = (Get-Location -PSProvider FileSystem).ProviderPath
+    if (-not (Test-HasAdmin)) {
+        $p = Start-Process -FilePath $program -ArgumentList $ArgumentLine -WorkingDirectory $folder -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $OutFile -RedirectStandardError $ErrFile
+        $null = $p.Handle   # keeps ExitCode readable after its end
+        return $p
+    }
+    $git = @{}
+    if ($GitFolder -and -not $env:GIT_CONFIG_COUNT) {
+        $git = @{ GIT_CONFIG_COUNT = '1'; GIT_CONFIG_KEY_0 = 'safe.directory'; GIT_CONFIG_VALUE_0 = $GitFolder.Replace('\', '/') }
+    }
+    try {
+        foreach ($k in $git.Keys) { Set-Item "Env:$k" $git[$k] }
+        [BenchRights]::Start(('"' + $program + '" ' + $ArgumentLine), $folder, [IO.Path]::GetFullPath($OutFile), [IO.Path]::GetFullPath($ErrFile))
+    } finally { foreach ($k in $git.Keys) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue } }
+}
+# Ends it with all that it has started, if it still runs: for a caller that is stopped while it waits.
+function Stop-BuildProcess($Process) {
+    if ($Process -and -not $Process.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$Process.Id, '/T', '/F') -TimeoutMs 5000 }
+}
+# Invoke-HiddenProcess of config.ps1 for a program of a build.
+function Invoke-BuildProcess([string]$FilePath, [string[]]$Arguments = @(), [int]$TimeoutMs = 0) {
+    if (-not (Test-HasAdmin)) { return Invoke-HiddenProcess -FilePath $FilePath -Arguments $Arguments -TimeoutMs $TimeoutMs }
+    $out = $null; $err = $null
+    try {
+        $out = [IO.Path]::GetTempFileName(); $err = [IO.Path]::GetTempFileName()
+        $line = (@($Arguments) | ForEach-Object { ConvertTo-HiddenProcessArgument ([string]$_) }) -join ' '
+        $p = Start-BuildProcess $FilePath $line $out $err
+        if (-not $p.WaitForExit($(if ($TimeoutMs -gt 0) { $TimeoutMs } else { -1 }))) { Stop-BuildProcess $p; return $null }
+        return [pscustomobject]@{ ExitCode = $p.ExitCode; StdOut = [BenchRights]::Read($out, [Console]::OutputEncoding); StdErr = [BenchRights]::Read($err, [Console]::OutputEncoding) }
+    } catch { return $null }
+    finally { foreach ($f in $out, $err) { if ($f) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } } }
+}

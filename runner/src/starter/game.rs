@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,7 +35,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess,
     GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
     PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -160,10 +161,41 @@ impl Deref for Game {
 }
 
 impl Game {
-    /// Starts the build in the folder `out`, with its output going there too.
+    /// Starts the build in the folder `out`, with its output going there too,
+    /// and never with administrator rights: it is a program from anybody.
     pub fn start(target: &Target, out: &Path) -> Result<Game, String> {
         let file =
             |name: &str| std::fs::File::create(out.join(name)).map_err(|e| format!("{name}: {e}"));
+        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
+        let (output, errors) = (file(STDOUT)?, file(STDERR)?);
+        let admin = super::rights::has_admin().map_err(failed)?;
+        let (process, pid) = if admin {
+            let (exe, args, env) = (&target.exe, &target.args, &target.env);
+            super::rights::start_reduced(exe, args, env, out, &output, &errors).map_err(failed)?
+        } else {
+            Self::start_plain(target, out, output, errors).map_err(failed)?
+        };
+        let started = Tree::of(&process, pid);
+        match started {
+            Ok(tree) => {
+                let members = vec![Member::new(process, pid)];
+                Ok(Game { tree, members, looked: 0, game: None })
+            }
+            Err(e) => {
+                // SAFETY: a valid handle of the process that was just started.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                Err(failed(e))
+            }
+        }
+    }
+
+    /// Starts it suspended, with the same rights as the runner.
+    fn start_plain(
+        target: &Target,
+        out: &Path,
+        output: std::fs::File,
+        errors: std::fs::File,
+    ) -> Result<(OwnedHandle, u32), String> {
         let mut c = std::process::Command::new(&target.exe);
         c.args(&target.args).current_dir(out);
         for (name, value) in &target.env {
@@ -173,23 +205,13 @@ impl Game {
             };
         }
         c.stdin(std::process::Stdio::null());
-        c.stdout(file(STDOUT)?).stderr(file(STDERR)?);
+        c.stdout(output).stderr(errors);
         // Its own hidden console: a Ctrl+C for the runner is not one for it.
         // It runs only once it is in the job, so that no child is missed.
         c.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
-        let mut child = c.spawn().map_err(|e| failed(e.to_string()))?;
-        let started = Tree::of(&child).and_then(|tree| {
-            let handle = child.as_handle().try_clone_to_owned().map_err(|e| e.to_string())?;
-            Ok((tree, Member::new(handle, child.id())))
-        });
-        match started {
-            Ok((tree, member)) => Ok(Game { tree, members: vec![member], looked: 0, game: None }),
-            Err(e) => {
-                let _ = child.kill();
-                Err(failed(e))
-            }
-        }
+        let child = c.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id();
+        Ok((OwnedHandle::from(child), pid))
     }
 
     /// The build has started other processes, and none of them all is known as

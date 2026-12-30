@@ -247,7 +247,12 @@ fn without_paths(text: &str) -> String {
     static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s])[^"'<>|\r\n:;,*?()]*(?:<user>[^"'<>|\r\n:;,*?()]*)*"#).expect("fixed pattern")
     });
-    PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned()
+    // The same on Linux. It needs two parts, or "3 /6" would be one.
+    static POSIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(^|[\s"'(=\[])/(?:<user>|[^"'<>|\s:;,*?()/]+)(?:/(?:<user>|[^"'<>|\r\n:;,*?()/])*)+"#).expect("fixed pattern")
+    });
+    let text = PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned();
+    POSIX.replace_all(&text, "$1<path>").into_owned()
 }
 
 fn clean_strings(value: &mut Value) {
@@ -462,7 +467,7 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut launcher = std::process::Command::new("powershell.exe");
+    let mut launcher = std::process::Command::new(hw_meta::windows_tool("powershell"));
     launcher
         .args([
             "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
@@ -956,6 +961,8 @@ mod tests {
         assert_eq!(without_paths(r"Could not read D:\Game DEV\x\run.json: Access denied"), "Could not read <path>: Access denied");
         assert_eq!(without_paths(r#"at "\\server\share\a b", then"#), r#"at "<path>", then"#);
         assert_eq!(without_paths("zone 3/6 at 10:30, 59.9 fps"), "zone 3/6 at 10:30, 59.9 fps");
+        assert_eq!(without_paths("Could not read /home/someone/my kits/run.json: Permission denied"), "Could not read <path>: Permission denied");
+        assert_eq!(without_paths(r#"at "/mnt/games/x", see https://example.test/a/b"#), r#"at "<path>", see https://example.test/a/b"#);
         assert!(!without_paths(r"no C:\Users\someone here\AppData\x.log").contains("someone"));
     }
 

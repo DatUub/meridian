@@ -23,6 +23,8 @@ const RELEASE_EXE: &str = "Meridian.exe";
 /// The name of the exe up to v0.2.0-rc3a. A folder that was updated from there still has it.
 const OLD_EXE: &str = "Dora-Bench.exe";
 const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
+const MAX_UPDATE_FILES: usize = 50_000;
+const MAX_UNPACKED_BYTES: u64 = 4 << 30;
 const STABLE_ENDPOINTS: [&str; 2] = [
     "https://raw.githubusercontent.com/ERROR890/meridian/updater/meridian-latest.json",
     "https://raw.githubusercontent.com/ERROR890/bench-rs/updater/meridian-latest.json",
@@ -38,6 +40,13 @@ fn endpoints_for_channel(beta: bool) -> Result<Vec<tauri::Url>, String> {
         .map(|raw| tauri::Url::parse(raw).map_err(|err| format!("Invalid updater URL: {}", err)))
         .collect()
 }
+/// The update is only taken from the releases of the project that the feed belongs to.
+fn is_release_download(url: &tauri::Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some("github.com") && url.port().is_none()
+        && url.username().is_empty() && url.password().is_none()
+        && ["/ERROR890/meridian/releases/download/", "/ERROR890/bench-rs/releases/download/"].iter().any(|start| url.path().starts_with(start))
+}
+
 const UPDATE_HELPER: &str = r#"param(
     [Parameter(Mandatory=$true)][string]$Zip,
     [Parameter(Mandatory=$true)][string]$Target,
@@ -72,7 +81,7 @@ try {
         if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
         Start-Sleep -Seconds 1
     }
-    & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    & (Join-Path ([Environment]::SystemDirectory) "robocopy.exe") $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
     # Shortcuts to the old name must not start an old version.
@@ -115,12 +124,23 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| format!("The update package is not a valid ZIP: {}", err))?;
+    if archive.len() > MAX_UPDATE_FILES {
+        return Err("The update package has too many files.".into());
+    }
+    let mut unpacked = 0u64;
     let mut has_exe = false;
     let mut root = None;
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
         let raw = file.name().replace('\\', "/");
-        if raw.ends_with('/') { continue; }
+        unpacked = unpacked.saturating_add(file.size());
+        if unpacked > MAX_UNPACKED_BYTES {
+            return Err("The update package unpacks to more than 4 GB.".into());
+        }
+        // The names of folders are checked as well: one with ".." in it is made outside the folder.
+        let folder_entry = raw.ends_with('/');
+        let raw = raw.strip_suffix('/').unwrap_or(&raw).to_string();
+        if folder_entry && RELEASE_ROOTS.contains(&raw.as_str()) { continue; }
         let (folder, rel) = raw.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
             .ok_or_else(|| format!("Unexpected file in the update package: {}", raw))?;
         if root.get_or_insert_with(|| folder.to_string()) != folder {
@@ -133,7 +153,7 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
         {
             return Err(format!("Unsafe path in the update package: {}", raw));
         }
-        if rel == RELEASE_EXE { has_exe = true; }
+        if rel == RELEASE_EXE && !folder_entry { has_exe = true; }
     }
     if !has_exe {
         return Err("The update package has no Meridian.exe.".into());
@@ -179,7 +199,7 @@ fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Pa
 
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
 fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(crate::hw_meta::windows_tool("powershell"));
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
         .arg(script)
@@ -265,10 +285,25 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .map_err(|err| error_text(err))?
         .ok_or("There is no newer Meridian release.")?;
 
-    let bytes = update
-        .download(|_chunk, _total| {}, || {})
-        .await
-        .map_err(|err| format!("Could not download the update: {}", err))?;
+    if !is_release_download(&update.download_url) {
+        return Err("The update is not on the project's release page, so it was not downloaded.".into());
+    }
+    // The updater keeps the whole download in memory, so one that gets too large is ended on the way.
+    let too_large = std::sync::atomic::AtomicBool::new(false);
+    let mut got = 0usize;
+    let download = update.download(|chunk, total| {
+        got = got.saturating_add(chunk);
+        if got > MAX_UPDATE_BYTES || total.is_some_and(|total| total > MAX_UPDATE_BYTES as u64) {
+            too_large.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }, || {});
+    let watch = async {
+        while !too_large.load(std::sync::atomic::Ordering::Relaxed) { tokio::time::sleep(Duration::from_millis(50)).await; }
+    };
+    let bytes = tokio::select! {
+        done = download => done.map_err(|err| format!("Could not download the update: {}", err))?,
+        _ = watch => return Err("The update package is larger than 512 MB.".into()),
+    };
     validate_portable_release_zip(&bytes)?;
 
     if app_is_busy(&state) { return Err(busy_message().into()); }
@@ -320,6 +355,31 @@ mod tests {
             let names = ["Meridian.exe", "activity-kit/Start-Bench.ps1", "runner/CREDITS.md"].map(|name| format!("{root}/{name}"));
             assert!(validate_portable_release_zip(&release_zip(&names.each_ref().map(|name| (name.as_str(), "MZ")))).is_ok(), "{root}");
         }
+    }
+
+    #[test]
+    fn an_update_comes_from_the_release_page_only() {
+        let ok = |url: &str| is_release_download(&tauri::Url::parse(url).unwrap());
+        assert!(ok("https://github.com/ERROR890/meridian/releases/download/v0.4.4/Meridian-0.4.4-update-win-x64.zip"));
+        for url in ["http://github.com/ERROR890/meridian/releases/download/v1/a.zip", "https://example.test/ERROR890/meridian/releases/download/v1/a.zip",
+            "https://github.com/someone/meridian/releases/download/v1/a.zip", "https://github.com/ERROR890/meridian/releases/download/../../../../someone/a.zip",
+            "https://github.com@example.test/ERROR890/meridian/releases/download/v1/a.zip"] {
+            assert!(!ok(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn folders_of_an_update_are_checked_too() {
+        let with_folder = |name: &str| {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let plain = zip::write::SimpleFileOptions::default();
+            zip.start_file("Meridian/Meridian.exe", plain).unwrap();
+            zip.write_all(b"MZ").unwrap();
+            zip.add_directory(name, plain).unwrap();
+            validate_portable_release_zip(&zip.finish().unwrap().into_inner())
+        };
+        assert!(with_folder("Meridian/").is_ok() && with_folder("Meridian/runner/").is_ok());
+        for name in ["Other/", "Meridian/../x/", "Meridian/a//"] { assert!(with_folder(name).is_err(), "{name}"); }
     }
 
     #[test]

@@ -721,6 +721,12 @@ def stop_code_overlay(overlay_proc):
             pass
 
 
+def safe_name(name) -> bool:
+    """A name that is one plain part of a path, as the kit's scripts and the app check it: the folder with this name
+    is emptied before a run."""
+    return re.fullmatch(r"[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*", str(name)) is not None
+
+
 def parse_queue_file(path: Path):
     rows = []
     try:
@@ -766,12 +772,13 @@ def build_queue_entries(config: dict, kit_root: Path, queue_entry: dict, console
 
     def make(tag, save, setup, duration, shot, preload_before=False):
         data_dir = results_root / name / f"data_{save}"
+        data_env = linux_run.safe_variable(queue_entry["data_env"])
         environment = {**launch.environment(), f"{launch.prefix}_DATA_DIR": linux_run.wine_path(data_dir)} if launch \
-            else {queue_entry["data_env"]: str(data_dir)}
+            else {data_env: str(data_dir)}
         for item in setup["env"]:
             key, _, value = item.partition("=")
             if key:
-                environment[key] = value
+                environment[linux_run.safe_variable(key)] = value
         environment["BENCH_CONSOLE"] = console
         if setup["env"]:
             environment["BENCH_ENV"] = ";".join(setup["env"])
@@ -1646,6 +1653,8 @@ def build_zip(run_dir: Path, zip_path: Path, extras: dict, game_logs: list, limi
 def _execute_suite(config: dict, root: Path, results_root: Path, zips_root: Path, name: str,
                    code: str, entries: list, started, console: str = "", game_log_dirs=None, fair_run=None,
                    launch=None, builds_dir: str = "", build: str = ""):
+    if not safe_name(name):
+        raise SystemExit(f"the run's name {name!r} cannot be used for files (letters, digits, '.', '_' and '-' only)")
     run_dir = results_root / name
     run_dir.mkdir(parents=True, exist_ok=True)
     # The results folder is used again for the same build: what an earlier run wrote must not stand in for this one.
@@ -1907,6 +1916,10 @@ def run_queue(config: dict, config_path: Path, code: str, only: str | None,
         tuning = linux_run.clean_environment(config)
         if not queue_entries:
             queue_entries = linux_run.builds_as_queue(config, kit_root)
+    for item in queue_entries:
+        if not safe_name(item["name"]):
+            print(f"queue: {item['name']!r} is left out, its name cannot be used for files.")
+    queue_entries = [item for item in queue_entries if safe_name(item["name"])]
     if only and not any(item["name"] == only for item in queue_entries):
         raise SystemExit(f"no queue entry named {only!r}")
     if on_linux:

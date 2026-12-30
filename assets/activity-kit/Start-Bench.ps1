@@ -85,6 +85,7 @@ function Clear-OrphanBenchEtwSessions {
 if ($MyInvocation.InvocationName -ne '.') {
 
 . "$dir\config.ps1"
+. "$dir\scripts\lower_rights.ps1"
 if ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }
 if ($env:BENCH_BUILD_DIR) { $BuildsDir = $env:BENCH_BUILD_DIR }
 "$(Get-Date -Format HH:mm:ss) bench starts"
@@ -115,38 +116,39 @@ if (-not $priv.Ok) {
     $donePath = $elevLog + '.done'
     $psExe = (Get-Process -Id $PID).Path
     if (-not $psExe) { $psExe = 'powershell.exe' }
-    $psExeEsc = $psExe -replace "'", "''"
-    $scriptEsc = $PSCommandPath -replace "'", "''"
-    $logEsc = $elevLog -replace "'", "''"
-    $doneEsc = $donePath -replace "'", "''"
+    # Text for a string in single quotes. PowerShell ends one at ' and also at the four typographic single quotes, so
+    # each of them is doubled: the rest of a folder's name would run as a command, with administrator rights.
+    function Get-Quoted([string]$Text) { "'" + ($Text -replace "(['\u2018-\u201B])", '$1$1') + "'" }
+    $psExeEsc = Get-Quoted $psExe
+    $scriptEsc = Get-Quoted $PSCommandPath
+    $logEsc = Get-Quoted $elevLog
+    $doneEsc = Get-Quoted $donePath
     # Elevated processes launched by Start-Process -Verb RunAs get a new environment block, so
     # forward every BENCH_* variable (game/build paths, profile, retry flag, ...) explicitly.
     $envAssignments = New-Object System.Collections.Generic.List[string]
     foreach ($envItem in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^BENCH_[A-Za-z0-9_]+$' } | Sort-Object Name)) {
-        $envName = [string]$envItem.Name
-        $envValue = ([string]$envItem.Value) -replace "'", "''"
-        $envAssignments.Add(("`$env:{0} = '{1}'" -f $envName, $envValue))
+        $envAssignments.Add('$env:' + [string]$envItem.Name + ' = ' + (Get-Quoted $envItem.Value))
     }
     $envAssignmentText = $envAssignments -join "`n"
     $argLine = ''
-    if ($Code) { $argLine += " -Code '$($Code -replace "'", "''")'" }
-    if ($Only) { $argLine += " -Only '$($Only -replace "'", "''")'" }
-    if ($SwitchesPath) { $argLine += " -SwitchesPath '$($SwitchesPath -replace "'", "''")'" }
-    if ($PresentMonPath) { $argLine += " -PresentMonPath '$($PresentMonPath -replace "'", "''")'" }
+    if ($Code) { $argLine += " -Code $(Get-Quoted $Code)" }
+    if ($Only) { $argLine += " -Only $(Get-Quoted $Only)" }
+    if ($SwitchesPath) { $argLine += " -SwitchesPath $(Get-Quoted $SwitchesPath)" }
+    if ($PresentMonPath) { $argLine += " -PresentMonPath $(Get-Quoted $PresentMonPath)" }
     $wrapper = @"
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
 $envAssignmentText
 `$rc = 1
 try {
-    & '$psExeEsc' -NoProfile -ExecutionPolicy Bypass -File '$scriptEsc'$argLine *>> '$logEsc'
+    & $psExeEsc -NoProfile -ExecutionPolicy Bypass -File $scriptEsc$argLine *>> $logEsc
     `$rc = `$LASTEXITCODE
     if (`$null -eq `$rc) { `$rc = 0 }
 } catch {
-    Add-Content -LiteralPath '$logEsc' -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
+    Add-Content -LiteralPath $logEsc -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
     `$rc = 1
 }
-Set-Content -LiteralPath '$doneEsc' -Value `$rc -Encoding ascii
+Set-Content -LiteralPath $doneEsc -Value `$rc -Encoding ascii
 exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
@@ -238,7 +240,7 @@ exit `$rc
 $orphans = Clear-OrphanBenchEtwSessions
 "$(Get-Date -Format HH:mm:ss) ETW orphan cleanup: stopped $orphans leaked Bench_* session(s)"
 
-# Gate 2: PresentMon. Must be the bundled Intel PresentMon 2.x (SHA256 or banner check), not NVIDIA FrameView 1.9.
+# Gate 2: PresentMon. Must be the bundled Intel PresentMon 2.6.1 (SHA256), not NVIDIA FrameView 1.9.
 $pmPath = if ($PresentMonPath) { $PresentMonPath } else { $BenchPresentMon }
 if ($PresentMonPath -and -not $env:BENCH_PRESENTMON) { $env:BENCH_PRESENTMON = $PresentMonPath }
 try { $pmv = Assert-PresentMon -Path $pmPath }
@@ -276,6 +278,11 @@ function Restore-Switches {
 $resultsDir = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $dir 'results' }
 New-Item -ItemType Directory -Force $resultsDir, "$dir\zips", "$dir\gamelogs" | Out-Null
 $envBuildSlug = if ($env:BENCH_BUILD_SLUG) { $env:BENCH_BUILD_SLUG.Trim() } else { '' }
+# The name gets into folders, into queue.txt and into the launcher below.
+if ($envBuildSlug -and $envBuildSlug -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') {
+    "STOP: the build's name '$envBuildSlug' cannot be used for files (letters, digits, '.', '_' and '-' only)."
+    exit 1
+}
 # The game's output goes to gamelogs\<slug>\play.log; the first generated launchers did not create that folder.
 if ($envBuildSlug) { New-Item -ItemType Directory -Force -Path (Join-Path $dir "gamelogs\$envBuildSlug") | Out-Null }
 if ($envBuildSlug) {
@@ -353,7 +360,7 @@ $p.WaitForExit()
     }
     # An exe added by hand: its --help names its settings (<NAME>_DATA_DIR), so the fair switches reach it.
     if (-not $biNow -or (-not $biNow.ready -and -not @($biNow.prefixes | Where-Object { $_ }).Count)) {
-        $help = Invoke-HiddenProcess -FilePath $env:BENCH_BUILD_EXE -Arguments @('--help') -TimeoutMs 15000
+        $help = Invoke-BuildProcess -FilePath $env:BENCH_BUILD_EXE -Arguments @('--help') -TimeoutMs 15000
         $biPfx = if ($help -and "$($help.StdOut)`n$($help.StdErr)" -cmatch '\b([A-Z][A-Z0-9]*)_DATA_DIR\b') { $Matches[1] } else { '' }
         [ordered]@{ name = $envBuildSlug; display = $env:BENCH_BUILD_NAME; slug = $envBuildSlug; exe = (Split-Path -Leaf $env:BENCH_BUILD_EXE); commit = $env:BENCH_COMMIT_ID; family = 'larp'; envPrefix = $biPfx; prefixes = @($biPfx | Where-Object { $_ }) } |
             ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $biPath -Encoding ascii
@@ -365,7 +372,7 @@ $consoles = if ($env:BENCH_PROFILE -in 'series-s','series-x') { @($env:BENCH_PRO
     ConvertTo-Json | Set-Content "$resultsDir\run-info.json" -Encoding ascii
 $games = 'victory', 'larp', 'MiniXS', 'shadder', 'dilih', 'game_scarlett_master'
 # Plus every program in the queue (builds added in Setup run under their own names).
-$games = @($games + @(Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] }) | Select-Object -Unique)
+$games = @($games + @(Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] } | Where-Object { $_ -match '\A[\w .()+-]+\z' }) | Select-Object -Unique)   # a "*" would end every program
 function Resolve-Kit([string]$p) { if (-not $p) { return $p }; if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $dir $p } }
 try {
     $sessionDone = @()
@@ -376,6 +383,7 @@ try {
         $runs = foreach ($l in (Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') })) {
             $f = $l -split '\|'
             if ($Only -and $f[0] -ne $Only) { continue }
+            if ($f[0] -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { Write-Host "queue.txt: '$($f[0])' is left out, its name cannot be used for files."; continue }
             foreach ($c in $consoles) {
                 $n = "$($f[0])-$(if ($c -eq 'series-s') { 'ss' } else { 'sx' })"
                 if ($n -notin $done) { [pscustomobject]@{ Name = $n; Console = $c; F = $f } }

@@ -26,6 +26,7 @@ param(
     [string]$PresentMon = ''
 )
 . (Join-Path $PSScriptRoot '..\config.ps1')
+. (Join-Path $PSScriptRoot 'lower_rights.ps1')
 if ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }
 if ($env:BENCH_BUILD_DIR) { $BuildsDir = $env:BENCH_BUILD_DIR }
 if (-not ($GameExe -and (Test-Path -LiteralPath $GameExe))) {
@@ -317,14 +318,17 @@ $gone = Get-Date
 while ((Get-Process $Proc -ErrorAction SilentlyContinue) -and ((Get-Date) - $gone).TotalSeconds -lt 60) {
     Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500
 }
+. (Join-Path $PSScriptRoot 'launch_env.ps1')
+foreach ($k in @($DataEnv) + @($ExtraEnv | ForEach-Object { ($_ -split '=', 2)[0] } | Where-Object { $_ })) {
+    if (-not (Test-BenchVariable $k)) { throw "'$k' is no switch of a build and is not set." }
+}
 Set-Item "Env:$DataEnv" $DataDir
 $extra = @(foreach ($e in $ExtraEnv) { $k, $v = $e -split '=', 2; if ($k) { Set-Item "Env:$k" $v; $k } })
 # The same again for launchers that clear their own variables first: launch_env.ps1 applies these last.
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }
-$launcher = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $Play + '"') `
-    -RedirectStandardOutput "$Out\$Tag.stdout.log" -RedirectStandardError "$Out\$Tag.stderr.log" -PassThru -WindowStyle Hidden
-$null = $launcher.Handle   # keeps ExitCode readable after the launcher exits
+# Without administrator rights, also when the bench has them for PresentMon.
+$launcher = Start-BuildProcess 'powershell.exe' ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $Play + '"') "$Out\$Tag.stdout.log" "$Out\$Tag.stderr.log"
 Remove-Item "Env:$DataEnv"
 foreach ($k in $extra) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
 $pm = $null; $framesCsv = "$Out\$Tag.frames.csv"; Remove-Item $framesCsv -ErrorAction SilentlyContinue

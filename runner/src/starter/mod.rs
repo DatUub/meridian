@@ -16,6 +16,7 @@ pub mod look;
 pub mod options;
 pub mod record;
 pub mod result;
+pub mod rights;
 pub mod run;
 pub mod start_screens;
 mod tree;

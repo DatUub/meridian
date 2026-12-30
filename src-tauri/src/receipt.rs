@@ -37,7 +37,12 @@ pub struct ReceiptSummary {
     pub overall: Option<Verdict>,
     pub reasons: Vec<String>,
     pub run_status: Option<String>,
+    /// Each gate of the kit is there and passed, the console's values held and the run says that it completed.
+    pub proven: bool,
 }
+
+/// The gates that a kit writes for every run.
+pub const KIT_GATES: [&str; 5] = ["G1", "G2", "G3", "G4", "Item5"];
 
 /// The base verdict of a gate status, ignoring v3 sub-tags such as `FAIL (G1a/G1b)`
 /// or `FAIL (FG-path)` and code-only labels such as `PASS-C`.
@@ -116,17 +121,22 @@ pub fn read_gate_receipt(path: &Path) -> Option<ReceiptSummary> {
     parse_gate_receipt(&value)
 }
 
+/// The verdict that the receipt itself has, whatever its gates say.
+pub fn own_verdict(receipt: &serde_json::Value) -> Option<Verdict> {
+    receipt["overall"].as_str().and_then(Verdict::parse)
+}
+
 /// Same as `read_gate_receipt`, for a receipt already parsed as JSON
-/// (for example read straight out of a result zip).
+/// (for example read straight out of a result zip). A PASS is never better than what the receipt says of its
+/// own gates and of the run: one next to a gate that failed could be published.
 pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
     let mut value = value.clone();
     apply_parity(&mut value, &serde_json::Value::Null);
     let obj = value.as_object()?;
 
-    let overall = obj
-        .get("overall")
-        .and_then(|v| v.as_str())
-        .and_then(Verdict::parse);
+    let said = own_verdict(&value);
+    // The worst that the gates and the run say of themselves.
+    let mut worst = Verdict::Pass;
     let run_status = obj
         .get("runStatus")
         .and_then(|v| v.as_str())
@@ -134,6 +144,11 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         .filter(|s| !s.is_empty());
 
     let mut reasons = Vec::new();
+    let mut lower = |to: Verdict| if worst != Verdict::Reject { worst = to; };
+    // No word on it, or UNKNOWN, is no evidence either way (as in `integrity.rs`), but nothing to publish.
+    let completed = run_status.as_deref().is_some_and(|said| said.eq_ignore_ascii_case("COMPLETED"));
+    if !completed && run_status.as_deref().is_some_and(|said| !said.eq_ignore_ascii_case("UNKNOWN")) { lower(Verdict::Reject); }
+    let mut passed = 0;
     if let Some(gates) = obj.get("gates").and_then(|v| v.as_object()) {
         for (gate, info) in gates {
             let status = info
@@ -145,8 +160,10 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
                 .as_deref()
                 .is_some_and(|status| gate_status_base(status) == GateBase::Pass)
             {
+                if KIT_GATES.contains(&gate.as_str()) { passed += 1; }
                 continue;
             }
+            lower(if status.as_deref().is_some_and(|status| gate_status_base(status) == GateBase::Fail) { Verdict::Reject } else { Verdict::Hold });
             let status_label = gate_status_label(status.as_deref().unwrap_or("UNKNOWN"));
             let detail = info.get("detail").and_then(|v| v.as_str()).and_then(short_detail);
             let reason = match detail {
@@ -157,10 +174,14 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         }
     }
 
+    let overall = if said == Some(Verdict::Pass) { Some(worst) } else { said };
+    let proven = completed && passed == KIT_GATES.len() && reasons.is_empty()
+        && console_values_held(&value, &serde_json::Value::Null) == Some(true);
     Some(ReceiptSummary {
         overall,
         reasons,
         run_status,
+        proven,
     })
 }
 
@@ -184,6 +205,9 @@ pub fn apply_parity(receipt: &mut serde_json::Value, fair: &serde_json::Value) {
     let mut problems = parity_problems(&receipt["parity"]);
     if problems.is_empty() {
         problems = parity_problems(fair);
+    }
+    if fair["ranOnOwnSettings"].as_bool() == Some(true) {
+        problems.push("ran on the build's own settings".to_string());
     }
     let (status, verdict, detail) = if !problems.is_empty() {
         ("FAIL", Verdict::Reject, problems.join("; "))
@@ -356,7 +380,7 @@ pub fn write_ready_marker(
         .unwrap_or_default();
 
     let verdict = receipt.and_then(|r| r.overall);
-    let publishable = complete && verdict == Some(Verdict::Pass);
+    let publishable = complete && verdict == Some(Verdict::Pass) && receipt.is_some_and(|r| r.proven);
     let marker = ReadyMarker {
         schema: 1,
         build: build.to_string(),
@@ -530,6 +554,7 @@ mod tests {
             overall: Some(Verdict::Pass),
             reasons: Vec::new(),
             run_status: Some("COMPLETED".to_string()),
+            proven: true,
         };
         let marker = write_ready_marker(
             &zip,
@@ -592,6 +617,39 @@ mod tests {
             assert_eq!(read.overall, Some(Verdict::Hold), "not confirmed is not the same as wrong");
             assert_eq!(read.reasons, ["Parity: HOLD console values not confirmed"]);
         }
+    }
+
+    #[test]
+    fn a_pass_is_only_published_when_all_of_the_receipt_says_so() {
+        let dir = TempDir::new("proven");
+        let zip = dir.path.join("r.zip");
+        fs::write(&zip, b"data").unwrap();
+        let good = serde_json::json!({"overall": "PASS", "runStatus": "COMPLETED", "parity": {"consoleValuesHeld": true, "findings": []}, "gates": {
+            "G1": {"status": "PASS"}, "G2": {"status": "PASS-C"}, "G3": {"status": "PASS"}, "G4": {"status": "PASS"}, "Item5": {"status": "PASS"}, "Parity": {"status": "PASS"}}});
+        let told = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut receipt = good.clone();
+            change(&mut receipt);
+            let read = parse_gate_receipt(&receipt).unwrap();
+            let marker = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&read)).unwrap();
+            assert_eq!(marker.verdict, read.overall);
+            (read.overall.unwrap(), marker.publishable)
+        };
+        assert_eq!(told(&|_| {}), (Verdict::Pass, true));
+        assert_eq!(told(&|r| r["gates"]["G4"]["status"] = "FAIL (G1a)".into()), (Verdict::Reject, false));
+        assert_eq!(told(&|r| r["gates"]["Item5"]["status"] = "HOLD".into()), (Verdict::Hold, false));
+        assert_eq!(told(&|r| r["gates"]["Item5"] = serde_json::json!({})), (Verdict::Hold, false));
+        assert_eq!(told(&|r| r["runStatus"] = "CANCELLED".into()), (Verdict::Reject, false));
+        assert_eq!(told(&|r| { r["gates"]["G1"]["status"] = "FAIL".into(); r["gates"]["G2"]["status"] = "HOLD".into(); }), (Verdict::Reject, false));
+        assert_eq!(told(&|r| { r["overall"] = "HOLD".into(); r["gates"]["G1"]["status"] = "FAIL".into(); }), (Verdict::Hold, false), "the kit's own word");
+        // Nothing says that something is wrong, and nothing proves that it is right.
+        for missing in ["runStatus", "gates", "parity"] {
+            assert_eq!(told(&|r| { r.as_object_mut().unwrap().remove(missing); }), (Verdict::Pass, false), "{missing}");
+        }
+        assert_eq!(told(&|r| { r["gates"].as_object_mut().unwrap().remove("G3"); }), (Verdict::Pass, false));
+
+        let mut own = good.clone();
+        apply_parity(&mut own, &serde_json::json!({"consoleValuesHeld": true, "ranOnOwnSettings": true, "findings": []}));
+        assert_eq!((&own["overall"], &own["gates"]["Parity"]["status"]), (&serde_json::json!("REJECT"), &serde_json::json!("FAIL")));
     }
 
     #[test]
@@ -663,16 +721,19 @@ mod tests {
             overall: Some(Verdict::Pass),
             reasons: Vec::new(),
             run_status: Some("COMPLETED".to_string()),
+            proven: true,
         };
         let hold = ReceiptSummary {
             overall: Some(Verdict::Hold),
             reasons: vec!["G2: HOLD test".to_string()],
             run_status: Some("COMPLETED".to_string()),
+            proven: false,
         };
         let none = ReceiptSummary {
             overall: None,
             reasons: Vec::new(),
             run_status: None,
+            proven: false,
         };
 
         let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&pass)).unwrap();

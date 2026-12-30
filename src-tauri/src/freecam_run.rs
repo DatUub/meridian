@@ -30,7 +30,7 @@ fn log(sink: &dyn EventSink, stream: &str, line: String) {
 /// The names in front of a build's settings (`LARP_`): from its build-info, else read from the exe,
 /// else the family's own.
 fn settings_prefixes(work: &Path, slug: &str, exe: &Path, family: &str) -> Vec<String> {
-    let info: Value = fs::read_to_string(work.join("build-info").join(format!("{}.json", slug))).ok()
+    let info: Value = fs::read_to_string(work.join("build-info").join(format!("{}.json", safe_names::for_path(slug)))).ok()
         .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()).unwrap_or(Value::Null);
     let mut found: Vec<String> = match info.get("prefixes") {
         Some(Value::Array(list)) => list.iter().filter_map(|v| v.as_str()).map(str::to_string).collect(),
@@ -1101,6 +1101,7 @@ fn prepare(sink: Arc<dyn EventSink>, state: AppStateParts, slug: String, fps_cap
         }
         None => choose_run_item(project, Some(slug.clone()), false)?,
     };
+    if let Some(problem) = safe_names::name_problem(&slug) { return Err(problem); }
     let name = project_builds(project).iter().find(|card| text(card, "slug") == slug)
         .map(|card| text(card, "name").to_string()).filter(|name| !name.is_empty()).unwrap_or_else(|| slug.clone());
     let source = build_source_for(project, &item, &slug);

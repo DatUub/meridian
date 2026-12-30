@@ -177,7 +177,7 @@ impl FlightBackend for Runner {
         #[cfg(target_os = "linux")]
         if !self.native() {
             use std::os::unix::fs::PermissionsExt;
-            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam.")?;
+            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam. If linux.proton is set in the kit's config.linux.json, it has to be a Proton in a steamapps/common or compatibilitytools.d folder.")?;
             for path in [&proton, &self.tool.exe] {
                 if !path.is_file() { return Err(format!("Missing Freecam executable {}", path.display())); }
             }

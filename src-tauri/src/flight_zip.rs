@@ -15,10 +15,11 @@ use serde_json::{json, Value};
 use zip::write::SimpleFileOptions;
 
 const CLEANED: [&str; 6] = ["json", "jsonl", "log", "txt", "ini", "toml"];
-/// Numbers only, and long: copied as they are.
-const COPIED: [&str; 1] = ["csv"];
-/// The game's own data folder of a run.
-const GAME_DATA: &str = "data";
+/// Tables, which are cleaned line by line (`clean_table`).
+const TABLES: [&str; 1] = ["csv"];
+/// The folders of a run that are not its results: the game's own data, and on Linux the whole Windows folder of Proton
+/// and the raw logs of MangoHud, whose frame times the runner has written to `frames.csv`.
+const NOT_RESULTS: [&str; 3] = ["data", "proton", "mangohud"];
 
 /// Metadata placed at the root of every flight ZIP.
 #[derive(Clone, Debug)]
@@ -280,7 +281,7 @@ fn release_of(exe: &Path, flown: Option<&str>) -> Option<serde_json::Map<String,
 fn known_build_info(project: &Value, slug: &str, build_name: &str) -> Value {
     let work = crate::work_dir(project);
     if !slug.is_empty() && !work.as_os_str().is_empty() {
-        let path = work.join("build-info").join(format!("{}.json", slug));
+        let path = work.join("build-info").join(format!("{}.json", crate::safe_names::for_path(slug)));
         if let Some(info) = read_json(&path) { return info; }
     }
     let local = find_by_slug(project, "local_builds", slug);
@@ -437,7 +438,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
         // runner wrote it. Cleaning goes over all of a log many times, so the second copy takes the text of the first.
         let mut cleaned: Vec<(&str, String)> = Vec::new();
         for (name, body) in &points {
-            if name.ends_with(".csv") { add(name, body.as_bytes())?; continue; }
+            if name.ends_with(".csv") { add(name, clean_table(body).as_bytes())?; continue; }
             let clean = crate::issue_report::clean_copy(body);
             add(name, clean.as_bytes())?;
             if name.ends_with(".log") { cleaned.push((body.as_str(), clean)); }
@@ -467,7 +468,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 add(&name, clean.as_bytes())?;
                 if name == "measured/run/game-stdout.txt" { measured_game_stdout = Some(clean); }
             } else {
-                add(&name, &body)?;
+                add(&name, clean_table(&String::from_utf8_lossy(&body)).as_bytes())?;
             }
         }
         if let (false, Some(stdout)) = (has_measured_victory_log, &measured_game_stdout) {
@@ -485,6 +486,20 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     Ok((target, unread))
 }
 
+/// A table without what names the user: a program or a window in it can. Its first line has the names of the columns,
+/// which programs look for, so it stays as it is, and so do the line ends.
+fn clean_table(text: &str) -> String {
+    let mut clean = String::with_capacity(text.len());
+    for (at, line) in text.split_inclusive('\n').enumerate() {
+        let row = line.trim_end_matches(['\r', '\n']);
+        // Most rows are numbers only.
+        if at == 0 || !row.contains(|c: char| c.is_alphabetic()) { clean.push_str(line); continue; }
+        clean.push_str(&crate::issue_report::clean_copy(row));
+        clean.push_str(&line[row.len()..]);
+    }
+    clean
+}
+
 fn has_extension(file: &Path, list: &[&str]) -> bool {
     file.extension().is_some_and(|ext| list.iter().any(|known| ext.eq_ignore_ascii_case(known)))
 }
@@ -498,11 +513,11 @@ fn files(dir: &Path, unread: &mut Vec<String>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
-        if kind.is_dir() && !entry.file_name().eq_ignore_ascii_case(GAME_DATA) {
-            found.extend(files(&path, unread));
+        if kind.is_dir() {
+            if !NOT_RESULTS.iter().any(|name| entry.file_name().eq_ignore_ascii_case(name)) { found.extend(files(&path, unread)); }
         } else if entry.file_name().eq_ignore_ascii_case(crate::background::NAMES_FILE) {
             // The names of the programs on this PC are nobody else's business.
-        } else if kind.is_file() && (has_extension(&path, &CLEANED) || has_extension(&path, &COPIED)) {
+        } else if kind.is_file() && (has_extension(&path, &CLEANED) || has_extension(&path, &TABLES)) {
             found.push(path);
         }
     }
@@ -539,7 +554,13 @@ mod tests {
         put(flight.join("freecam.json"), r#"{"status":"failed"}"#);
         put(run.join("run.json"), r#"{"status":"failed","port":"C:\\Users\\Jane Doe\\port.exe"}"#);
         put(run.join("victory.log"), "loading C:\\Users\\Jane Doe\\build\\x.dll\n");
-        put(run.join("presents.csv"), "1,2,3\n");
+        put(run.join("presents.csv"), "Application,Home,ms\r\nx.exe,1,2\r\nC:\\Users\\Jane Doe\\x.exe,1,2\r\n");
+        // The Windows folder of Proton and the raw logs of MangoHud, as a flight on Linux has them.
+        for folder in ["proton/pfx/drive_c", "mangohud"] {
+            fs::create_dir_all(run.join(folder)).unwrap();
+            put(run.join(folder).join("private.csv"), "a\n");
+            put(run.join(folder).join("private.log"), "a\n");
+        }
         put(run.join("metrics").join("virage.jsonl"), "{\"metric\":\"x\"}\n");
         put(run.join("data").join("7952987A").join("settings.ini"), "game data");
         put(run.join("virage.dll"), "program");
@@ -566,6 +587,9 @@ mod tests {
             assert!(!text.contains("Jane") && text.contains("<user>"), "{text}");
             if name == "run.json" { serde_json::from_str::<serde_json::Value>(&text).unwrap(); }
         }
+        let mut table = String::new();
+        archive.by_name(&format!("{part}/presents.csv")).unwrap().read_to_string(&mut table).unwrap();
+        assert_eq!(table, "Application,Home,ms\r\nx.exe,1,2\r\nC:\\Users\\<user>\\x.exe,1,2\r\n");
         let mut build_info = String::new();
         archive.by_name("build-info.json").unwrap().read_to_string(&mut build_info).unwrap();
         assert!(!build_info.contains("Jane") && build_info.contains("<user>"), "{build_info}");

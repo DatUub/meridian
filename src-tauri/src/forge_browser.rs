@@ -16,23 +16,31 @@ const FORGE_TIMEOUT: &str = "30";
 /// What one repo row answers: fetched once, until the list is loaded again. An answer with a failed request is not in it.
 static DETAILS_CACHE: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn curl_program() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
-}
+/// More than any answer of the site.
+const MOST_BYTES: u64 = 32 << 20;
 
 fn curl_bytes(url: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(curl_program());
+    let mut command = Command::new(hw_meta::windows_tool("curl"));
     {
         let cmd = no_window(&mut command);
         cmd.args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https"]);
-        cmd.args(["--retry", "2", "--connect-timeout", "15", "--max-time", FORGE_TIMEOUT]);
+        cmd.args(["--retry", "2", "--connect-timeout", "15", "--max-time", FORGE_TIMEOUT, "--max-redirs", "5", "--max-filesize", &MOST_BYTES.to_string()]);
         cmd.args(extra);
         cmd.args(["--url", url]);
-        cmd.stdin(std::process::Stdio::null());
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     }
-    let output = command.output().map_err(|err| format!("Could not start curl: {err}"))?;
+    let mut child = command.spawn().map_err(|err| format!("Could not start curl: {err}"))?;
+    // An older curl checks the size only when the server tells it in advance, so it is counted here as well.
+    let mut body = Vec::new();
+    let read = child.stdout.take().map_or(Ok(0), |out| std::io::Read::read_to_end(&mut std::io::Read::take(out, MOST_BYTES + 1), &mut body));
+    if read.is_err() || body.len() as u64 > MOST_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("The answer could not be read, or it is far too large.".to_string());
+    }
+    let output = child.wait_with_output().map_err(|err| format!("curl stopped: {err}"))?;
     if output.status.success() {
-        return Ok(output.stdout);
+        return Ok(body);
     }
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if detail.is_empty() { "git.gtahub.st did not answer".to_string() } else { detail })

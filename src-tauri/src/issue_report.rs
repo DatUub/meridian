@@ -95,7 +95,7 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| regex(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]"));
     // Also with forward or doubled slashes, as in JSON. A name with spaces ends at the next slash.
     static HOME: LazyLock<Regex> = LazyLock::new(|| regex(
-        r#"(?i)([\\/](?:Users|Documents and Settings)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
+        r#"(?i)([\\/](?:Users|Documents and Settings|home)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
         (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
         (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{16,}"), "<secret>"),
@@ -112,6 +112,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
             format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
         })
         .into_owned();
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(?:/[^\s"<>\\,;]+)?/(?:compatdata/\d+/pfx|\.wine|drive_c)(?:/[^\s"<>\\,;]*)?"#));
+    text = PREFIX.replace_all(&text, "<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
@@ -134,13 +137,20 @@ pub(crate) fn clean_copy(text: &str) -> String {
 fn private_names() -> Vec<String> {
     const COMMON: [&str; 8] = ["admin", "administrator", "user", "owner", "default", "public", "guest", "system"];
     let last = |text: &str| text.rsplit(['\\', '/']).next().unwrap_or("").trim().to_string();
-    let mut names: Vec<String> = ["USERNAME", "USERPROFILE", "COMPUTERNAME"]
+    let mut names: Vec<String> = ["USERNAME", "USERPROFILE", "COMPUTERNAME", "USER", "LOGNAME", "HOME", "HOSTNAME"]
         .iter()
         .filter_map(|key| std::env::var(key).ok())
+        .chain(cfg!(target_os = "linux").then(|| std::fs::read_to_string("/etc/hostname").ok()).flatten())
         .chain(crate::session_user::behind_elevation().map(|user| user.account.clone()))
         .map(|value| last(&value))
         .filter(|name| name.chars().count() >= 3 && !COMMON.contains(&name.to_lowercase().as_str()))
         .collect();
+    #[cfg(target_os = "linux")]
+    for key in ["USER", "LOGNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() { names.push(value); }
+        }
+    }
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
     names.dedup();
     names
@@ -458,4 +468,10 @@ mod tests {
             assert!(!is_issue_page(url), "{url}");
         }
     }
+}
+
+#[test]
+fn linux_identity_and_prefix_are_private() {
+    let text = clean("/home/stranger/file alice myhost /games/compatdata/42/pfx/drive_c/private", &["alice".into(), "myhost".into()]);
+    for secret in ["stranger", "alice", "myhost", "private"] { assert!(!text.contains(secret), "{text}"); }
 }

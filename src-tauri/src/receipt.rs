@@ -157,6 +157,13 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         }
     }
 
+    let eligible = run_status.as_deref() == Some("COMPLETED") && reasons.is_empty()
+        && ["G1", "G2", "G3", "G4", "Item5"].iter().all(|key| value["gates"][*key]["status"] == "PASS")
+        && value["parity"].get("status").is_none_or(|status| status == "PASS");
+    let overall = if overall == Some(Verdict::Pass) && !eligible {
+        reasons.push("Incomplete run or missing mandatory gate evidence".into());
+        Some(Verdict::Hold)
+    } else { overall };
     Some(ReceiptSummary {
         overall,
         reasons,
@@ -356,7 +363,8 @@ pub fn write_ready_marker(
         .unwrap_or_default();
 
     let verdict = receipt.and_then(|r| r.overall);
-    let publishable = complete && verdict == Some(Verdict::Pass);
+    let publishable = complete && status == "COMPLETED" && verdict == Some(Verdict::Pass)
+        && receipt.is_some_and(|r| r.run_status.as_deref() == Some("COMPLETED") && r.reasons.is_empty());
     let marker = ReadyMarker {
         schema: 1,
         build: build.to_string(),
@@ -463,6 +471,7 @@ mod tests {
             "gates": {
                 "G1": {"status": "PASS", "detail": "ok"},
                 "G2": {"status": "PASS", "detail": "ok"},
+                "G3": {"status":"PASS"}, "G4": {"status":"PASS"},
                 "Item5": {"status": "PASS", "detail": "off"}
             }
         }"#;
@@ -571,7 +580,7 @@ mod tests {
     #[test]
     fn a_pass_next_to_a_shortcut_or_a_wrong_console_value_is_not_publishable() {
         let receipt = |parity: serde_json::Value| {
-            parse_gate_receipt(&serde_json::json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}, "parity": parity})).unwrap()
+            parse_gate_receipt(&serde_json::json!({"overall": "PASS", "runStatus":"COMPLETED", "gates": {"G1":{"status":"PASS"},"G2":{"status":"PASS"},"G3":{"status":"PASS"},"G4":{"status":"PASS"},"Item5":{"status":"PASS"}}, "parity": parity})).unwrap()
         };
         let listed = serde_json::json!({"pass": "city", "kind": "not in read-back", "keys": ["x"]});
         assert_eq!(receipt(serde_json::json!({"consoleValuesHeld": true, "findings": [listed]})).overall, Some(Verdict::Pass));
@@ -690,5 +699,15 @@ mod tests {
         let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&none)).unwrap();
         assert!(!m.publishable);
         assert!(m.verdict.is_none());
+    }
+}
+
+#[test]
+fn incomplete_or_failed_is_never_a_pass() {
+    for status in ["FAILED", "COMPLETED", "RUNNING"] {
+        let mut value = serde_json::json!({"overall":"PASS","runStatus":status,"gates":{}});
+        for key in ["G1","G2","G3","G4","Item5"] { value["gates"][key]["status"] = serde_json::json!("PASS"); }
+        if status == "COMPLETED" { value["gates"].as_object_mut().unwrap().remove("G3"); }
+        assert_eq!(parse_gate_receipt(&value).unwrap().overall, Some(Verdict::Hold));
     }
 }

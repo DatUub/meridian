@@ -18,7 +18,9 @@ use std::time::{Duration, SystemTime};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub use crate::console::{Console, Track, TRACK};
+pub use crate::console::{Console, Track};
+#[cfg(test)]
+use crate::console::TRACK;
 
 const TITLE_ID: &str = "7952987A";
 const DEFAULT_FPS_CAP: u32 = 240;

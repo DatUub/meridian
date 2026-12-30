@@ -136,46 +136,6 @@ fn nested_positive(row: &Value, parent: &str, key: &str) -> bool {
         .is_some_and(|number| number > 0.0)
 }
 
-/// A HOLD on these gates only means that someone still has to look at them, as on the page.
-fn waits_for_a_person(gate: &str, status: &str) -> bool {
-    let gate = gate.replace(' ', "").to_uppercase();
-    status.starts_with("hold") && matches!(gate.as_str(), "G2" | "G4" | "ITEM5")
-}
-
-/// The first gate that says HOLD, REJECT or FAIL, as a plain sentence.
-/// Falls back to the overall gate verdict.
-fn gate_warning(gates: Option<&Value>, overall: Option<&str>) -> Option<String> {
-    if let Some(map) = gates.and_then(Value::as_object) {
-        for (key, gate) in map {
-            let status = gate
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .trim()
-                .to_lowercase();
-            let flagged =
-                status.starts_with("hold") || status.starts_with("reject") || status.starts_with("fail");
-            if flagged && !waits_for_a_person(key, &status) {
-                let detail = gate.get("detail").and_then(Value::as_str).unwrap_or("").trim();
-                let status = status.to_uppercase();
-                return Some(if detail.is_empty() {
-                    format!("Gate {key} says {status}.")
-                } else {
-                    format!("Gate {key} says {status}: {detail}")
-                });
-            }
-        }
-    }
-    if let Some(overall) = overall.map(str::trim).filter(|text| !text.is_empty()) {
-        let lowered = overall.to_lowercase();
-        let gates_known = gates.and_then(Value::as_object).is_some_and(|map| !map.is_empty());
-        if (lowered.starts_with("hold") && !gates_known) || lowered.starts_with("reject") {
-            return Some(format!("Gate check says {}.", overall.to_uppercase()));
-        }
-    }
-    None
-}
-
 /// Outcome for a row built by `result_run_entry` / `unavailable_run_entry`.
 pub(crate) fn of_kit_run(row: &Value) -> Value {
     // Guard and frame facts may arrive as plain text fields or as watchdog
@@ -224,21 +184,6 @@ pub(crate) fn of_kit_run(row: &Value) -> Value {
             .or_else(|| text_field(row, "note"))
             .unwrap_or(status);
         return outcome("failed", &reason);
-    }
-    let overall = row
-        .get("gateOverall")
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| {
-            row.get("gateReceipt")
-                .and_then(|gate| gate.get("overall"))
-                .and_then(Value::as_str)
-        });
-    if let Some(reason) = gate_warning(
-        row.get("gateReceipt").and_then(|gate| gate.get("gates")),
-        overall,
-    ) {
-        return outcome("warnings", &reason);
     }
     if positive_number(row, "avgFps")
         || positive_number(row, "frameTimeMs")
@@ -370,19 +315,13 @@ pub(crate) fn of_flight(row: &Value) -> Value {
         }
         return outcome("failed", format!("{}{reason}", failed_pass(row)).trim());
     }
-    let check = row.get("check");
-    let overall = check.and_then(|value| value.get("overall")).and_then(Value::as_str);
-    let warning = gate_warning(check.and_then(|value| value.get("gates")), overall);
     // A flight along another track can lack zones of the one it was asked to fly, so it does not count as complete.
     let other_track = crate::freecam::track_mismatch(row).filter(|_| complete || status == "complete");
     if let Some(reason) = crate::freecam::substitute_reason(row).filter(|_| complete).or(other_track) {
-        return outcome("marked", format!("{reason} {}", warning.unwrap_or_default()).trim());
+        return outcome("marked", reason.trim());
     }
     if let Some(reason) = busy_pc(row).filter(|_| complete) {
         return outcome("busy", &reason);
-    }
-    if let Some(reason) = warning {
-        return outcome("warnings", &reason);
     }
     if complete && (nested_positive(row, "measured", "frames") || nested_positive(row, "measured", "fps")) {
         return outcome("ok", "");
@@ -415,16 +354,14 @@ mod tests {
     }
 
     #[test]
-    fn kit_run_warnings() {
+    fn legacy_gate_receipt_does_not_downgrade_completed_kit_run() {
         let row = json!({
             "id": "r2", "status": "Completed", "avgFps": 120.0, "gateOverall": "HOLD",
             "gateReceipt": {"overall": "HOLD", "gates": {"G3": {"status": "HOLD", "detail": "Overlay likely active"}}}
         });
         let out = of_kit_run(&row);
-        assert_eq!(out["code"], "warnings");
-        assert_eq!(out["label"], "Completed, check failed");
-        assert!(out["reason"].as_str().unwrap().contains("HOLD"));
-        assert!(out["reason"].as_str().unwrap().contains("Overlay"));
+        assert_eq!(out["code"], "ok");
+        assert_eq!(out["label"], "Completed");
     }
 
     #[test]
@@ -554,16 +491,15 @@ mod tests {
     }
 
     #[test]
-    fn flight_warnings() {
+    fn legacy_gate_receipt_does_not_downgrade_completed_flight() {
         let row = json!({
             "kind": "freecam", "status": "complete", "complete": true, "cancelled": false,
             "measured": {"frames": 11800, "fps": 139.8},
             "check": {"overall": "HOLD", "gates": {"G3": {"status": "HOLD", "detail": "Overlay detected"}}}
         });
         let out = of_flight(&row);
-        assert_eq!(out["code"], "warnings");
-        assert_eq!(out["label"], "Completed, check failed");
-        assert!(out["reason"].as_str().unwrap().contains("Overlay"));
+        assert_eq!(out["code"], "ok");
+        assert_eq!(out["label"], "Completed");
     }
 
     #[test]
@@ -632,15 +568,13 @@ mod tests {
     #[test]
     fn a_flight_with_a_substitute_value_is_not_comparable() {
         let mut row = json!({"kind": "freecam", "status": "complete", "complete": true, "measured": {"frames": 100, "fps": 60.0},
-            "check": {"overall": "HOLD", "gates": {"G1": {"status": "PASS"}}},
+            "check": {"valid": true},
             "closest_values": [{"key": "grass_lod", "want": "0.8", "used": "0"}]});
         let out = of_flight(&row);
         assert_eq!(out["code"], "marked");
         assert!(out["reason"].as_str().unwrap().contains("grass_lod 0 instead of 0.8"));
-        row["check"]["gates"]["G1"] = json!({"status": "FAIL", "detail": "x"});
-        assert!(of_flight(&row)["reason"].as_str().unwrap().contains("Gate G1 says FAIL"));
         row["closest_values"] = json!([]);
-        assert_eq!(of_flight(&row)["code"], "warnings");
+        assert_eq!(of_flight(&row)["code"], "ok");
     }
 
     #[test]

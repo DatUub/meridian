@@ -503,7 +503,6 @@ fn past_run_rows(snapshot: &Value, freecam_state: &Value) -> Vec<Value> {
     let mut rows: Vec<Value> = Vec::new();
     for flight in flight_history(snapshot, freecam_state) {
         let measured = obj(flight, "measured");
-        let check = obj(flight, "check");
         rows.push(json!({
             "run_id": flight_run_id(flight),
             "kind": "freecam",
@@ -515,16 +514,9 @@ fn past_run_rows(snapshot: &Value, freecam_state: &Value) -> Vec<Value> {
             "result": outcome_label(flight, ""),
             "fps": measured["fps"],
             "low_1pct_fps": measured["low_1pct_fps"],
-            "gates": check["overall"],
         }));
     }
     for run in arr(obj(snapshot, "results"), "runs") {
-        let receipt = obj(run, "gateReceipt");
-        let gates = if run["gateOverall"].is_string() && !s(run, "gateOverall").is_empty() {
-            run["gateOverall"].clone()
-        } else {
-            receipt["overall"].clone()
-        };
         rows.push(json!({
             "run_id": run["id"],
             "kind": "kit",
@@ -536,7 +528,6 @@ fn past_run_rows(snapshot: &Value, freecam_state: &Value) -> Vec<Value> {
             "result": outcome_label(run, s(run, "status")),
             "fps": run["avgFps"],
             "low_1pct_fps": run["low1Fps"],
-            "gates": gates,
         }));
     }
     rows.sort_by(|a, b| s(b, "started_utc").cmp(s(a, "started_utc")));
@@ -875,7 +866,7 @@ mod tests {
                     "complete": true,
                     "outcome": {"label": "Completed", "code": "ok"},
                     "measured": {"fps": 120.5, "low_1pct_fps": 90.0, "frames": 1000},
-                    "check": {"overall": "PASS", "gates": {"G1": {"status": "PASS"}}, "parity": {"status": "PASS"}}
+                    "check": {"valid": true, "kv_receipt": {"profile": "series-s"}}
                 }]
             },
             "results": {
@@ -887,8 +878,7 @@ mod tests {
                     "date": "2026-12-27",
                     "avgFps": 95.0,
                     "low1Fps": 70.0,
-                    "gateOverall": "PASS",
-                    "gateReceipt": {"overall": "PASS", "gates": {"G1": {"status": "PASS"}}},
+                    "gateReceipt": {"valid": true, "runStatus": "COMPLETED"},
                     "outcome": {"label": "Completed", "code": "ok"}
                 }]
             }
@@ -933,9 +923,9 @@ mod tests {
         assert_eq!(kit["result"]["fps"], 95.0);
 
         let parity = cli_action_output(CliAction::Parity, &snapshot, freecam, "run-1");
-        assert_eq!(parity["overall"], "PASS");
+        assert_eq!(parity["valid"], true);
         let parity_kit = cli_action_output(CliAction::Parity, &snapshot, freecam, "kit-1");
-        assert_eq!(parity_kit["overall"], "PASS");
+        assert_eq!(parity_kit["valid"], true);
         let missing = cli_action_output(CliAction::Status, &snapshot, freecam, "missing");
         assert_eq!(missing["error"]["code"], "unknown_run");
     }

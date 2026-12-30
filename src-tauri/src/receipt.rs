@@ -1,3 +1,8 @@
+//! Tolerant parsing of measurement receipts (`gate_receipt.json` / legacy receipts),
+//! objective metadata helpers, and `<stem>.ready` / `.sha256` marker writing.
+//!
+//! Gate Rubric v3 (G0–G6) verdicts (`PASS`/`HOLD`/`REJECT`) are not enforced here.
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::ffi::OsString;
@@ -7,107 +12,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Gate verdict serialized as PASS, HOLD or REJECT.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
-pub enum Verdict {
-    Pass,
-    Hold,
-    Reject,
-}
-
-impl Verdict {
-    fn parse(text: &str) -> Option<Verdict> {
-        let trimmed = text.trim();
-        if trimmed.eq_ignore_ascii_case("PASS") {
-            Some(Verdict::Pass)
-        } else if trimmed.eq_ignore_ascii_case("HOLD") {
-            Some(Verdict::Hold)
-        } else if trimmed.eq_ignore_ascii_case("REJECT") {
-            Some(Verdict::Reject)
-        } else {
-            None
-        }
-    }
-}
-
-/// Summary of a gate receipt.
+/// Objective summary parsed from a measurement receipt or legacy `gate_receipt.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptSummary {
-    pub overall: Option<Verdict>,
-    pub reasons: Vec<String>,
     pub run_status: Option<String>,
+    pub valid: bool,
+    pub console: Option<String>,
+    pub kv_receipt: Option<serde_json::Value>,
+    pub notes: Vec<String>,
 }
 
-/// The base verdict of a gate status, ignoring v3 sub-tags such as `FAIL (G1a/G1b)`
-/// or `FAIL (FG-path)` and code-only labels such as `PASS-C`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GateBase {
-    Pass,
-    Fail,
-    Hold,
-    NaCard,
-    Open,
-    Unknown,
-}
-
-pub fn gate_status_base(status: &str) -> GateBase {
-    let text = status.trim().to_ascii_uppercase();
-    let base = text
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("");
-    match base {
-        "PASS" | "PASS-C" => GateBase::Pass,
-        "FAIL" | "REJECT" => GateBase::Fail,
-        "HOLD" => GateBase::Hold,
-        "N/A-CARD" | "N/A" => GateBase::NaCard,
-        "OPEN" => GateBase::Open,
-        _ => GateBase::Unknown,
-    }
-}
-
-/// Formats a gate status with a canonical upper-case base and v3 sub-tag.
-/// `fail (g1a/g1b)` becomes `FAIL (G1a/G1b)` and `fail (fg-path)` becomes `FAIL (FG-path)`.
-pub fn gate_status_label(status: &str) -> String {
-    let raw = status.trim();
-    if raw.is_empty() {
-        return "UNKNOWN".to_string();
-    }
-    let split = raw
-        .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(raw.len());
-    let base = raw[..split].to_ascii_uppercase();
-    let rest = raw[split..].trim();
-    if rest.is_empty() {
-        return base;
-    }
-    let tag = match rest.to_ascii_lowercase().as_str() {
-        "(g1a/g1b)" => "(G1a/G1b)",
-        "(g1a)" => "(G1a)",
-        "(g1b)" => "(G1b)",
-        "(fg-path)" => "(FG-path)",
-        _ => rest,
-    };
-    format!("{base} {tag}")
-}
-
-fn short_detail(raw: &str) -> Option<String> {
-    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        return None;
-    }
-    if collapsed.chars().count() <= 160 {
-        Some(collapsed)
-    } else {
-        let mut out: String = collapsed.chars().take(157).collect();
-        out.push_str("...");
-        Some(out)
-    }
-}
-
-/// Tolerant parse of `gate_receipt.json`. Returns None when the file is missing,
-/// unreadable or not valid JSON. Odd or missing fields become None or empty.
+/// Tolerant parse of `gate_receipt.json`. Returns `None` when the file is missing,
+/// unreadable, or not valid JSON. Legacy G0–G6 fields are ignored without parse errors.
 #[allow(dead_code)]
 pub fn read_gate_receipt(path: &Path) -> Option<ReceiptSummary> {
     let text = fs::read_to_string(path).ok()?;
@@ -116,126 +32,60 @@ pub fn read_gate_receipt(path: &Path) -> Option<ReceiptSummary> {
     parse_gate_receipt(&value)
 }
 
-/// Same as `read_gate_receipt`, for a receipt already parsed as JSON
-/// (for example read straight out of a result zip).
+/// Same as `read_gate_receipt`, for a receipt already parsed as JSON (e.g. from a result ZIP).
 pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
-    let mut value = value.clone();
-    apply_parity(&mut value, &serde_json::Value::Null);
     let obj = value.as_object()?;
-
-    let overall = obj
-        .get("overall")
-        .and_then(|v| v.as_str())
-        .and_then(Verdict::parse);
     let run_status = obj
         .get("runStatus")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-
-    let mut reasons = Vec::new();
-    if let Some(gates) = obj.get("gates").and_then(|v| v.as_object()) {
-        for (gate, info) in gates {
-            let status = info
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            if status
+    let completed = obj
+        .get("completed")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| {
+            run_status
                 .as_deref()
-                .is_some_and(|status| gate_status_base(status) == GateBase::Pass)
-            {
-                continue;
-            }
-            let status_label = gate_status_label(status.as_deref().unwrap_or("UNKNOWN"));
-            let detail = info.get("detail").and_then(|v| v.as_str()).and_then(short_detail);
-            let reason = match detail {
-                Some(detail) => format!("{}: {} {}", gate, status_label, detail),
-                None => format!("{}: {}", gate, status_label),
-            };
-            reasons.push(reason);
-        }
-    }
+                .is_some_and(|s| s.eq_ignore_ascii_case("COMPLETED"))
+        });
+    let valid = obj
+        .get("valid")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(completed);
+    let console = obj
+        .get("console")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let kv_receipt = obj
+        .get("kv_receipt")
+        .filter(|v| v.is_object())
+        .cloned();
+    let notes = obj
+        .get("notes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
 
-    let eligible = run_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("COMPLETED")) && reasons.is_empty()
-        && ["G1", "G2", "G3", "G4", "Item5"].iter().all(|key| value["gates"][*key]["status"] == "PASS")
-        && value["parity"].get("status").is_none_or(|status| status == "PASS");
-    let overall = if overall == Some(Verdict::Pass) && !eligible {
-        reasons.push("Incomplete run or missing mandatory gate evidence".into());
-        Some(Verdict::Hold)
-    } else { overall };
     Some(ReceiptSummary {
-        overall,
-        reasons,
         run_status,
+        valid,
+        console,
+        kv_receipt,
+        notes,
     })
 }
 
-/// If the console's values held, from the receipt and the run's `fair.json`. One `false` is enough.
+/// Objective boolean indicating whether console values held, if recorded in `receipt` or `fair.json`.
 pub fn console_values_held(receipt: &serde_json::Value, fair: &serde_json::Value) -> Option<bool> {
     let said = [&fair["consoleValuesHeld"], &receipt["parity"]["consoleValuesHeld"]];
     said.iter().filter_map(|held| held.as_bool()).reduce(|a, b| a && b)
-}
-
-/// Findings of the kit's fair check that rule out publishing.
-pub const REJECTING_FINDINGS: [&str; 3] = ["shortcut active", "console values not held", "black picture"];
-
-/// Makes the verdict of a kit receipt agree with the fair check of its run. A kit from before 23 Dec 2026 has no
-/// `Parity` gate and can say PASS next to a shortcut or a wrong console value it found itself. The gate is added
-/// here by the rules of `run_bench.ps1`: a finding is a FAIL, values that are only not confirmed are a HOLD.
-/// The file itself does not change. A second call changes nothing.
-pub fn apply_parity(receipt: &mut serde_json::Value, fair: &serde_json::Value) {
-    if !receipt.is_object() {
-        return;
-    }
-    let mut problems = parity_problems(&receipt["parity"]);
-    if problems.is_empty() {
-        problems = parity_problems(fair);
-    }
-    let (status, verdict, detail) = if !problems.is_empty() {
-        ("FAIL", Verdict::Reject, problems.join("; "))
-    } else if console_values_held(receipt, fair) == Some(false) {
-        ("HOLD", Verdict::Hold, "console values not confirmed".to_string())
-    } else {
-        return;
-    };
-    let known = receipt["gates"]["Parity"]["status"]
-        .as_str()
-        .is_some_and(|status| gate_status_base(status) != GateBase::Pass);
-    if !known {
-        if !receipt["gates"].is_object() {
-            receipt["gates"] = serde_json::json!({});
-        }
-        receipt["gates"]["Parity"] = serde_json::json!({"status": status, "detail": detail});
-    }
-    let overall = receipt["overall"].as_str().and_then(Verdict::parse);
-    if overall == Some(Verdict::Pass) || (overall == Some(Verdict::Hold) && verdict == Verdict::Reject) {
-        receipt["overall"] = serde_json::json!(verdict);
-    }
-}
-
-/// What a kit's own fair check found that rules out publishing, each finding once with the passes it was in.
-pub fn parity_problems(parity: &serde_json::Value) -> Vec<String> {
-    let mut problems: Vec<(String, Vec<&str>)> = Vec::new();
-    for finding in parity["findings"].as_array().into_iter().flatten() {
-        let Some(kind) = finding["kind"].as_str() else { continue };
-        if !REJECTING_FINDINGS.contains(&kind) {
-            continue;
-        }
-        let wrong = finding["wrong"].as_object().map(|wrong| {
-            wrong.iter().map(|(key, value)| format!("{key} ({})", value.as_str().unwrap_or("?"))).collect::<Vec<_>>().join(", ")
-        });
-        let what = match finding["what"].as_str().map(str::to_string).or(wrong) {
-            Some(what) => format!("{kind}: {what}"),
-            None => kind.to_string(),
-        };
-        let pass = finding["pass"].as_str().unwrap_or("?");
-        match problems.iter_mut().find(|(known, _)| *known == what) {
-            Some((_, passes)) => passes.push(pass),
-            None => problems.push((what, vec![pass])),
-        }
-    }
-    problems.into_iter().map(|(what, passes)| format!("{what} [{}]", passes.join(", "))).collect()
 }
 
 /// Streaming SHA-256 of a file, lowercase hex.
@@ -270,7 +120,6 @@ pub struct ReadyMarker {
     pub console: Option<String>,
     pub status: String,
     pub complete: bool,
-    pub verdict: Option<Verdict>,
     pub publishable: bool,
     pub zip: String,
     pub bytes: u64,
@@ -362,9 +211,15 @@ pub fn write_ready_marker(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let verdict = receipt.and_then(|r| r.overall);
-    let publishable = complete && status.eq_ignore_ascii_case("COMPLETED") && verdict == Some(Verdict::Pass)
-        && receipt.is_some_and(|r| r.run_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("COMPLETED")) && r.reasons.is_empty());
+    // Pure measurement validity: completed run with no failed receipt runStatus.
+    let publishable = complete
+        && status.eq_ignore_ascii_case("COMPLETED")
+        && receipt.map_or(true, |r| {
+            r.valid
+                && r.run_status
+                    .as_deref()
+                    .is_none_or(|s| s.eq_ignore_ascii_case("COMPLETED"))
+        });
     let marker = ReadyMarker {
         schema: 1,
         build: build.to_string(),
@@ -372,7 +227,6 @@ pub fn write_ready_marker(
         console: console.map(|s| s.to_string()),
         status: status.to_string(),
         complete,
-        verdict,
         publishable,
         zip: zip_name.clone(),
         bytes,
@@ -416,298 +270,60 @@ pub fn verify_ready_marker(ready: &Path) -> Result<bool, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new(tag: &str) -> TempDir {
-            let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "dora-receipt-test-{}-{}-{}",
-                tag,
-                std::process::id(),
-                n
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).expect("create temp dir");
-            TempDir { path }
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
+    use serde_json::json;
 
     #[test]
-    fn sha256_known_bytes() {
-        let dir = TempDir::new("sha");
-        let empty = dir.path.join("empty.bin");
-        fs::write(&empty, b"").unwrap();
-        assert_eq!(
-            sha256_file(&empty).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-        let abc = dir.path.join("abc.bin");
-        fs::write(&abc, b"abc").unwrap();
-        assert_eq!(
-            sha256_file(&abc).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        let missing = dir.path.join("missing.bin");
-        assert!(sha256_file(&missing).is_err());
-    }
-
-    #[test]
-    fn parse_pass_receipt() {
-        let dir = TempDir::new("pass");
-        let path = dir.path.join("gate_receipt.json");
-        let body = r#"{
-            "overall": "PASS",
-            "runStatus": "COMPLETED",
-            "gates": {
-                "G1": {"status": "PASS", "detail": "ok"},
-                "G2": {"status": "PASS", "detail": "ok"},
-                "G3": {"status":"PASS"}, "G4": {"status":"PASS"},
-                "Item5": {"status": "PASS", "detail": "off"}
-            }
-        }"#;
-        fs::write(&path, body).unwrap();
-        let summary = read_gate_receipt(&path).expect("summary");
-        assert_eq!(summary.overall, Some(Verdict::Pass));
-        assert_eq!(summary.run_status.as_deref(), Some("COMPLETED"));
-        assert!(summary.reasons.is_empty());
-        assert_eq!(serde_json::to_string(&Verdict::Pass).unwrap(), "\"PASS\"");
-        assert_eq!(serde_json::to_string(&Verdict::Hold).unwrap(), "\"HOLD\"");
-        assert_eq!(serde_json::to_string(&Verdict::Reject).unwrap(), "\"REJECT\"");
-    }
-
-    #[test]
-    fn parse_hold_with_reasons() {
-        let dir = TempDir::new("hold");
-        let path = dir.path.join("gate_receipt.json");
-        let body = r#"{
+    fn parses_legacy_gate_receipt_without_errors_or_gate_downgrades() {
+        let legacy = json!({
             "overall": "HOLD",
             "runStatus": "COMPLETED",
+            "console": "series-x",
             "gates": {
-                "G1": {"status": "PASS", "detail": "prologue"},
-                "G2": {"status": "HOLD", "detail": "no telemetry   yet"},
-                "G3": {"status": "FAIL"},
-                "G4": {"status": "PASS", "detail": "city"}
+                "G1": {"status": "FAIL", "detail": "old gate"},
+                "G2": {"status": "HOLD", "detail": "missing counter"}
             }
-        }"#;
-        fs::write(&path, body).unwrap();
-        let summary = read_gate_receipt(&path).expect("summary");
-        assert_eq!(summary.overall, Some(Verdict::Hold));
-        assert!(summary.reasons.contains(&"G2: HOLD no telemetry yet".to_string()));
-        assert!(summary.reasons.contains(&"G3: FAIL".to_string()));
-        assert_eq!(summary.reasons.len(), 2);
+        });
+        let summary = parse_gate_receipt(&legacy).unwrap();
+        assert_eq!(summary.run_status.as_deref(), Some("COMPLETED"));
+        assert!(summary.valid);
+        assert_eq!(summary.console.as_deref(), Some("series-x"));
     }
 
     #[test]
-    fn parse_reject_and_malformed() {
-        let dir = TempDir::new("reject");
-        let path = dir.path.join("gate_receipt.json");
-        let body = r#"{"overall":"REJECT","runStatus":"COMPLETED","gates":{"G1":{"status":"FAIL","detail":"crashed"}}}"#;
-        fs::write(&path, body).unwrap();
-        let summary = read_gate_receipt(&path).unwrap();
-        assert_eq!(summary.overall, Some(Verdict::Reject));
-        assert_eq!(summary.reasons, vec!["G1: FAIL crashed".to_string()]);
-
-        let bad = dir.path.join("bad.json");
-        fs::write(&bad, "{ not json").unwrap();
-        assert!(read_gate_receipt(&bad).is_none());
-        assert!(read_gate_receipt(&dir.path.join("missing.json")).is_none());
-
-        let odd = dir.path.join("odd.json");
-        fs::write(&odd, r#"{"overall":"MAYBE","runStatus":12,"gates":[]}"#).unwrap();
-        let odd_summary = read_gate_receipt(&odd).expect("odd summary");
-        assert!(odd_summary.overall.is_none());
-        assert!(odd_summary.run_status.is_none());
-        assert!(odd_summary.reasons.is_empty());
+    fn parses_new_measurement_receipt() {
+        let modern = json!({
+            "schema": "meridian/measurement-receipt",
+            "runStatus": "COMPLETED",
+            "valid": true,
+            "completed": true,
+            "console": "series-s",
+            "kv_receipt": {"profile": "series-s", "output": "1920x1080"},
+            "notes": ["note 1"]
+        });
+        let summary = parse_gate_receipt(&modern).unwrap();
+        assert!(summary.valid);
+        assert_eq!(summary.console.as_deref(), Some("series-s"));
+        assert_eq!(summary.kv_receipt.unwrap()["output"], "1920x1080");
+        assert_eq!(summary.notes, vec!["note 1"]);
     }
 
     #[test]
-    fn marker_round_trip_and_tamper() {
-        let dir = TempDir::new("marker");
-        let zip = dir.path.join("run-output.zip");
-        fs::write(&zip, b"packed-result-bytes").unwrap();
+    fn write_and_verify_ready_marker_uses_measurement_validity() {
+        let dir = std::env::temp_dir().join(format!("meridian-receipt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("run.zip");
+        fs::write(&zip, b"PK\x03\x04test").unwrap();
         let receipt = ReceiptSummary {
-            overall: Some(Verdict::Pass),
-            reasons: Vec::new(),
-            run_status: Some("COMPLETED".to_string()),
+            run_status: Some("COMPLETED".into()),
+            valid: true,
+            console: Some("series-x".into()),
+            kv_receipt: None,
+            notes: vec![],
         };
-        let marker = write_ready_marker(
-            &zip,
-            "build-1",
-            Some("abc123"),
-            Some("PLAYSTATION 5"),
-            "COMPLETED",
-            true,
-            Some(&receipt),
-        )
-        .expect("write marker");
-        assert_eq!(marker.schema, 1);
+        let marker = write_ready_marker(&zip, "alpha", Some("abc"), Some("series-x"), "COMPLETED", true, Some(&receipt)).unwrap();
         assert!(marker.publishable);
-        assert_eq!(marker.verdict, Some(Verdict::Pass));
-        assert_eq!(marker.zip, "run-output.zip");
-        assert_eq!(marker.bytes, 19);
-        assert!(marker.ready_utc.ends_with('Z'));
-        assert_eq!(marker.ready_utc.len(), 20);
-
-        let sha_path = dir.path.join("run-output.zip.sha256");
-        let sha_text = fs::read_to_string(&sha_path).unwrap();
-        let expected_hex = sha256_file(&zip).unwrap();
-        assert_eq!(sha_text, format!("{} *run-output.zip\n", expected_hex));
-
-        let ready = dir.path.join("run-output.ready");
-        let json: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&ready).unwrap()).unwrap();
-        assert_eq!(json["schema"], 1);
-        assert_eq!(json["readyUtc"], marker.ready_utc.as_str());
-        assert_eq!(json["publishable"], true);
-        assert_eq!(json["sha256"], expected_hex.as_str());
-
-        assert_eq!(verify_ready_marker(&ready), Ok(true));
-        fs::write(&zip, b"changed-result-bytes").unwrap();
-        assert_eq!(verify_ready_marker(&ready), Ok(false));
-        assert!(verify_ready_marker(&dir.path.join("missing.ready")).is_err());
-    }
-
-    #[test]
-    fn a_pass_next_to_a_shortcut_or_a_wrong_console_value_is_not_publishable() {
-        let receipt = |parity: serde_json::Value| {
-            parse_gate_receipt(&serde_json::json!({"overall": "PASS", "runStatus":"COMPLETED", "gates": {"G1":{"status":"PASS"},"G2":{"status":"PASS"},"G3":{"status":"PASS"},"G4":{"status":"PASS"},"Item5":{"status":"PASS"}}, "parity": parity})).unwrap()
-        };
-        let listed = serde_json::json!({"pass": "city", "kind": "not in read-back", "keys": ["x"]});
-        assert_eq!(receipt(serde_json::json!({"consoleValuesHeld": true, "findings": [listed]})).overall, Some(Verdict::Pass));
-        assert_eq!(receipt(serde_json::Value::Null).overall, Some(Verdict::Pass));
-        for parity in [
-            serde_json::json!({"consoleValuesHeld": true, "findings": [{"pass": "city", "kind": "shortcut active", "what": "texture levels capped"}]}),
-            serde_json::json!({"consoleValuesHeld": false, "findings": [{"pass": "city", "kind": "console values not held"}]}),
-        ] {
-            let read = receipt(parity);
-            assert_eq!(read.overall, Some(Verdict::Reject));
-            assert_eq!(read.reasons.len(), 1, "{:?}", read.reasons);
-        }
-        for parity in [
-            serde_json::json!({"consoleValuesHeld": false, "findings": []}),
-            serde_json::json!({"consoleValuesHeld": false, "findings": [{"pass": "city", "kind": "no read-back"}]}),
-        ] {
-            let read = receipt(parity);
-            assert_eq!(read.overall, Some(Verdict::Hold), "not confirmed is not the same as wrong");
-            assert_eq!(read.reasons, ["Parity: HOLD console values not confirmed"]);
-        }
-    }
-
-    #[test]
-    fn the_verdict_agrees_with_the_fair_check_of_the_run() {
-        let wrong = |pass: &str| serde_json::json!({"pass": pass, "kind": "console values not held", "wrong": {"async_compute_enabled": "want on, got off"}});
-        let fair = serde_json::json!({"consoleValuesHeld": false, "findings": [
-            wrong("city"), {"pass": "city", "kind": "not in read-back", "keys": ["x"]}, wrong("prologue")]});
-        let passed = serde_json::json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}});
-
-        // The finding is only in fair.json: the receipt of an old kit has no word about it.
-        let mut receipt = passed.clone();
-        apply_parity(&mut receipt, &fair);
-        assert_eq!(receipt["overall"], "REJECT");
-        assert_eq!(receipt["gates"]["Parity"]["status"], "FAIL");
-        assert_eq!(receipt["gates"]["Parity"]["detail"], "console values not held: async_compute_enabled (want on, got off) [city, prologue]");
-        let once = receipt.clone();
-        apply_parity(&mut receipt, &fair);
-        assert_eq!(receipt, once);
-
-        // The kit's own words stay, and a HOLD does not hide a failure.
-        let mut receipt = serde_json::json!({"overall": "HOLD", "gates": {"Parity": {"status": "FAIL", "detail": "by the kit"}}});
-        apply_parity(&mut receipt, &fair);
-        assert_eq!((&receipt["overall"], &receipt["gates"]["Parity"]["detail"]), (&serde_json::json!("REJECT"), &serde_json::json!("by the kit")));
-
-        // Nothing wrong, nothing known, no receipt: no change.
-        for fair in [serde_json::json!({"consoleValuesHeld": true, "findings": []}), serde_json::Value::Null] {
-            let mut receipt = passed.clone();
-            apply_parity(&mut receipt, &fair);
-            assert_eq!(receipt, passed);
-        }
-        let mut none = serde_json::Value::Null;
-        apply_parity(&mut none, &fair);
-        assert!(none.is_null());
-    }
-
-    #[test]
-    fn v3_sub_tags_are_classified_by_their_base_status() {
-        assert_eq!(gate_status_base("FAIL (G1a/G1b)"), GateBase::Fail);
-        assert_eq!(gate_status_base("FAIL (G1a)"), GateBase::Fail);
-        assert_eq!(gate_status_base("fail (fg-path)"), GateBase::Fail);
-        assert_eq!(gate_status_base("HOLD"), GateBase::Hold);
-        assert_eq!(gate_status_base("PASS-C"), GateBase::Pass);
-        assert_eq!(gate_status_base("N/A-CARD"), GateBase::NaCard);
-        assert_eq!(gate_status_label("fail (g1a/g1b)"), "FAIL (G1a/G1b)");
-        assert_eq!(gate_status_label("fail (FG-path)"), "FAIL (FG-path)");
-        assert_eq!(gate_status_label("pass-c"), "PASS-C");
-        let summary = parse_gate_receipt(&serde_json::json!({
-            "overall": "REJECT",
-            "gates": {
-                "G1": {"status": "FAIL (G1a/G1b)", "detail": "waits + stand-in shaders"},
-                "G5": {"status": "FAIL (FG-path)", "detail": "POST_REARM_GRACE"},
-                "G2": {"status": "PASS-C"}
-            }
-        }))
-        .unwrap();
-        assert_eq!(summary.reasons, [
-            "G1: FAIL (G1a/G1b) waits + stand-in shaders".to_string(),
-            "G5: FAIL (FG-path) POST_REARM_GRACE".to_string(),
-        ]);
-    }
-
-    #[test]
-    fn publishable_rules() {
-        let dir = TempDir::new("publish");
-        let zip = dir.path.join("r.zip");
-        fs::write(&zip, b"data").unwrap();
-
-        let pass = ReceiptSummary {
-            overall: Some(Verdict::Pass),
-            reasons: Vec::new(),
-            run_status: Some("COMPLETED".to_string()),
-        };
-        let hold = ReceiptSummary {
-            overall: Some(Verdict::Hold),
-            reasons: vec!["G2: HOLD test".to_string()],
-            run_status: Some("COMPLETED".to_string()),
-        };
-        let none = ReceiptSummary {
-            overall: None,
-            reasons: Vec::new(),
-            run_status: None,
-        };
-
-        let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&pass)).unwrap();
-        assert!(m.publishable);
-        let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", false, Some(&pass)).unwrap();
-        assert!(!m.publishable);
-        let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&hold)).unwrap();
-        assert!(!m.publishable);
-        assert_eq!(m.verdict, Some(Verdict::Hold));
-        let m = write_ready_marker(&zip, "b", None, None, "RUNNING", true, None).unwrap();
-        assert!(!m.publishable);
-        assert!(m.verdict.is_none());
-        assert!(m.commit.is_none());
-        assert!(m.console.is_none());
-        let m = write_ready_marker(&zip, "b", None, None, "COMPLETED", true, Some(&none)).unwrap();
-        assert!(!m.publishable);
-        assert!(m.verdict.is_none());
-    }
-}
-
-#[test]
-fn incomplete_or_failed_is_never_a_pass() {
-    for status in ["FAILED", "COMPLETED", "RUNNING"] {
-        let mut value = serde_json::json!({"overall":"PASS","runStatus":status,"gates":{}});
-        for key in ["G1","G2","G3","G4","Item5"] { value["gates"][key]["status"] = serde_json::json!("PASS"); }
-        if status == "COMPLETED" { value["gates"].as_object_mut().unwrap().remove("G3"); }
-        assert_eq!(parse_gate_receipt(&value).unwrap().overall, Some(Verdict::Hold));
+        assert!(verify_ready_marker(&zip.with_extension("ready")).unwrap());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

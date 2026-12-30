@@ -2,7 +2,7 @@
 //! and CPU/GPU-limited share bars.
 use crate::app::{MeridianApp, ResultsState, ResultsTab};
 use crate::data::{
-    arr, badge_tone, bool_at, compare_blockers, first_text, flight_id, flight_name, fps_text,
+    arr, bool_at, compare_blockers, first_text, flight_id, flight_name, fps_text,
     is_finished_flight, num, obj, outcome_label, outcome_info, outcome_tone, s, short_date, zone_label,
 };
 use crate::frames::{frame_chart_panel, ChartRequest, FrameStore};
@@ -720,24 +720,6 @@ fn flight_badges(flight: &Value) -> Vec<(String, Tone)> {
         let tone = if score >= 90.0 { Tone::Green } else if score >= 70.0 { Tone::Amber } else { Tone::Red };
         out.push((format!("Fidelity {score:.0}"), tone));
     }
-    let check = obj(flight, "check");
-    let gates = obj(check, "gates");
-    for key in ["G1", "G2", "G3", "G4", "Item5"] {
-        if let Some(gate) = gates.get(key) {
-            if gate.is_object() {
-                let raw = crate::data::gate_status_label(s(gate, "status"));
-                let shown = if raw == "HOLD" && matches!(key, "G2" | "G4" | "Item5") { "MANUAL".to_string() } else { raw };
-                let label_key = if key == "Item5" { "G5" } else { key };
-                out.push((format!("{label_key}: {shown}"), badge_tone(&shown)));
-            }
-        }
-    }
-    let parity = obj(check, "parity");
-    let parity_status = s(parity, "status");
-    if !parity_status.is_empty() {
-        let shown = crate::data::gate_status_label(parity_status);
-        out.push((format!("Console settings: {shown}"), badge_tone(&shown)));
-    }
     let heap = obj(flight, "nvidia_heap");
     if let Some(mb) = num(heap, "active_mb") {
         let tone = if s(heap, "state") == "active" { Tone::Green } else { Tone::Amber };
@@ -1146,35 +1128,6 @@ fn run_detail(ui: &mut Ui, p: &Palette, run: &Value, has_result: bool) {
                     ui.add(Label::new(RichText::new(meta).size(11.0).color(p.dim)).wrap().selectable(false));
                 });
             ui.add_space(4.0);
-        }
-    }
-
-    // Integrity gate strip.
-    let strip = obj(screen, "integrityGateStrip");
-    if strip.as_object().map(|o| !o.is_empty()).unwrap_or(false) {
-        ui.add_space(6.0);
-        widgets::section_label(ui, p, "INTEGRITY GATE STRIP");
-        ui.add_space(3.0);
-        let mut manual = false;
-        ui.horizontal_wrapped(|ui| {
-            for (key, label) in [("G1", "G1"), ("G2", "G2"), ("G3", "G3"), ("G4", "G4"), ("Item 5", "G5"), ("consoleValuesHeld", "Console values")] {
-                let raw = strip.get(key).map(json_scalar_text).unwrap_or_else(|| "-".to_string());
-                let is_manual = raw.trim().eq_ignore_ascii_case("HOLD") && matches!(key, "G2" | "G4" | "Item 5");
-                if is_manual {
-                    manual = true;
-                }
-                let shown = if is_manual { "MANUAL".to_string() } else { crate::data::gate_status_label(&raw) };
-                widgets::status_badge(ui, p, &format!("{label}: {shown}"), badge_tone(&shown), false);
-            }
-        });
-        if manual {
-            ui.add_space(3.0);
-            widgets::muted(
-                ui,
-                p,
-                "Static code-audit gates are verified manually; missing runtime counters do not fail a build.",
-                11.5,
-            );
         }
     }
 

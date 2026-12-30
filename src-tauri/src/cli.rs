@@ -807,7 +807,17 @@ fn clean_cache(runs: &Runs, state: &Value, scope: Scope, dry_run: bool) -> Resul
     Ok(report)
 }
 
-/// The saved gate receipt of a flight or a kit run.
+/// Strips legacy G0-G6 verdict fields so `parity` returns objective receipt/environment metadata only.
+fn strip_gate_verdict_fields(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("overall");
+        obj.remove("gates");
+        obj.remove("verdict");
+        obj.remove("manualReviewRequired");
+    }
+}
+
+/// The saved objective receipt & environment metadata of a flight or a kit run.
 fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
     let record = runs.read(id);
     if let Some(record) = &record {
@@ -815,7 +825,8 @@ fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
         if record["state"] == "running" { return Err(refusal(REFUSED, "not_finished", "The run has not ended yet.")); }
         if record["kind"] == "kit" {
             let mut receipt = record["gate_receipt"].clone();
-            if !receipt.is_object() { return Err(refusal(REFUSED, "no_report", "The run left no gate receipt.")); }
+            if !receipt.is_object() { return Err(refusal(REFUSED, "no_report", "The run left no receipt.")); }
+            strip_gate_verdict_fields(&mut receipt);
             clean_strings(&mut receipt);
             return Ok(receipt);
         }
@@ -825,6 +836,23 @@ fn parity(runs: &Runs, roots: &[PathBuf], id: &str) -> Result<Value, Refusal> {
     };
     let mut receipt: Value = fs::read(folder.join("gate_receipt.json")).ok().and_then(|text| serde_json::from_slice(&text).ok())
         .ok_or_else(|| refusal(REFUSED, "no_report", "The flight has no measured part, so its log was not checked."))?;
+    strip_gate_verdict_fields(&mut receipt);
+    if let Some(freecam) = fs::read(folder.join("freecam.json")).ok().and_then(|text| serde_json::from_slice::<Value>(&text).ok()) {
+        if let Some(obj) = receipt.as_object_mut() {
+            for (dst, src) in [
+                ("console", "console"),
+                ("hardware", "hardware"),
+                ("settings", "settings"),
+                ("quality", "quality"),
+            ] {
+                if !obj.contains_key(dst) {
+                    if let Some(val) = freecam.get(src).filter(|v| !v.is_null()) {
+                        obj.insert(dst.to_string(), val.clone());
+                    }
+                }
+            }
+        }
+    }
     clean_strings(&mut receipt);
     Ok(receipt)
 }
@@ -1059,7 +1087,7 @@ mod tests {
         assert_eq!(status(&runs, &roots, Some("k")).unwrap()["result"], Value::Null, "not before the end");
         kit.finish("completed", "");
         assert_eq!(status(&runs, &roots, Some("k")).unwrap()["result"], json!({"fps": 58.5, "zip": "k-ss.zip"}));
-        assert_eq!(parity(&runs, &roots, "k").unwrap(), json!({"overall": "HOLD", "runDir": "<path>"}));
+        assert_eq!(parity(&runs, &roots, "k").unwrap(), json!({"runDir": "<path>"}));
         runs.begin("none", "kit", "Kit", None, "2026-12-23T10:00:00Z").finish("failed", "");
         assert_eq!(code(parity(&runs, &roots, "none")), (5, "no_report".into()));
         drop(lock);

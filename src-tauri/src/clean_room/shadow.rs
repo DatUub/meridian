@@ -302,47 +302,33 @@ pub fn format_audit_diff(view: &LegacyAuditView<'_>, frames_csv: Option<&str>) -
         hook_named: false,
     });
     let frames = inspect_frames_csv(frames_csv, frames_were_shown);
-    use super::gates::GateVerdict;
-    let g2 = super::rt::evaluate(&warm, &measured);
-    let g3 = super::sync::evaluate(&measured, view.completed, view.frames);
-    let g4 = super::mesh::evaluate(&warm, &measured);
-    let gates = [g2, g3, g4];
-    let clean_hold = gates.contains(&GateVerdict::Hold) || !view.completed || view.watchdog || matches!(baseline, BaselineVerdict::Hold)
-        || !frames.anomalies.is_empty()
-        || matches!(crash.class, CrashClass::HarnessOrIo);
-    let g1b_failed = shader_replaced(view.measured_log) || shader_replaced(view.cold_log);
-    let clean_fail = g1b_failed || gates.contains(&GateVerdict::Fail) || matches!(baseline, BaselineVerdict::Fail)
-        || (!matches!(crash.class, CrashClass::None | CrashClass::HarnessStop) && !matches!(crash.class, CrashClass::HarnessOrIo));
-    let clean_overall = if clean_fail {
-        "FAIL"
-    } else if clean_hold {
-        "HOLD"
-    } else {
-        "PASS"
-    };
+    let clean_valid = view.completed
+        && view.frames > 0
+        && !view.watchdog
+        && frames.anomalies.is_empty()
+        && matches!(crash.class, CrashClass::None | CrashClass::HarnessStop);
+    let clean_status = if clean_valid { "VALID" } else { "INVALID" };
+    let legacy_valid = view.overall.eq_ignore_ascii_case("VALID")
+        || view.overall.eq_ignore_ascii_case("PASS");
     privacy_safe(&format!(
         "clean-room-shadow audit:\n  \
-         legacy: overall={} findings={} manual_review={} crash={} frames={} completed={}\n  \
-         clean_room: overall={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={} g1b={} g2={} g3={} g4={}\n  {telemetry}\n  \
-         diff: overall_agree={} crash_agree={}\n",
+         legacy: status={} findings={} manual_review={} crash={} frames={} completed={}\n  \
+         clean_room: status={} baseline={} class={} confidence={} frames_csv={} anomalies={} receipt={}\n  {telemetry}\n  \
+         diff: valid_agree={} crash_agree={}\n",
         view.overall,
         view.finding_count,
         view.manual_review,
         view.crash_code.unwrap_or("none"),
         view.frames,
         view.completed,
-        clean_overall,
+        clean_status,
         baseline_name(baseline),
         crash_class_name(crash.class),
         crash.confidence,
         if frames_csv.is_some() { "present" } else { "absent" },
         frames.anomalies.len(),
         if parsed.is_some() { "present" } else { "absent" },
-        if g1b_failed { "fail" } else { "no_evidence" },
-        g2.label(), g3.label(), g4.label(),
-        view.overall.eq_ignore_ascii_case(clean_overall)
-            || (view.overall.eq_ignore_ascii_case("REJECT") && clean_fail)
-            || (view.overall.eq_ignore_ascii_case("HOLD") && clean_hold && !clean_fail),
+        legacy_valid == clean_valid,
         view.crash_code.is_some()
             == !matches!(crash.class, CrashClass::None | CrashClass::HarnessStop),
     ))

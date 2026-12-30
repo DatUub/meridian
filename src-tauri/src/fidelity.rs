@@ -10,15 +10,13 @@ const SETTING: i64 = 5;
 const SHORTCUT: i64 = 10;
 const SHADER_REPLACEMENT: i64 = 2;
 const DRAWS_MOST: i64 = 10;
-/// A gate that fails, and what that costs. A gate on HOLD was not checked and costs nothing.
-const GATES: [(&str, i64); 4] = [("G1", 3), ("G2", 3), ("G3", 2), ("G4", 2)];
 const METHOD: &str = "https://activity.wtf/method";
 
 /// `null` for a flight that did not finish or was not checked.
 pub(crate) fn of(flight: &Value) -> Value {
     let check = &flight["check"];
     if flight["complete"] != true || !check.is_object() { return Value::Null; }
-    let (mut points, mut not_checked, mut notes) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut points, not_checked, mut notes) = (Vec::new(), Vec::<Value>::new(), Vec::new());
     let mut take = |amount: i64, rule: &str, what: &str, evidence: &str| points.push(json!({"points": -amount, "rule": rule, "what": what, "evidence": evidence}));
 
     // Several findings can speak of the same missing draws. They cost points once.
@@ -49,19 +47,6 @@ pub(crate) fn of(flight: &Value) -> Value {
         let part = |key: &str| value[key].as_str().unwrap_or("?");
         take(SETTING, "a console setting that the build does not hold",
             &format!("{}: want {}, ran with {}", part("key"), part("want"), part("used")), "This build does not offer the console's value, so the flight used the closest one.");
-    }
-    for (gate, amount) in GATES {
-        let (raw_status, detail) = (check["gates"][gate]["status"].as_str().unwrap_or(""), check["gates"][gate]["detail"].as_str().unwrap_or(""));
-        match crate::receipt::gate_status_base(raw_status) {
-            crate::receipt::GateBase::Pass => {}
-            crate::receipt::GateBase::Fail => take(amount, "a failed integrity gate", gate, detail),
-            _ => not_checked.push(json!({"what": gate, "why": detail})),
-        }
-    }
-    if crate::receipt::gate_status_base(check["parity"]["status"].as_str().unwrap_or("")) == crate::receipt::GateBase::Hold
-        && flight["closest_values"].as_array().is_none_or(Vec::is_empty)
-    {
-        not_checked.push(json!({"what": "Console settings", "why": check["parity"]["detail"]}));
     }
     let taken: i64 = points.iter().filter_map(|point| point["points"].as_i64()).sum();
     json!({"method": METHOD, "start": START, "score": (START + taken).max(0), "points": points, "notChecked": not_checked, "notes": notes})
@@ -131,12 +116,11 @@ mod tests {
             {"what": "grass_lod: want 0.8, got 0.5", "evidence": "0.5"},
             {"what": "shortcut_or_override: shader replacement", "evidence": "one"},
             {"what": "2 options are not in the readback, so the game keeps its own values for them", "evidence": "a, b"},
-        ]), json!({"G1": {"status": "FAIL", "detail": "skipped"}, "G2": {"status": "HOLD", "detail": "no counters"}, "G3": {"status": "PASS"}, "G4": {"status": "FAIL", "detail": "caps"}, "Item5": {"status": "FAIL"}}));
+        ]), json!({}));
         flown["closest_values"] = json!([{"key": "shadow_quality", "want": "3", "used": "2"}]);
-        assert_eq!(amounts(&flown), [-10, -5, -2, -5, -3, -2]);
+        assert_eq!(amounts(&flown), [-10, -5, -2, -5]);
         let counted = of(&flown);
-        assert_eq!((&counted["score"], counted["notes"].as_array().unwrap().len()), (&json!(73), 1));
-        assert_eq!(counted["notChecked"], json!([{"what": "G2", "why": "no counters"}]));
+        assert_eq!((&counted["score"], counted["notes"].as_array().unwrap().len()), (&json!(78), 1));
     }
 
     #[test]
@@ -171,9 +155,9 @@ mod tests {
 
     #[test]
     fn the_review_names_rule_and_evidence() {
-        let text = review(&flight(json!([{"what": "shortcut_or_override: shader math lowered (16-bit / fast options)", "evidence": "float mode"}]), json!({"G2": {"status": "HOLD", "detail": "no counters"}})));
-        for part in ["Build: Demo\n", "Average: 64.5 FPS\n", "Result: Completed, check failed\n", "Fidelity: 90 of 100\n", "  -10  shader math lowered (16-bit / fast options)\n",
-            "       Rule: a shortcut that was still on\n       Evidence: float mode\n", "  G2: no counters\n", "The frame rates are as measured."] {
+        let text = review(&flight(json!([{"what": "shortcut_or_override: shader math lowered (16-bit / fast options)", "evidence": "float mode"}]), json!({})));
+        for part in ["Build: Demo\n", "Average: 64.5 FPS\n", "Result: Completed\n", "Fidelity: 90 of 100\n", "  -10  shader math lowered (16-bit / fast options)\n",
+            "       Rule: a shortcut that was still on\n       Evidence: float mode\n", "The frame rates are as measured."] {
             assert!(text.contains(part), "{part:?} in {text}");
         }
     }

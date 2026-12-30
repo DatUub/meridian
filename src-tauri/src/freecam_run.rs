@@ -736,16 +736,14 @@ impl Flight {
                 completed: report.is_some_and(|r| r.complete()),
             });
             if !unread.is_empty() {
-                checked.hold(&format!("the fair-test rules could not be read ({}), so they were not checked", unread.join(", ")));
+                checked.add_note(&format!("the fair-test rules could not be read ({})", unread.join(", ")));
             }
             if let Some(values) = freecam::substitutes(&summary) {
-                checked.hold(&format!("this build does not offer the console's value, so the flight used {values}"));
+                checked.add_note(&format!("this build does not offer the console's value, so the flight used {values}"));
             }
             if let Some(note) = freecam::qfv_note(&self.victory_env) {
                 checked.findings.push(audit::Finding { what: note.into(), evidence: String::new() });
             }
-            // The gates saw only the end of a long log. They stay as they are, and so do the findings: the fair.json
-            // of a flight repeats those, and the rules for a kit run hold on each one. The logs get a list of their own.
             let cut: Vec<String> = warm.iter().flat_map(|warm| cut_notes("Warm-up flight", &warm.cut))
                 .chain(cut_notes("Measured flight", &measured.cut)).collect();
             let run_status = if report.is_some_and(|r| r.complete()) { "COMPLETED" } else { "FAILED" };
@@ -758,9 +756,9 @@ impl Flight {
             if crate::clean_room::shadow_enabled() {
                 crate::clean_room::maybe_shadow_audit(
                     &crate::clean_room::LegacyAuditView {
-                        overall: receipt["overall"].as_str().unwrap_or(checked.overall.as_str()),
+                        overall: if checked.valid { "VALID" } else { "INVALID" },
                         finding_count: checked.findings.len(),
-                        manual_review: receipt["manualReviewRequired"].as_bool().unwrap_or(false),
+                        manual_review: false,
                         crash_code: summary["crash"]["code"].as_str(),
                         frames: report.map(|r| r.frames).unwrap_or(0),
                         completed: report.is_some_and(|r| r.complete()),
@@ -773,8 +771,14 @@ impl Flight {
                     flight,
                 );
             }
-            summary["check"] = json!({"overall": receipt["overall"], "gates": receipt["gates"], "parity": receipt["parity"],
-                "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>(), "cut_logs": cut});
+            summary["check"] = json!({
+                "valid": checked.valid,
+                "frames": receipt["frames"],
+                "kv_receipt": receipt["kv_receipt"],
+                "notes": receipt["notes"],
+                "findings": checked.findings.iter().map(|f| json!({"what": f.what, "evidence": f.evidence})).collect::<Vec<_>>(),
+                "cut_logs": cut,
+            });
             self.write_json(&flight.join("gate_receipt.json"), &receipt);
         }
         summary["hardware"] = json!(run_hardware(&read_state()));

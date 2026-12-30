@@ -47,7 +47,7 @@ fn cli_shadow_reuses_the_audit_format() {
     );
     dir.write(
         "gate_receipt.json",
-        r#"{"overall":"REJECT","manualReviewRequired":true,"runStatus":"COMPLETED","findings":[{},{}]}"#,
+        r#"{"valid":true,"runStatus":"COMPLETED","findings":[{},{}]}"#,
     );
     dir.write(
         "warmup/run/game-stderr.txt",
@@ -55,11 +55,11 @@ fn cli_shadow_reuses_the_audit_format() {
     );
     dir.write(
         "measured/run/game-stderr.txt",
-        "profile=series-s internal=1280x720 output=1920x1080\nshader replaced hash=abc\n",
+        "profile=series-s internal=1280x720 output=1920x1080\n",
     );
     dir.write(
         "measured/run/frames.csv",
-        "elapsed_seconds,frametime_ms\n0.0,16.0\n0.016,16.0\n",
+        "ProcessID,SwapChainAddress,PresentRuntime,CPUStartQPC,MsBetweenPresents,MsGPUBusy\n10,0x1,DXGI,100,16.0,8.0\n10,0x1,DXGI,200,16.0,8.0\n",
     );
     let freecam = dir.0.join("freecam.json");
     let text = cli_shadow_text(
@@ -72,14 +72,14 @@ fn cli_shadow_reuses_the_audit_format() {
                 .to_string_lossy()
                 .into_owned(),
         ],
-        1,
+        0,
     )
     .expect("shadow text");
     assert!(text.contains("clean-room-shadow audit:"), "{text}");
-    assert!(text.contains("legacy: overall=REJECT"), "{text}");
+    assert!(text.contains("legacy: status=VALID"), "{text}");
     assert!(text.contains("findings=2"), "{text}");
-    assert!(text.contains("clean_room:"), "{text}");
-    assert!(text.contains("g1b=fail"), "{text}");
+    assert!(text.contains("clean_room: status=VALID"), "{text}");
+    assert!(!text.contains("g1b="), "{text}");
 }
 
 #[test]
@@ -98,7 +98,7 @@ fn shader_opt_parser_reads_the_vendor_policy_value() {
 #[test]
 fn format_audit_diff_stays_the_shared_shadow_block() {
     let view = super::shadow::LegacyAuditView {
-        overall: "HOLD",
+        overall: "INVALID",
         finding_count: 0,
         manual_review: false,
         crash_code: None,

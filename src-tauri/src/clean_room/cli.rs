@@ -83,7 +83,12 @@ impl CliSession {
         let overall = receipt
             .as_ref()
             .and_then(|doc| {
-                text_at(doc, &["overall"]).or_else(|| text_at(doc, &["check", "overall"]))
+                doc.get("valid")
+                    .and_then(Value::as_bool)
+                    .map(|v| if v { "VALID" } else { "INVALID" })
+                    .or_else(|| text_at(doc, &["status"]))
+                    .or_else(|| text_at(doc, &["overall"]))
+                    .or_else(|| text_at(doc, &["check", "overall"]))
             })
             .map(str::to_string)
             .unwrap_or_else(|| overall_from_exit(exit_code).to_string());
@@ -407,9 +412,7 @@ fn i64_at(doc: &Value, keys: &[&str]) -> Option<i64> {
 
 fn overall_from_exit(code: i32) -> &'static str {
     match code {
-        0 => "PASS",
-        2 => "HOLD",
-        3 => "N/A-CARD",
-        _ => "FAIL",
+        0 => "VALID",
+        _ => "INVALID",
     }
 }

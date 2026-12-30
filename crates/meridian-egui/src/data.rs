@@ -172,30 +172,6 @@ pub fn outcome_tone(item: &Value, fallback: &str) -> Tone {
     badge_tone(&fallback.to_uppercase())
 }
 
-/// Formats a v3 gate status with a canonical upper-case base and sub-tag.
-pub fn gate_status_label(raw: &str) -> String {
-    let text = raw.trim();
-    if text.is_empty() {
-        return "-".to_string();
-    }
-    let at = text
-        .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(text.len());
-    let base = text[..at].to_ascii_uppercase();
-    let rest = text[at..].trim();
-    if rest.is_empty() {
-        return base;
-    }
-    let tag = match rest.to_ascii_lowercase().as_str() {
-        "(g1a/g1b)" => "(G1a/G1b)",
-        "(g1a)" => "(G1a)",
-        "(g1b)" => "(G1b)",
-        "(fg-path)" => "(FG-path)",
-        _ => rest,
-    };
-    format!("{base} {tag}")
-}
-
 /// Turns a status string into a quiet colour family.
 pub fn badge_tone(raw: &str) -> Tone {
     let v = raw.trim().to_ascii_uppercase();

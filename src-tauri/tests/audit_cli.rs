@@ -1,4 +1,4 @@
-//! Runs the real `meridian-audit` program: arguments, exit codes and what it prints.
+//! Runs the real `meridian-audit` program: arguments, exit codes and objective measurement JSON.
 use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
@@ -34,61 +34,60 @@ fn audit(args: &[&str]) -> (i32, Value, String) {
 }
 
 #[test]
-fn freecam_and_run_take_frames() {
+fn freecam_and_run_take_presentmon_frames() {
     let dir = Dir::new("frames");
-    let doc = dir.write("doc.json", "{}");
+    let doc = dir.write("doc.json", r#"{"complete": true}"#);
     let frames = dir.write("other.csv", "Application,ProcessID,SwapChainAddress,PresentRuntime,CPUStartQPC,MsBetweenPresents,MsGPUBusy\n\
 game.exe,42,0xABC,DXGI,9990000,16.0,8.0\n");
     let (code, json, _) = audit(&["--freecam", &doc, "--run", &doc, "--frames", &frames]);
-    assert_eq!((code, &json["receipt"], &json["verdict"]), (1, &json!("virage"), &json!("FAIL")), "{json}");
-    assert_eq!(json["gates"]["G3"]["status"], "PASS", "the frames file must be read: {json}");
+    assert_eq!((code, &json["receipt"], &json["valid"]), (0, &json!("virage"), &json!(true)), "{json}");
+    assert_eq!(json["checks"]["frames"]["format"], "presentmon", "{json}");
+    assert_eq!(json["checks"]["frames"]["count"], 1, "{json}");
+    assert!(json.get("gates").is_none(), "must not emit G0-G6 gates: {json}");
 }
 
 #[test]
-fn freecam_and_run_take_the_frames_of_the_flight_runner() {
+fn freecam_and_run_validate_flight_runner_frames_against_summary() {
     let dir = Dir::new("flight-frames");
-    let freecam = dir.write("freecam.json", "{}");
+    let freecam = dir.write("freecam.json", r#"{"complete": true}"#);
     let run = dir.write("run.json", &json!({"summary": {"swap_chain": "00AB", "samples": 2, "fps_mean": 50.0}}).to_string());
     let frames = |second: &str| dir.write("frames.csv", &format!("elapsed_seconds,qpc_ticks,qpc_hz,swap_chain,frametime_ms,pass,phase\r\n\
 0.0,1000000,10000000,00AB,,1,flight\r\n0.016,1160000,10000000,00AB,{second},1,flight\r\n0.04,1400000,10000000,00AB,24.0,1,quarter\r\n"));
-    // Without --frames the file beside the receipts is read.
+
     frames("16.0");
-    let (_, json, text) = audit(&["--freecam", &freecam, "--run", &run]);
-    assert_eq!((&json["gates"]["G5"]["status"], &json["gates"]["G3"]["status"]), (&json!("PASS"), &json!("HOLD")), "{json}");
-    assert_eq!(json["gates"]["G5"]["counts"]["frame_times"], 2, "{json}");
-    assert!(!text.contains("not a PresentMon capture"), "{text}");
+    let (code, json, _) = audit(&["--freecam", &freecam, "--run", &run]);
+    assert_eq!((code, &json["valid"], &json["checks"]["frames"]["count"]), (0, &json!(true), &json!(2)), "{json}");
+
     let changed = frames("12.0");
     let (code, json, _) = audit(&["--freecam", &freecam, "--run", &run, "--frames", &changed]);
-    assert_eq!((code, &json["gates"]["G5"]["status"]), (1, &json!("FAIL")), "{json}");
+    assert_eq!((code, &json["valid"]), (1, &json!(false)), "{json}");
 }
 
 #[test]
-fn a_runner_receipt_without_picture_settings_does_not_pass_g6() {
-    let dir = Dir::new("g6");
-    let result = dir.write("result.json", &json!({"console": "series-x"}).to_string());
+fn runner_receipt_reports_objective_metadata_without_g6_hold() {
+    let dir = Dir::new("runner-meta");
+    let result = dir.write("result.json", &json!({"console": "series-x", "complete": true}).to_string());
     dir.write("pc-info.json", r#"{"gpus":[{"name":"NVIDIA GeForce RTX 5070","driver":"32.0.16.1742"}]}"#);
-    let (_, json, text) = audit(&["--result", &result]);
-    assert_eq!(json["gates"]["G6"]["status"], "HOLD", "{json}");
-    assert!(text.contains("resolution not recorded"), "{text}");
+    let (code, json, _) = audit(&["--result", &result]);
+    assert_eq!((code, &json["valid"]), (0, &json!(true)), "{json}");
+    assert_eq!(json["checks"]["metadata"]["gpu"], "NVIDIA GeForce RTX 5070", "{json}");
+    assert!(json.get("gates").is_none());
 }
 
 #[test]
-fn a_kit_receipt_is_rejected_with_the_reasons() {
+fn legacy_kit_receipt_parses_tolerantly_without_g0_g6_reject() {
     let dir = Dir::new("kit");
-    let gate = json!({"status": "PASS", "detail": "ok"});
-    let receipt = dir.write("gate_receipt.json", &json!({"overall": "PASS", "runStatus": "COMPLETED",
-        "gates": {"G1": gate, "G2": gate, "G3": gate, "G4": gate, "Item5": gate}}).to_string());
-    let fair = dir.write("fair.json", &json!({"console": "series-x", "consoleValuesHeld": false, "findings": [
-        {"pass": "city", "kind": "console values not held", "wrong": {"async_compute_enabled": "want on, got off"}},
-        {"pass": "city", "kind": "shortcut active", "what": "shader math lowered (16-bit / fast options)", "line": "native 16"}]}).to_string());
-    dir.write("city.game.err.log", "host device: native 16-bit shader ops native_16=true\n");
-    let (code, json, text) = audit(&["--receipt", &receipt, "--fair", &fair]);
-    assert_eq!((code, &json["verdict"], &json["recorded_overall"]), (1, &json!("REJECT"), &json!("PASS")), "{json}");
-    assert_eq!(json["native_16"], json!({"city": true}));
-    assert!(!json["summary"].as_str().unwrap().contains("16"), "the card's own line is no reason: {json}");
-    for word in ["REJECT", "async_compute_enabled (want on, got off) [city]", "warnings:\n  - native_16=true in the game log [city]"] {
-        assert!(text.contains(word), "{word}: {text}");
-    }
+    let gate = json!({"status": "FAIL", "detail": "legacy gate"});
+    let receipt = dir.write("gate_receipt.json", &json!({
+        "overall": "REJECT",
+        "runStatus": "COMPLETED",
+        "gates": {"G1": gate}
+    }).to_string());
+    let fair = dir.write("fair.json", &json!({"console": "series-x", "consoleValuesHeld": true}).to_string());
+    let (code, json, _) = audit(&["--receipt", &receipt, "--fair", &fair]);
+    assert_eq!((code, &json["valid"]), (0, &json!(true)), "{json}");
+    assert_eq!(json["checks"]["metadata"]["console"], "series-x");
+    assert!(json.get("verdict").is_none());
 }
 
 #[test]
@@ -100,7 +99,7 @@ fn wrong_arguments_exit_with_4_and_help_names_every_form() {
     let out = Command::new(env!("CARGO_BIN_EXE_meridian-audit")).arg("--help").output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout).into_owned();
     assert_eq!(out.status.code(), Some(0));
-    for word in ["--freecam <freecam.json> --run <run.json> [--frames <frames.csv>]", "--receipt <gate_receipt.json> --fair <fair.json>", "FAIL or REJECT"] {
+    for word in ["--freecam <freecam.json> --run <run.json> [--frames <frames.csv>]", "--receipt <gate_receipt.json> --fair <fair.json>", "INVALID/INCOMPLETE"] {
         assert!(help.contains(word), "{word}: {help}");
     }
 }

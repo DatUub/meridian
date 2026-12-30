@@ -3080,7 +3080,6 @@ fn finish_result_data(data: &mut ResultZip, discovered: Vec<PassData>) {
         data.pass_name.clear();
         if !data.run.is_null() { data.summary = data.run.clone(); }
     }
-    receipt::apply_parity(&mut data.gate, &data.fair);
 }
 
 /// The most that is read of one JSON file of a result. The kit's own files have some hundred KB at the most. A ZIP
@@ -3434,9 +3433,6 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
         if !value.is_empty() { ray_tracing.insert(pass.id.clone(), json!(value)); }
     }
 
-    let gate_status = |key: &str| -> Value {
-        data.gate.pointer(&format!("/gates/{}/status", key)).cloned().unwrap_or(Value::Null)
-    };
     let mut screen = json!({
         "runId": stem,
         "synthesized": true,
@@ -3453,14 +3449,6 @@ fn summary_results_screen(data: &ResultZip, stem: &str, preset: &str) -> Value {
         "systemSpecification": spec,
         "settings": settings,
         "rayTracing": ray_tracing,
-        "integrityGateStrip": {
-            "G1": gate_status("G1"),
-            "G2": gate_status("G2"),
-            "G3": gate_status("G3"),
-            "G4": gate_status("G4"),
-            "Item 5": gate_status("Item5"),
-            "consoleValuesHeld": receipt::console_values_held(&data.gate, &data.fair),
-        },
     });
     if let Some(obj) = screen.as_object_mut() {
         if let Some(meta_obj) = data.retry_metadata().payload().as_object() {
@@ -3483,6 +3471,7 @@ fn display_results_screen(data: &ResultZip, stem: &str, profile: &str) -> Value 
     let mut screen = data.screen.clone();
     let synth_results = synthesized.get("results").cloned().unwrap_or_else(|| json!({}));
     let Some(obj) = screen.as_object_mut() else { return screen; };
+    obj.remove("integrityGateStrip");
     merge_recorded_hw_spec(obj, &synthesized);
     match obj.get_mut("results").and_then(|v| v.as_object_mut()) {
         Some(target) => {
@@ -3895,28 +3884,25 @@ fn latest_gate_in(kit_roots: &[PathBuf]) -> Value {
     for (_, dir, sub) in receipts {
         let receipt_path = dir.join("gate_receipt.json");
         // A receipt that cannot be read does not count: the next one is the newest then.
-        let Some(mut receipt) = fs::read_to_string(&receipt_path).ok()
+        let Some(receipt) = fs::read_to_string(&receipt_path).ok()
             .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok()) else { continue; };
         let run_dir = dir.file_name().and_then(|s| s.to_str()).unwrap_or("").to_string();
         let fair = fs::read_to_string(dir.join("fair.json")).ok()
             .and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok())
             .unwrap_or(Value::Null);
-        receipt::apply_parity(&mut receipt, &fair);
         let held = receipt::console_values_held(&receipt, &fair);
         let generated = receipt.get("generatedUtc").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let run_status = receipt.get("runStatus").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let overall = receipt.get("overall").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let path_str = receipt_path.to_string_lossy().to_string();
         return json!({
             "label": run_dir,
             "runDir": receipt.get("runDir").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| path_str.clone()),
             "path": path_str,
             "source": sub,
-            "overall": overall,
             "runStatus": run_status,
-            "gates": receipt.get("gates").cloned().unwrap_or(json!({})),
             "generatedUtc": generated,
             "consoleValuesHeld": held,
+            "kv_receipt": receipt.get("kv_receipt").cloned().unwrap_or(Value::Null),
             "parity": receipt.get("parity").cloned().unwrap_or(Value::Null),
         });
     }
@@ -6815,12 +6801,11 @@ fn finalize_result_zip(zip_path: &Path) -> (Vec<String>, Option<Value>) {
     let commit = Some(commit.as_str()).filter(|c| !c.is_empty());
     match receipt::write_ready_marker(zip_path, &build, commit, None, &status, data.is_some(), gate.as_ref()) {
         Ok(marker) => {
-            let verdict = marker.verdict.map(|v| format!("{:?}", v).to_uppercase()).unwrap_or_else(|| "NO RECEIPT".to_string());
-            notes.push(format!("Ready marker written: gate {}, publishable {}, SHA-256 {}.",
-                verdict, if marker.publishable { "yes" } else { "no" }, marker.sha256));
+            notes.push(format!("Ready marker written: publishable {}, SHA-256 {}.",
+                if marker.publishable { "yes" } else { "no" }, marker.sha256));
             if let Some(gate) = &gate {
-                for reason in gate.reasons.iter().take(6) {
-                    notes.push(format!("Gate: {}", reason));
+                for note in gate.notes.iter().take(6) {
+                    notes.push(format!("Note: {}", note));
                 }
             }
         }
@@ -8842,14 +8827,14 @@ mod tests {
 
         let (notes, _) = finalize_result_zip(&zip_path);
         assert!(notes.iter().any(|n| n.contains("hw-meta.json")), "{:?}", notes);
-        assert!(notes.iter().any(|n| n.contains("gate HOLD")), "{:?}", notes);
+        assert!(notes.iter().any(|n| n.contains("publishable no")), "{:?}", notes);
         let data = read_result_zip(&zip_path).expect("zip still readable after append");
         assert!(data.hw_meta.is_object());
         assert!(data.gate.is_object());
 
         let ready = dir.join("demo_run.ready");
         let marker: Value = serde_json::from_str(&fs::read_to_string(&ready).expect("ready marker")).expect("marker json");
-        assert_eq!(marker["verdict"], "HOLD");
+        assert!(marker.get("verdict").is_none());
         assert_eq!(marker["publishable"], false);
         assert_eq!(marker["commit"], "01234567");
         assert_eq!(marker["sha256"].as_str().unwrap(), receipt::sha256_file(&zip_path).unwrap());
@@ -8883,7 +8868,7 @@ mod tests {
         let (notes, _) = finalize_result_zip(&zip_path);
         assert!(notes.iter().any(|n| n.contains("publishable yes")), "{:?}", notes);
         let marker: Value = serde_json::from_str(&fs::read_to_string(dir.join("passed_run.ready")).expect("ready marker")).expect("marker json");
-        assert_eq!(marker["verdict"], "PASS");
+        assert!(marker.get("verdict").is_none());
         assert_eq!(marker["status"], "Completed");
         assert_eq!(marker["publishable"], true);
         let _ = fs::remove_dir_all(&dir);
@@ -9559,19 +9544,16 @@ mod tests {
         fs::write(wrong.join("city.json"), json!({"reached_world": true, "crashed": false, "avg_fps": 55.0}).to_string()).expect("write pass summary");
         let results = results_data(&json!({"imports": [wrong.to_string_lossy()]}));
         let run = &results["runs"][0];
-        for verdict in [&results["gateOverall"], &results["history"][0]["gateOverall"], &run["gateOverall"], &run["gateReceipt"]["overall"]] {
-            assert_eq!(verdict, "REJECT");
-        }
-        assert_eq!((&results["consoleValuesHeld"], &results["gates"]["Parity"]["status"]), (&json!(false), &json!("FAIL")));
-        assert_eq!(run["outcome"]["code"], "warnings");
-        assert!(run["outcome"]["reason"].as_str().unwrap().contains("async_compute_enabled (want on, got off)"), "{}", run["outcome"]);
+        assert_eq!(results["consoleValuesHeld"], json!(false));
+        assert_eq!(run["outcome"]["code"], "ok");
+        assert!(run["screen"].get("integrityGateStrip").is_none());
 
-        // The fair check of one run is never shown next to the verdict of another one.
+        // The fair check of one run is never shown next to another run.
         let clean = dir.join("clean-ss");
         fs::create_dir_all(&clean).expect("create results folder");
-        fs::write(clean.join("gate_receipt.json"), json!({"overall": "PASS", "gates": {"G1": {"status": "PASS"}}}).to_string()).expect("write receipt");
+        fs::write(clean.join("gate_receipt.json"), json!({"runStatus": "COMPLETED", "valid": true}).to_string()).expect("write receipt");
         let results = results_data(&json!({"imports": [wrong.to_string_lossy(), clean.to_string_lossy()]}));
-        assert_eq!((&results["gateOverall"], &results["consoleValuesHeld"], &results["fair"]), (&json!("PASS"), &Value::Null, &Value::Null));
+        assert_eq!((&results["consoleValuesHeld"], &results["fair"]), (&Value::Null, &Value::Null));
 
         // A folder with nothing readable still shows up as a visible warning entry.
         let empty = dir.join("empty-results");
@@ -11820,12 +11802,14 @@ exit 0
     fn the_newest_receipt_that_can_be_read_is_shown() {
         let tmp = TestDir::new("latest-gate");
         let run = |name: &str| tmp.path().join("results").join(name);
-        let receipt = |overall: &str| json!({"overall": overall, "gates": {}}).to_string();
-        write_aged(&run("old").join("gate_receipt.json"), &receipt("PASS"), 300);
-        write_aged(&run("new").join("gate_receipt.json"), &receipt("HOLD"), 200);
+        let receipt = |status: &str| json!({"runStatus": status, "valid": true}).to_string();
+        write_aged(&run("old").join("gate_receipt.json"), &receipt("COMPLETED"), 300);
+        write_aged(&run("new").join("gate_receipt.json"), &receipt("COMPLETED"), 200);
         fs::create_dir_all(run("empty")).unwrap();
         let shown = || latest_gate_in(&[tmp.path().to_path_buf()]);
-        assert_eq!((&shown()["label"], &shown()["overall"]), (&json!("new"), &json!("HOLD")));
+        assert_eq!((&shown()["label"], &shown()["runStatus"]), (&json!("new"), &json!("COMPLETED")));
+        assert!(shown().get("overall").is_none());
+        assert!(shown().get("gates").is_none());
         // One that is being written does not hide the one before it.
         write_aged(&run("cut").join("gate_receipt.json"), "{\"overall\":", 100);
         assert_eq!(shown()["label"], "new");

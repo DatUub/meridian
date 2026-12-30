@@ -421,9 +421,9 @@ mod shadow_output_tests {
 
     fn view<'a>(cold_log: &'a str, measured_log: &'a str) -> LegacyAuditView<'a> {
         LegacyAuditView {
-            overall: "HOLD",
+            overall: "VALID",
             finding_count: 1,
-            manual_review: true,
+            manual_review: false,
             crash_code: None,
             frames: 2,
             completed: true,
@@ -468,7 +468,7 @@ mod shadow_output_tests {
                    upscaler=off (LARP_UPSCALER), mode=1\n\
                    features=[series_s,1920x1080]";
         let diff = format_audit_diff(&view("", log), Some(good_csv()));
-        assert!(diff.contains("overall=HOLD baseline=hold"), "{diff}");
+        assert!(diff.contains("status=VALID baseline=hold"), "{diff}");
         assert!(diff.contains("receipt=absent"), "{diff}");
         assert!(
             diff.contains("partial: profile=series_s output=1920x1080 upscaler=\"Game Default (TAAU)\" upscaler_override=\"off\""),
@@ -493,13 +493,13 @@ mod shadow_output_tests {
     }
 
     #[test]
-    fn shadow_g1b_stays_independent_of_complete_structured_baseline() {
+    fn shadow_complete_structured_baseline_emits_no_g1b_verdict() {
         let log = "render=1280x720 output=1920x1080\nshader replaced hash=\"abc\"";
         let diff = format_audit_diff(&view("", log), Some(good_csv()));
         assert!(diff.contains("baseline=pass"), "{diff}");
         assert!(diff.contains("receipt=present"), "{diff}");
-        assert!(diff.contains("g1b=fail"), "{diff}");
-        assert!(diff.contains("overall=FAIL"), "{diff}");
+        assert!(diff.contains("status=VALID"), "{diff}");
+        assert!(!diff.contains("g1b="), "{diff}");
     }
 
     #[test]

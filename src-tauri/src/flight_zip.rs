@@ -450,8 +450,8 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             add(name, body.as_bytes())?;
         }
         if summary["complete"] != true || summary["status"] != "complete" || !crate::receipt::read_gate_receipt(&flight.join("gate_receipt.json"))
-            .is_some_and(|receipt| receipt.overall == Some(crate::receipt::Verdict::Pass)) {
-            add("DIAGNOSTIC-ONLY.txt", b"Not publishable: failed, incomplete or unverified flight.\n")?;
+            .is_some_and(|receipt| receipt.valid) {
+            add("DIAGNOSTIC-ONLY.txt", b"Not publishable: failed or incomplete flight.\n")?;
         }
         // A log of the game is in the ZIP twice: under the name of its first zone, as the kit has it, and where the
         // runner wrote it. Cleaning goes over all of a log many times, so the second copy takes the text of the first.

@@ -52,20 +52,18 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
     tiles.push(tile("Fidelity", if fidelity.is_null() { "not counted".into() } else { format!("{} of {}", shown(&fidelity["score"]), shown(&fidelity["start"])) }));
 
     let mut checks = Vec::new();
-    let row = |name: &str, status: &str, detail: &str| {
-        let base = crate::receipt::gate_status_base(status);
-        let class = match base {
-            crate::receipt::GateBase::Pass => "pass",
-            crate::receipt::GateBase::Fail => "fail",
-            crate::receipt::GateBase::Hold => "hold",
-            _ => "",
-        };
-        format!("<tr><td>{}</td><td class=\"{}\">{}</td><td>{}</td></tr>", escape(name), class, escape(&crate::receipt::gate_status_label(status)), escape(detail))
-    };
     let part = |value: &Value, key: &str| value[key].as_str().unwrap_or("").to_string();
     let check = &flight["check"];
-    if check["parity"].is_object() { checks.push(row("Console settings", &part(&check["parity"], "status"), &part(&check["parity"], "detail"))); }
-    for (name, gate) in check["gates"].as_object().into_iter().flatten() { checks.push(row(if name == "Item5" { "Frame generation off" } else { name }, &part(gate, "status"), &part(gate, "detail"))); }
+    if let Some(rcpt) = check.get("kv_receipt").and_then(Value::as_object) {
+        let summary = rcpt
+            .iter()
+            .map(|(k, v)| format!("{}={}", escape(k), shown(v)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if !summary.is_empty() {
+            checks.push(format!("<tr><td>Receipt</td><td></td><td>{summary}</td></tr>"));
+        }
+    }
     let engine = &quality["engine"];
     if engine.is_object() { checks.push(format!("<tr><td>Frames</td><td></td><td>{} shown, {} made by the engine</td></tr>", shown(&engine["shown"]), shown(&engine["made"]))); }
     let points: String = fidelity["points"].as_array().into_iter().flatten().map(|point| format!("<li><b>{}</b> {}<br><small>{}</small></li>", shown(&point["points"]), escape(&part(point, "what")), escape(&part(point, "evidence")))).collect();
@@ -104,7 +102,7 @@ mod tests {
     fn the_page_stands_alone_and_shows_text_as_text() {
         let zone = Zone { index: 1, frames: (0..2000).map(|at| (at as f64 / 100.0, if at == 777 { 90.0 } else { 10.0 })).collect(), engine: Some(2000) };
         let flight = json!({"build": "<script>x</script>", "console_label": "Series S", "track": "city", "fps_cap": 240, "started_utc": "2026-12-26T01:02:03Z", "status": "complete", "complete": true, "comparable": true,
-            "measured": {"fps": 99.6, "frames": 2000, "passes": [{"index": 1, "name": "coast-road", "fps": 99.6}]}, "check": {"overall": "PASS", "gates": {"G1": {"status": "PASS", "detail": "a < b"}}, "parity": {"status": "PASS", "detail": ""}, "findings": []}});
+            "measured": {"fps": 99.6, "frames": 2000, "passes": [{"index": 1, "name": "coast-road", "fps": 99.6}]}, "check": {"valid": true, "kv_receipt": {"profile": "a < b"}, "findings": []}});
         let page = page(&flight, &json!({"p999_ms": 10.0, "over50": 1, "over100": 0, "over250": 0}), &[zone]).unwrap();
         assert!(!page.contains("<script") && page.contains("&lt;script&gt;") && page.contains("a &lt; b") && page.contains("1. Coast road") && page.contains("100 of 100"), "{page}");
         assert!(!page.contains("http"), "nothing is loaded from elsewhere");

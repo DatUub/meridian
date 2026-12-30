@@ -471,9 +471,9 @@ fn shadow_audit_and_crash_diffs_are_privacy_safe() {
     let csv = good_csv();
     let audit = format_audit_diff(
         &LegacyAuditView {
-            overall: "HOLD",
+            overall: "INVALID",
             finding_count: 1,
-            manual_review: true,
+            manual_review: false,
             crash_code: Some("gpu_device_hung"),
             frames: 2,
             completed: true,
@@ -486,9 +486,8 @@ fn shadow_audit_and_crash_diffs_are_privacy_safe() {
         Some(csv),
     );
     assert!(audit.contains("clean-room-shadow audit:"));
-    assert!(audit.contains("legacy: overall=HOLD"));
-    assert!(audit.contains("manual_review=true"));
-    assert!(audit.contains("clean_room:"));
+    assert!(audit.contains("legacy: status=INVALID"));
+    assert!(audit.contains("clean_room: status=INVALID"));
     assert!(audit.contains("baseline=pass"));
     assert!(audit.contains("device_or_driver_loss"));
     assert!(!audit.contains("Jane"));
@@ -531,31 +530,11 @@ fn pe_bytes() -> Vec<u8> {
     bytes
 }
 
-fn shadow_g1b_view<'a>(cold_log: &'a str, measured_log: &'a str) -> LegacyAuditView<'a> {
+fn shadow_view<'a>(cold_log: &'a str, measured_log: &'a str) -> LegacyAuditView<'a> {
     LegacyAuditView {
-        overall: "REJECT", finding_count: 3, manual_review: true,
+        overall: "VALID", finding_count: 0, manual_review: false,
         crash_code: None, frames: 2, completed: true, console: "series-s",
         cold_log, measured_log, game_exit_code: Some(0), watchdog: false,
-    }
-}
-
-#[test]
-fn shadow_g1b_overrides_missing_baseline_in_either_phase() {
-    let event = "\x1b[2mlarp_gpu::shader_replace\x1b[0m: shader replaced \x1b[3mhash\x1b[0m=\"abc\"";
-    for view in [shadow_g1b_view(event, ""), shadow_g1b_view("", event)] {
-        let diff = format_audit_diff(&view, Some(good_csv()));
-        assert!(diff.contains("clean_room: overall=FAIL baseline=hold"), "{diff}");
-        assert!(diff.contains("receipt=absent g1b=fail"));
-        assert!(diff.contains("overall_agree=true"));
-    }
-}
-
-#[test]
-fn shadow_missing_baseline_without_replacement_stays_on_hold() {
-    for log in ["", "shader replacements: off", "no shader replaced", "shader replaced=false"] {
-        let diff = format_audit_diff(&shadow_g1b_view("", log), Some(good_csv()));
-        assert!(diff.contains("clean_room: overall=HOLD baseline=hold"), "{diff}");
-        assert!(diff.contains("receipt=absent g1b=no_evidence"));
     }
 }
 
@@ -564,8 +543,8 @@ fn partial_larp_settings_do_not_establish_internal_resolution() {
     for resolution in ["resolution  the title's output size this run: 1920x1080 from LARP_RESOLUTION",
                        "ui layout   output 1920x1080; UI plane 3840x2160"] {
         let log = format!("{resolution}\nsettings upscaler=Game Default (TAAU), taa=2\nupscaler=off (LARP_UPSCALER), mode=1\nfeatures=[series_s,1920x1080]");
-        let diff = format_audit_diff(&shadow_g1b_view("", &log), Some(good_csv()));
-        assert!(diff.contains("overall=HOLD baseline=hold") && diff.contains("receipt=absent"), "{diff}");
+        let diff = format_audit_diff(&shadow_view("", &log), Some(good_csv()));
+        assert!(diff.contains("status=VALID baseline=hold") && diff.contains("receipt=absent"), "{diff}");
         assert!(diff.contains("partial: profile=series_s output=1920x1080 upscaler=\"Game Default (TAAU)\" upscaler_override=\"off\""), "{diff}");
     }
 }
@@ -578,74 +557,8 @@ fn dropped_draws_weight_each_reading_across_phases() {
         (warm, measured, "warmup_count=2 avg=1.5000 measured_count=1 avg=0.0000"),
         (measured, warm, "warmup_count=1 avg=0.0000 measured_count=2 avg=1.5000"),
     ] {
-        let diff = format_audit_diff(&shadow_g1b_view(a,b), Some(good_csv()));
+        let diff = format_audit_diff(&shadow_view(a,b), Some(good_csv()));
         assert!(diff.contains(expected) && diff.contains("combined_count=3 avg=1.0000"), "{diff}");
-    }
-}
-
-mod parity {
-    use super::*;
-    use crate::clean_room::{gates::GateVerdict::*, mesh, rt, sync};
-
-    const RT: &str = "RT: 10s refused builds=0 instance_misses=0 skipped_total=0 why_sum=2 blas=0/0 tlas=2/3 geom=0/0/0 remap_active_misses=0 lru_evicted=0";
-    const SYNC: &str = "waits_passed_unmet=0 forced_submissions=0 presents_waited_unmet=0";
-    const MESH: &str = "loops_stopped=0 DEFAULT_LOOP_LIMIT=0 mesh_yz_ignored=0 indirect_dropped=0 DispatchMesh: 3 ExecuteIndirect=4";
-
-    #[test]
-    fn rt_memory_and_exclusions() {
-        assert_eq!(rt::evaluate(RT, ""), Hold);
-        for mem in ["arena=2 (8 MB)", "structures_mb=1", "slab_mb=2", "rt mem: 1 MiB", "rt memory: 4 MiB"] {
-            assert_eq!(rt::evaluate(RT, mem), Pass);
-        }
-        assert_eq!(rt::evaluate(&format!("{RT} slab_mb=5"), "structures_mb=0"), Hold);
-        assert_eq!(rt::evaluate(RT, "detile_vram=on=yes n=1 mb=2 refused=8 slab_mb=2"), Pass);
-        assert_eq!(rt::evaluate(&RT.replace("RT: 10s", ""), "slab_mb=1"), Pass);
-    }
-
-    #[test]
-    fn rt_violations_win_without_memory() {
-        for fault in ["refused=3)", "geom=0/2/0", "why_sum=3 blas=0/0 tlas=2/3",
-                      "missing_source_ops=1", "dispatches_dropped_not_ready=1"] {
-            assert_eq!(rt::evaluate(RT, fault), Fail, "{fault}");
-        }
-    }
-
-    #[test]
-    fn sync_requires_completed_integer_evidence() {
-        assert_eq!(sync::evaluate(SYNC, true, 2), Pass);
-        assert_eq!(sync::evaluate(SYNC, false, 2), Hold);
-        assert_eq!(sync::evaluate(SYNC, true, 1), Hold);
-        assert_eq!(sync::evaluate(&SYNC.replace("=0", "=0.0"), true, 2), Hold);
-        assert_eq!(sync::evaluate("unmet_waits=0", true, 2), Hold);
-    }
-
-    #[test]
-    fn sync_warnings_and_bypasses() {
-        assert_eq!(sync::evaluate("unmet_wait_rate=0.00", true, 2), Hold);
-        assert_eq!(sync::evaluate("unmet_wait_rate=0.25", true, 2), Fail);
-        for text in ["forced_wait", "held submission runs anyway", "a wait on the presenting queue was not met", "unmet_waits=1"] {
-            assert_eq!(sync::evaluate(text, false, 0), Fail);
-        }
-    }
-
-    #[test]
-    fn mesh_distinguishes_clamps_and_drops() {
-        assert_eq!(mesh::evaluate(MESH, ""), Pass);
-        assert_eq!(mesh::evaluate(MESH, "hardware_limit_clamps=1"), Hold);
-        assert_eq!(mesh::evaluate(MESH, "internal_caps=1"), Fail);
-        assert_eq!(mesh::evaluate(MESH, "dropped_indirect_per_frame=24"), Fail);
-        assert_eq!(mesh::evaluate(MESH, "dropped_indirect_per_frame=0"), Pass);
-        assert_eq!(mesh::evaluate("", &MESH.replace("=4", "=0")), Hold);
-    }
-
-    #[test]
-    fn shadow_phase_and_precedence() {
-        for marker in ["geom=0/1", "forced_wait", "loop_abort=1"] {
-            let diff = format_audit_diff(&shadow_g1b_view("", marker), Some(good_csv()));
-            assert!(diff.contains("overall=FAIL baseline=hold"), "{diff}");
-        }
-        let diff = format_audit_diff(&shadow_g1b_view("forced_wait", ""), Some(good_csv()));
-        assert!(diff.contains("overall=HOLD baseline=hold"));
     }
 }
 

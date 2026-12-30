@@ -189,8 +189,24 @@ $gameLogs = @(foreach ($d in $logDirs) { if (Test-Path $d) { Get-ChildItem $d -R
 # $again: the next size of the same list. Only the pictures differ then, and they are made anew in the folder of the step
 # before. Every step read and cleaned all logs and frame times again, and most runs need a few steps to fit.
 $tmp = "$env:TEMP\pack_$Name"
+function Remove-PackTempDir([string]$Path) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return }
+    $full = [IO.Path]::GetFullPath($Path)
+    $tempRoot = [IO.Path]::GetFullPath($env:TEMP).TrimEnd('\') + '\'
+    if (-not $full.StartsWith($tempRoot, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove pack temp outside TEMP: $Path"
+    }
+    $item = Get-Item -LiteralPath $full -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing to remove reparse point: $full"
+    }
+    $hasLink = @(Get-ChildItem -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0
+    if ($hasLink) { throw "Refusing to remove directory containing reparse points: $full" }
+    Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction SilentlyContinue
+}
 function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap, [bool]$again) {
-    if (-not $again) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $tmp | Out-Null }
+    if (-not $again) { Remove-PackTempDir $tmp; New-Item -ItemType Directory -Force $tmp | Out-Null }
     $jpeg = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
     $ep = New-Object Drawing.Imaging.EncoderParameters 1; $ep.Param[0] = New-Object Drawing.Imaging.EncoderParameter ([Drawing.Imaging.Encoder]::Quality, $quality)
     foreach ($f in $fileList) {
@@ -268,7 +284,7 @@ try {
         }
         if ($size -le $limit) { $usedLabel = $lv.Label; break }
     }
-} finally { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue }
+} finally { Remove-PackTempDir $tmp }
 if ($size -gt $limit) {
     Remove-Item $zip -Force -ErrorAction SilentlyContinue
     throw ("pack: $zip is still {0:N1} MB after every tier (limit $LimitMB MB); the partial zip was removed. " -f ($size / 1MB) +

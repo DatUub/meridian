@@ -698,7 +698,7 @@ async fn nvidia_heap_state(slug: String) -> Value {
 fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<(), String> {
     let arg_line = format!("heap set --exe {} --mb {}", crate::cli::quote_windows_arg(exe), mb);
     let script = "try { $p = Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS -PassThru -Wait -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }";
-    let mut launcher = Command::new("powershell.exe");
+    let mut launcher = Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
     no_window(&mut launcher)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .env("MERIDIAN_ELEVATE_EXE", cli)
@@ -792,7 +792,7 @@ fn detect_nvidia_gpu() -> bool {
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -1156,6 +1156,38 @@ fn embedded_assets_root() -> Option<PathBuf> {
     }).clone()
 }
 
+/// Removes `path` recursively only if neither `path` nor any descendant is a symlink/reparse point.
+fn safe_remove_dir_all(path: &Path) -> std::io::Result<()> {
+    fn check_no_links(p: &Path) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(p)?;
+        if meta.file_type().is_symlink() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to remove symlink {}", p.display()),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing to remove reparse point {}", p.display()),
+                ));
+            }
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(p)? {
+                check_no_links(&entry?.path())?;
+            }
+        }
+        Ok(())
+    }
+    check_no_links(path)?;
+    fs::remove_dir_all(path)
+}
+
 fn unpack_embedded_assets(base: &Path, kit_zip: &[u8]) -> Result<PathBuf, String> {
     let mut hasher = Sha256::new();
     hasher.update(kit_zip);
@@ -1166,7 +1198,10 @@ fn unpack_embedded_assets(base: &Path, kit_zip: &[u8]) -> Result<PathBuf, String
         return Ok(root);
     }
     if root.exists() {
-        fs::remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
+        if !root.starts_with(base) {
+            return Err(format!("refusing to clear {} outside {}", root.display(), base.display()));
+        }
+        safe_remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
     }
     fs::create_dir_all(&root).map_err(|e| format!("create {}: {}", root.display(), e))?;
     fs::write(root.join(KIT_ZIP), kit_zip).map_err(|e| e.to_string())?;
@@ -1394,7 +1429,7 @@ async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Dur
     #[cfg(windows)]
     {
         let script = stop_programs_script(roots, run_time.as_secs() + 5);
-        let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
+        let _ = no_window_async(&mut tokio::process::Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe")))
             .args(["-NoProfile", "-Command", &script])
             .output().await;
     }
@@ -1523,7 +1558,10 @@ fn sync_kit_saves(src: &Path, dst: &Path) -> Result<(), String> {
         if REPLACED_SAVE_DIRS.contains(&name.to_string_lossy().as_ref()) {
             if !tree_matches(&from, &to) {
                 if to.exists() {
-                    fs::remove_dir_all(&to).map_err(|e| format!("Could not replace {}: {}", to.display(), e))?;
+                    if !to.starts_with(dst) {
+                        return Err(format!("Refusing to replace {} outside {}", to.display(), dst.display()));
+                    }
+                    safe_remove_dir_all(&to).map_err(|e| format!("Could not replace {}: {}", to.display(), e))?;
                 }
                 copy_tree(&from, &to)?;
             }
@@ -1678,11 +1716,11 @@ fn own_account() -> Option<String> {
 /// J and says "invalid syntax" to Y. So after a refused Y the letter is asked from choice.exe, which prints the two
 /// of this Windows as "[J,N]?". `$LASTEXITCODE` is that of takeown, not that of the question.
 const TAKE_OWNERSHIP_PS: &str = r#"function Take-Ownership([string]$p) {
-    takeown /F $p /R /D Y 2>&1 | Out-Null
+    & "$env:SystemRoot\System32\takeown.exe" /F $p /R /D Y 2>&1 | Out-Null
     $code = $LASTEXITCODE
     if ($code -ne 0) {
-        $yes = if ((cmd /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
-        if ($yes -ne 'Y') { takeown /F $p /R /D $yes 2>&1 | Out-Null; $code = $LASTEXITCODE }
+        $yes = if ((& "$env:SystemRoot\System32\cmd.exe" /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+        if ($yes -ne 'Y') { & "$env:SystemRoot\System32\takeown.exe" /F $p /R /D $yes 2>&1 | Out-Null; $code = $LASTEXITCODE }
     }
     $global:LASTEXITCODE = $code
 }
@@ -1743,7 +1781,7 @@ fn may_repair_permissions(folder: &Path) -> bool {
 fn reset_kit_permissions(paths: &[PathBuf]) {
     let script = reset_kit_permissions_script(paths, current_user_account().as_deref());
     if script.is_empty() { return; }
-    match no_window(&mut Command::new("powershell"))
+    match no_window(&mut Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe")))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(script)
         .stdin(std::process::Stdio::null())
@@ -1780,7 +1818,7 @@ fn share_own_kit(root: &Path, kits_base: &Path, account: Option<&str>) -> Result
     let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
         return Err(format!("no account to give access to {}", display_path(root)));
     };
-    let done = no_window(&mut Command::new("icacls")).arg(root).arg("/grant").arg(format!("{account}:(OI)(CI)F")).arg("/Q")
+    let done = no_window(&mut Command::new(hw_meta::system_binary("icacls.exe"))).arg(root).arg("/grant").arg(format!("{account}:(OI)(CI)F")).arg("/Q")
         .stdin(std::process::Stdio::null()).output()
         .map_err(|err| format!("could not start icacls for {}: {}", display_path(root), err))?;
     if done.status.success() { return Ok(()); }
@@ -1870,9 +1908,9 @@ fn utf16le_base64(text: &str) -> String {
 fn elevated_repair_grant_line(account: Option<&str>) -> String {
     match account {
         Some(user) if !user.trim().is_empty() => {
-            format!("icacls $p /grant {} /T /C /Q 2>&1 | Out-Null", powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
+            format!(r#"& "$env:SystemRoot\System32\icacls.exe" $p /grant {} /T /C /Q 2>&1 | Out-Null"#, powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
         }
-        _ => "icacls $p /reset /T /C /Q 2>&1 | Out-Null".to_string(),
+        _ => r#"& "$env:SystemRoot\System32\icacls.exe" $p /reset /T /C /Q 2>&1 | Out-Null"#.to_string(),
     }
 }
 
@@ -1905,10 +1943,10 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
-        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
+        "$ps = Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe'; $p = Start-Process $ps -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
         utf16le_base64(&inner)
     );
-    let output = no_window(&mut Command::new("powershell"))
+    let output = no_window(&mut Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe")))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(&outer)
         .stdin(std::process::Stdio::null())
@@ -4885,17 +4923,17 @@ const RESET_KIT_PERMISSIONS_PS: &str = concat!(include_str!("safe_tree.ps1"), r#
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
     $tools = [ordered]@{
         takeown = {
-            takeown.exe /F $folder /R /A /D Y
+            & "$env:SystemRoot\System32\takeown.exe" /F $folder /R /A /D Y
             $code = $LASTEXITCODE
             if ($code -ne 0) {
                 # A Windows in another language takes only its own letter for "yes", and refuses Y before it does
                 # anything. choice.exe prints the two letters of this Windows, as in "[J,N]?".
-                $yes = if ((cmd.exe /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
-                if ($yes -ne 'Y') { takeown.exe /F $folder /R /A /D $yes; $code = $LASTEXITCODE }
+                $yes = if ((& "$env:SystemRoot\System32\cmd.exe" /c 'choice <nul 2>nul' | Out-String) -match '\[\s*(\S)\s*,') { $Matches[1] } else { 'Y' }
+                if ($yes -ne 'Y') { & "$env:SystemRoot\System32\takeown.exe" /F $folder /R /A /D $yes; $code = $LASTEXITCODE }
             }
             $global:LASTEXITCODE = $code
         }
-        icacls  = { icacls.exe $folder /reset /T /C /Q }
+        icacls  = { & "$env:SystemRoot\System32\icacls.exe" $folder /reset /T /C /Q }
     }
     foreach ($folder in $Paths) {
         if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
@@ -4929,8 +4967,9 @@ fn text_has_permission_reset(text: &str) -> bool {
     // The function has to be the one of this version. A script that an older Meridian patched keeps the function of
     // that time, and it is replaced like an older patch.
     let text = &text.replace("\r\n", "\n");
+    let expected_fn = RESET_KIT_PERMISSIONS_PS.replace("\r\n", "\n");
     let function_ok = marker_block(text, "function")
-        .map(|block| block.contains(RESET_KIT_PERMISSIONS_PS))
+        .map(|block| block.contains(&expected_fn))
         .unwrap_or(false);
     let pre_ok = marker_block(text, "pre")
         .map(|block| block.contains("Reset-KitPermissions $doraResetPaths"))
@@ -5019,7 +5058,7 @@ fn patch_start_bench_text(original: &str) -> Result<String, String> {
     }
     let function_block = format!(
         "{} function\n{}\n{} function\n",
-        PERM_RESET_V3_BEGIN, RESET_KIT_PERMISSIONS_PS, PERM_RESET_V3_END
+        PERM_RESET_V3_BEGIN, RESET_KIT_PERMISSIONS_PS.replace("\r\n", "\n"), PERM_RESET_V3_END
     );
     let pre_block = format!(
         "{} pre\n$doraResetPaths = @((Join-Path $dir 'results'), (Join-Path $dir 'zips'), (Join-Path $dir 'gamelogs'), (Join-Path $dir 'studio-logs'))\ntry {{ Reset-KitPermissions $doraResetPaths }} catch {{ Write-Warning (\"Reset-KitPermissions failed: \" + $_.Exception.Message) }}\ntry {{\n{} pre\n",
@@ -5817,7 +5856,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
             if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
             runner.display()
         );
-        let mut command = tokio::process::Command::new("powershell");
+        let mut command = tokio::process::Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
         command.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
         command.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
         hide_powershell_console(&mut command);
@@ -7502,7 +7541,7 @@ fn write_build_queue_entry(root: &Path, slug: &str, entry: &str) -> Result<(), S
 }
 
 fn setup_build_command(script_path: &Path, cwd: &Path, work_dir: &Path, slug: &str, ref_text: &str, queue_path: &Path, extra_env: Option<(&str, &str)>) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("powershell");
+    let mut cmd = tokio::process::Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
     cmd.env("DORA_BUILD_ID", slug)
         .env("DORA_BUILD_REF", ref_text)
@@ -9542,34 +9581,34 @@ mod tests {
     fn elevated_repair_takes_ownership_without_admin_group_and_grants_the_user() {
         let paths = vec![PathBuf::from(r"C:\kit\results")];
         let script = elevated_repair_script(&paths, Some(r"DESKTOP\tester"));
-        assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
+        assert!(script.contains(r#"& "$env:SystemRoot\System32\takeown.exe" /F $p /R /D Y"#), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r#"& "$env:SystemRoot\System32\icacls.exe" $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"#), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = elevated_repair_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
-        assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
+        assert!(fallback.contains(r#"& "$env:SystemRoot\System32\icacls.exe" $p /reset /T /C /Q"#), "fallback: {}", fallback);
+        assert!(fallback.contains(r#"& "$env:SystemRoot\System32\takeown.exe" /F $p /R /D Y"#), "fallback takeown: {}", fallback);
 
         // An account with an apostrophe must stay a valid single-quoted PowerShell string.
         let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
-        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
+        assert!(odd.contains(r#"& "$env:SystemRoot\System32\icacls.exe" $p /grant 'O''BRIEN\user:(OI)(CI)F' /T /C /Q"#), "escaped account: {}", odd);
     }
 
     #[test]
     fn non_elevated_reset_script_skips_admin_group_and_grants_the_user() {
         let paths = vec![std::env::temp_dir()];
         let script = reset_kit_permissions_script(&paths, Some(r"DESKTOP\tester"));
-        assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
+        assert!(script.contains(r#"& "$env:SystemRoot\System32\takeown.exe" /F $p /R /D Y"#), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r#"& "$env:SystemRoot\System32\icacls.exe" $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"#), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = reset_kit_permissions_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
-        assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
+        assert!(fallback.contains(r#"& "$env:SystemRoot\System32\icacls.exe" $p /reset /T /C /Q"#), "fallback: {}", fallback);
+        assert!(fallback.contains(r#"& "$env:SystemRoot\System32\takeown.exe" /F $p /R /D Y"#), "fallback takeown: {}", fallback);
     }
 
     /// Runs a script in Windows PowerShell with stand-ins for takeown, choice and icacls. This takeown takes only
@@ -9588,6 +9627,10 @@ mod tests {
              Set-Alias takeown.exe takeown; Set-Alias cmd.exe cmd; Set-Alias icacls.exe icacls\n",
             note("takeown"), note("icacls")
         );
+        let script = script
+            .replace(r#"& "$env:SystemRoot\System32\takeown.exe""#, "takeown")
+            .replace(r#"& "$env:SystemRoot\System32\cmd.exe""#, "cmd")
+            .replace(r#"& "$env:SystemRoot\System32\icacls.exe""#, "icacls");
         let file = dir.path().join("script.ps1");
         fs::write(&file, format!("{stand_ins}{script}\n")).expect("write the script");
         let output = TestCommand::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file)
@@ -10375,8 +10418,8 @@ mod tests {
         assert_eq!(patched.matches("# dora-perm-reset v3 begin").count(), 3);
         assert_eq!(patched.matches("# dora-perm-reset v3 end").count(), 3);
         let admin_pos = patched.find("if (-not $me.IsInRole(").expect("Administrator gate");
-        let takeown_pos = patched.find("takeown.exe /F $folder /R /A /D Y").expect("takeown");
-        let icacls_pos = patched.find("icacls.exe $folder /reset").expect("icacls");
+        let takeown_pos = patched.find(r#"& "$env:SystemRoot\System32\takeown.exe" /F $folder /R /A /D Y"#).expect("takeown");
+        let icacls_pos = patched.find(r#"& "$env:SystemRoot\System32\icacls.exe" $folder /reset"#).expect("icacls");
         assert!(admin_pos < takeown_pos && admin_pos < icacls_pos, "reset must be gated on Administrator role");
         let main_pos = patched.find("if ($MyInvocation.InvocationName -ne '.') {").expect("main block");
         let pre_pos = patched.find("# dora-perm-reset v3 begin pre").expect("pre marker");
@@ -10434,14 +10477,15 @@ mod tests {
     #[test]
     fn a_script_that_an_older_meridian_patched_gets_the_reset_of_this_version() {
         let patched = patch_start_bench_text(&unpatched_start_bench()).expect("patch Start-Bench.ps1");
+        let current_fn = RESET_KIT_PERMISSIONS_PS.replace("\r\n", "\n");
         // The function as it was before it asked for the letter: takeown with Y only.
-        let from = RESET_KIT_PERMISSIONS_PS.find("        takeown = {").expect("the takeown step");
-        let to = RESET_KIT_PERMISSIONS_PS.find("        icacls  = {").expect("the icacls step");
+        let from = current_fn.find("        takeown = {").expect("the takeown step");
+        let to = current_fn.find("        icacls  = {").expect("the icacls step");
         let older_function = format!(
             "{}        takeown = {{ takeown.exe /F $folder /R /A /D Y }}\n{}",
-            &RESET_KIT_PERMISSIONS_PS[..from], &RESET_KIT_PERMISSIONS_PS[to..]
+            &current_fn[..from], &current_fn[to..]
         );
-        let older = patched.replace(RESET_KIT_PERMISSIONS_PS, &older_function);
+        let older = patched.replace(&current_fn, &older_function);
         assert_ne!(older, patched);
         assert!(!text_has_permission_reset(&older), "the function of an older version is not this version's patch");
         assert_eq!(patch_start_bench_text(&older).expect("patch it again"), patched);
@@ -11223,7 +11267,7 @@ exit 0
     #[test]
     fn a_failed_run_is_listed_with_the_folder_its_kit_wrote_to() {
         let kit = Path::new("kit");
-        let mut command = tokio::process::Command::new("powershell");
+        let mut command = tokio::process::Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
         assert_eq!(kit_results_dir(&command, kit), kit.join("results"));
         command.env("BENCH_RESULTS_DIR", "elsewhere");
         assert_eq!(kit_results_dir(&command, kit), PathBuf::from("elsewhere"));

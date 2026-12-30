@@ -425,11 +425,25 @@ def run_one(entry: dict, root: Path, results_root: Path, interval: float, code: 
     save_target = entry.get("save_target")
     if save_source and save_target:
         src = (root / save_source).resolve()
-        dst = (root / save_target).resolve()
+        dst_raw = root / save_target
+        dst = dst_raw.resolve()
         if not src.exists():
             raise FileNotFoundError(f"{run_id}: save_source does not exist: {src}")
+        if dst_raw.is_symlink() or dst.is_symlink():
+            raise ValueError(f"{run_id}: refusing to replace symlink save_target: {dst_raw}")
+        try:
+            dst.relative_to(root.resolve())
+        except ValueError:
+            raise ValueError(f"{run_id}: save_target escapes workspace root: {dst}")
         if dst.exists():
-            shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
+            if dst.is_dir():
+                for walk_root, dirnames, filenames in os.walk(dst, followlinks=False):
+                    for name in dirnames + filenames:
+                        if (Path(walk_root) / name).is_symlink():
+                            raise ValueError(f"{run_id}: refusing to remove directory containing symlink: {Path(walk_root) / name}")
+                shutil.rmtree(dst)
+            else:
+                dst.unlink()
         if src.is_dir():
             shutil.copytree(src, dst)
         else:

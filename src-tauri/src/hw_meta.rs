@@ -332,7 +332,8 @@ fn probe_system(meta: &mut HwMeta) {
         (meta.system_manufacturer, meta.system_model) = dmi_system(Path::new("/sys/class/dmi/id"));
         return;
     }
-    let mut command = hidden_command(Path::new("powershell.exe"));
+    let ps = system_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = hidden_command(&ps);
     command
         .arg("-NoProfile")
         .arg("-NonInteractive")
@@ -598,7 +599,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_gives_letters_outside_the_code_page_of_the_pc() {
-        let mut command = hidden_command(Path::new("powershell.exe"));
+        let ps = system_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = hidden_command(&ps);
         command.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(utf8_script("[string][char]0x416 + [string][char]0x4E2D"));
         let output = run_with_timeout_for(command, Duration::from_secs(60)).expect("Windows PowerShell answers");
         assert_eq!(output.trim(), "\u{416}\u{4e2d}");

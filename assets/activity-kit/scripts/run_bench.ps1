@@ -324,7 +324,15 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     Start-MemGuard | Out-Host; Remove-Item $oomFile -ErrorAction SilentlyContinue
     $dd = "$out\data_$($tag -replace '-probe\d+$', '')"
     $null = Invoke-HiddenProcess -FilePath 'robocopy' -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
-    Remove-Item "$out\shots_$tag" -Recurse -Force -ErrorAction SilentlyContinue
+    $shotsDir = Join-Path $out "shots_$tag"
+    if (Test-Path -LiteralPath $shotsDir) {
+        $shotsItem = Get-Item -LiteralPath $shotsDir -Force -ErrorAction SilentlyContinue
+        $hasLink = $shotsItem -and (($shotsItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            @(Get-ChildItem -LiteralPath $shotsDir -Recurse -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0)
+        if ($hasLink) { throw "Refusing to delete reparse point in $shotsDir" }
+        Remove-Item -LiteralPath $shotsDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     $saveRoot = Get-ChildItem -LiteralPath $dd -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($script:own) { if ($saveRoot) { Remove-Item (Join-Path $saveRoot.FullName 'settings.ini') -ErrorAction SilentlyContinue } }
     else { Set-FairIni $dd $Console; if ($Low) { Set-LarpIni $dd $rtLowIni } }

@@ -283,7 +283,12 @@ function Get-Source($b) {
     }
     if (-not (Test-Path $src)) {
         $tmp = "$src.tmp"
-        if (Test-Path $tmp) {
+        if (Test-Path -LiteralPath $tmp) {
+            $tmpItem = Get-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            $hasLink = $tmpItem -and (($tmpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                @(Get-ChildItem -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0)
+            if ($hasLink) { throw "Refusing to remove reparse point in $tmp" }
             Warn "Removing the stale partial clone $tmp ..."
             Remove-Item -LiteralPath $tmp -Recurse -Force
         }
@@ -656,7 +661,10 @@ foreach ($b in $chosen) {
             # A link already shows the compiled files, and emptying it would delete them.
             $shaders = Join-Path $src 'target\shader-replace'
             $to = Get-Item -LiteralPath (Join-Path $run 'shader-replace') -Force
-            if ((Test-Path -LiteralPath $shaders) -and -not $to.LinkType) {
+            if ((Test-Path -LiteralPath $shaders) -and -not $to.LinkType -and -not ($to.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                $hasLink = @(Get-ChildItem -LiteralPath $to.FullName -Recurse -Force -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0
+                if ($hasLink) { throw "Refusing to clean reparse point inside $($to.FullName)" }
                 Get-ChildItem -LiteralPath $to.FullName -Force | Remove-Item -Recurse -Force
                 Get-ChildItem -LiteralPath $shaders -Force | Copy-Item -Destination $to.FullName -Recurse -Force
             }

@@ -843,7 +843,9 @@ class _WindowsJob:
 
 def host_command(build: Path, args: list[str]) -> list[str]:
     if os.name == "nt" and build.suffix.lower() in (".cmd", ".bat"):
-        return [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", str(build), *args]
+        sysroot = os.environ.get("SystemRoot") or r"C:\Windows"
+        cmd_exe = Path(sysroot) / "System32" / "cmd.exe"
+        return [str(cmd_exe if cmd_exe.is_file() else os.environ.get("COMSPEC", "cmd.exe")), "/d", "/c", str(build), *args]
     return [str(build), *args]
 
 

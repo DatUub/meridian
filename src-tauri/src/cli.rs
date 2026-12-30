@@ -464,7 +464,7 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut launcher = std::process::Command::new("powershell.exe");
+    let mut launcher = std::process::Command::new(crate::hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
     launcher
         .args([
             "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",

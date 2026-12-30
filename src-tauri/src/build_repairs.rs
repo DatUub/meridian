@@ -226,7 +226,7 @@ fn link_folder(existing: &Path, link: &Path) -> bool {
     // Both paths always in quotes. Without them cmd reads "&", "^" and brackets in a path as its own signs, and
     // they were only put around a path with a space: a build folder such as "R&D" got no link. No path of Windows
     // has a quote in it.
-    no_window(&mut Command::new("cmd"))
+    no_window(&mut Command::new(crate::hw_meta::system_binary("cmd.exe")))
         .args(["/D", "/C", "mklink", "/J"])
         .raw_arg(format!("\"{}\" \"{}\"", native(link), native(existing)))
         .stdin(std::process::Stdio::null())

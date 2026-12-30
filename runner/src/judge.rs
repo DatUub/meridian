@@ -280,16 +280,21 @@ fn actors(v: &mut Verdict, log: &Log, asked: &Asked) {
     if late > EXPLOSION_LATE_S {
         v.notes.push(format!("an actor came {late:.2} s after its time"));
     }
+    // A vehicle begins only with its driver in it.
+    let driven = (0..want.len())
+        .filter(|i| want[*i].does == does::DRIVE && first(*i, event::ACTS).is_some())
+        .count();
     let is = |what: fn(u32) -> bool| want.iter().filter(|a| what(a.does)).count();
     let of = |n: usize, all: usize, text: &str| {
         if all == 0 { String::new() } else { format!(", {n} of {all} {text}") }
     };
     v.notes.push(format!(
-        "people and vehicles: {} of {} were there{}{}{}{}",
+        "people and vehicles: {} of {} were there{}{}{}{}{}",
         count(event::MADE),
         want.len(),
         of(count(event::ARMED), is(|d| matches!(d, does::GANG_A | does::GANG_B)), "armed"),
         of(count(event::AT_SPOT), is(|d| d == does::DANCE), "at an activity spot"),
+        of(driven, is(|d| d == does::DRIVE), "driven"),
         of(in_place, is(|d| d == does::CRASH), "crashes in place"),
         match count(event::GONE) {
             0 => String::new(),

@@ -6,7 +6,8 @@
 //! A model is a vehicle if its hash lies in 0x2000..=0x2fff or is named with
 //! `vehicles=` (hashes in hex, with commas between them). 0xdead is no model,
 //! and every other one is a person. With vanish=1 the title takes a person
-//! away by itself, half a second after it began to wander.
+//! away by itself, half a second after it began to wander. With
+//! `refuse=<model>:<times>` it has no room for that person so many times.
 
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Mutex, MutexGuard};
@@ -48,6 +49,8 @@ struct Model {
     /// The same for its outfits.
     outfit_holds: u32,
     outfit_asked: Option<Instant>,
+    /// So many times the title has refused to make one.
+    refused: u32,
 }
 
 struct Item {
@@ -282,6 +285,7 @@ unsafe extern "system" fn find_model(hash: u64, id: *mut u32, mode: u8) -> usize
             asked: None,
             outfit_holds: 0,
             outfit_asked: None,
+            refused: 0,
         });
         c.models.len() - 1
     });
@@ -391,6 +395,13 @@ unsafe extern "system" fn outfit_loaded(id: u32, outfit: usize, zero: u32) -> u8
     u8::from(c.is_dressed(id))
 }
 
+/// `refuse=<model>:<times>`: no room for this person so many times.
+fn refusals(hash: u64) -> u32 {
+    let Some(text) = option("refuse") else { return 0 };
+    let (model, times) = text.split_once(':').unwrap();
+    if u64::from_str_radix(model, 16) == Ok(hash) { times.parse().unwrap() } else { 0 }
+}
+
 unsafe extern "system" fn person_new(params: usize) -> usize {
     let mut c = cast();
     let Some((_, id, place)) = c.begun.take().filter(|b| b.0 == params) else {
@@ -408,6 +419,12 @@ unsafe extern "system" fn person_new(params: usize) -> usize {
     let person = c.model(id).is_some_and(|m| !m.vehicle);
     if !good || !person || !c.is_dressed(id) || !c.is_loaded(id) {
         wrong("a new person");
+        return 0;
+    }
+    let times = refusals(c.models[id as usize - 0x100].hash);
+    let m = &mut c.models[id as usize - 0x100];
+    if m.refused < times {
+        m.refused += 1;
         return 0;
     }
     let reference = block();

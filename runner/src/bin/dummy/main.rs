@@ -30,8 +30,8 @@
 //! its main window so many times; with hidden=child it belongs to a child.
 //! silent=1 does not tell where the image is, and deaf=1 never closes.
 //! skies=all has every weather that has a name, and with ground=near there is
-//! ground everywhere, 2 m below where a search for it starts. `vehicles=` and
-//! vanish=1 are for the people and vehicles of a scene, see `cast.rs`.
+//! ground everywhere, 2 m below where a search for it starts. `vehicles=`,
+//! vanish=1 and `refuse=` are for the people and vehicles of a scene, see `cast.rs`.
 //! It ends by itself with exit code 9 after 120 s, or after `life=` seconds.
 //!
 //! With `--session_name` it is PresentMon, see `present_mon.rs`. With `launch=`

@@ -223,6 +223,36 @@ fn a_person_that_the_game_takes_away_is_noted_and_left_alone() {
     assert!(gone.len() == 1 && (0.3..1.5).contains(&gone[0].t), "{gone:?}");
 }
 
+/// The title has no room for the driver at first. The car waits for it, and
+/// then drives.
+#[test]
+fn a_driver_that_the_game_refuses_is_asked_for_again() {
+    let t = Test::new("actors-driver", &["refuse=1005:3"]);
+    let f = t.fly_track(&street(&t, EVERYBODY));
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    assert_eq!(events(&f, 6, event::ACTS).len(), 1);
+    assert!(summary(&f).contains(" people=7 vehicles=3 ") && summary(&f).contains(" drives=1 "));
+    assert!(f.notes.contains("1 of 1 driven"), "{}", f.notes);
+}
+
+/// Everybody else comes in time, although the first one never does.
+#[test]
+fn one_that_the_game_always_refuses_holds_nobody_up() {
+    let t = Test::new("actors-refused", &["refuse=1001:1000000"]);
+    let first = r#"{"t": 0.0, "does": "stand", "model": "0x1001", "east_m": 3.0, "north_m": 8.0}"#;
+    let others = r#"
+    {"t": 0.0, "does": "dance", "model": "0x1002", "east_m": 0.0, "north_m": 6.0},
+    {"t": 0.5, "does": "park", "model": "0x2001", "east_m": 6.0, "north_m": 12.0}"#;
+    let f = t.fly_track(&street(&t, &format!("{first},{others}")));
+    f.ends(1, Status::Failed, "actor 1 was never there");
+    f.track_all_given_back();
+    for (actor, from) in [(1, 0.0), (2, 0.5)] {
+        let acts = events(&f, actor, event::ACTS);
+        assert!(acts.len() == 1 && acts[0].t < from + 0.3, "{acts:?}");
+    }
+}
+
 /// The files that ship, not ones made up for a test.
 #[test]
 #[ignore = "eight minutes: flies all of meridian-kit in the stand-in game"]

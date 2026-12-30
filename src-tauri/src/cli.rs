@@ -166,8 +166,19 @@ fn parse(args: &[String]) -> Result<Request, String> {
     }
 }
 
+/// `--help`, `-h` or `help` prints the usage and exits 0 instead of being a wrong argument.
+fn wants_help(args: &[String]) -> bool {
+    matches!(args.first().map(String::as_str), Some("--help" | "-h" | "help"))
+        || args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+}
+
 /// What the command line does with `args`. Returns the exit code.
 pub fn cli_main(args: Vec<String>) -> i32 {
+    if wants_help(&args) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{USAGE}").and_then(|_| out.flush());
+        return 0;
+    }
     let request = match parse(&args) {
         Ok(request) => request,
         Err(message) => {
@@ -779,6 +790,14 @@ mod tests {
     fn code(refused: Result<Value, Refusal>) -> (i32, String) {
         let Refusal(exit, value) = refused.unwrap_err();
         (exit, value["error"]["code"].as_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn help_exits_zero_and_unknown_commands_still_exit_two() {
+        for help in ["--help", "-h", "help", "flight run --help"] {
+            assert_eq!(cli_main(args(help)), 0, "{help}");
+        }
+        assert_eq!(cli_main(args("not-a-command")), USAGE_ERROR);
     }
 
     #[test]

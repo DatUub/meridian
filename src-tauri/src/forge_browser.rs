@@ -179,7 +179,7 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
         if family_name == "unknown" { continue; }
         let clone_url = repo.get("clone_url").and_then(Value::as_str).unwrap_or("").trim();
         let html_url = repo.get("html_url").and_then(Value::as_str).unwrap_or("").trim();
-        if clone_url.is_empty() { continue; }
+        if !valid_source(clone_url.trim_end_matches('/'), "") { continue; }
         let owner = repo.get("owner").and_then(|value| value.get("login")).and_then(Value::as_str).unwrap_or("");
         let mut in_meridian = false;
         let mut installed = false;
@@ -207,6 +207,7 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
             "owner": owner,
             "description": description,
             "cloneUrl": clone_url,
+            "trusted": false,
             "htmlUrl": html_url,
             "family": family_name,
             "os": os,
@@ -383,4 +384,28 @@ mod tests {
         assert_eq!(read(Err("curl: (22) The requested URL returned error: 503".to_string()), list("[]"), missing()), (String::new(), false));
         assert_eq!(read(list("<html>Sign in</html>"), list("[]"), missing()), (String::new(), false));
     }
+}
+
+/// Repository discovery is not an endorsement. Check both catalog entries and direct input.
+pub(crate) fn valid_source(url: &str, reference: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else { return false };
+    let ordinary = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    host.split('.').all(|part| !part.is_empty() && !part.starts_with('-') && !part.ends_with('-')
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        && path.split('/').all(|part| !part.is_empty() && part != "." && part != ".." && part.chars().all(ordinary))
+        && (reference.is_empty() || (!reference.starts_with('-') && !reference.contains("..")
+            && !reference.ends_with('.') && reference != "@"
+            && reference.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")
+                && part.chars().all(|c| ordinary(c) || matches!(c, '+' | '@')))))
+}
+
+#[test]
+fn restricted_build_inputs() {
+    for url in ["-option", "file:///repo", "ssh://host/repo", "http://host/a", "https://user@host/a", "https://host/../x"] {
+        assert!(!valid_source(url, ""));
+    }
+    for tag in ["-flag", "bad..ref", "refs//x", "a.lock", "a b", ".hidden"] {
+        assert!(!valid_source("https://host/a", tag));
+    }
+    assert!(valid_source("https://git.gtahub.st/team/repo.git", "refs/tags/v1.2"));
 }

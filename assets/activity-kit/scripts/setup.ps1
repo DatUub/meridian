@@ -229,22 +229,44 @@ function Get-Commands([string]$exe, [string]$logFile) {
     @(Get-Content $logFile, "$logFile.err" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s{2}([a-z][a-z0-9-]*)\s' } | ForEach-Object { $Matches[1] })
 }
 # Gets the build's source at its version into <work>\<name>-src. Returns the commit.
+function Confirm-CommunityBuild($url, $ref) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ((New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Builds require a standard user. Restart without administrator rights.'
+    }
+    if ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(/[a-zA-Z0-9_.-]+)+\z' -or $url -match '/\.\.?(/|$)') {
+        throw 'Invalid HTTPS repository.'
+    }
+    if ($ref -and ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$')) {
+        throw 'Invalid Git ref.'
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    $message = "Unverified community source: $url`nVersion: $ref`nBuilding runs third-party code as your user. Continue?"
+    if ([Windows.Forms.MessageBox]::Show($message, 'Meridian build', 'YesNo', 'Warning', 'Button2') -ne 'Yes') {
+        throw 'Community build declined.'
+    }
+}
 function Get-Source($b) {
+    $env:GIT_ALLOW_PROTOCOL = 'https'
+    $env:GIT_TERMINAL_PROMPT = '0'
+
     $src = Join-Path $BuildsDir "$($b.Name)-src"
     $glog = Join-Path $BuildsDir "logs\git-$($b.Name).log"
     $ref = $b.Version
+    Confirm-CommunityBuild $b.Url $ref
     # Git address: the page address with .git (some git hosts refuse it without).
     $gitUrl = if ($b.Url -match '\.git$') { $b.Url } else { "$($b.Url).git" }
     if (-not $ref) {
         # Unpinned + Latest: newest stable tag. versionsort.suffix=- keeps a prerelease from
         # ranking above its own stable tag; the suffix filter then drops alpha/beta/rc/pre/dev.
-        $rc = Invoke-Quiet $git @('-c', 'versionsort.suffix=-', 'ls-remote', '--tags', '--refs', '--sort=-v:refname', $gitUrl) $glog
+        $rc = Invoke-Quiet $git @('-c', 'versionsort.suffix=-', 'ls-remote', '--tags', '--refs', '--sort=-v:refname', '--', $gitUrl) $glog
         if ($rc -ne 0) { throw "its git page could not be reached ($($b.Url))." }
         $tags = @(Get-Content $glog | ForEach-Object { if ($_ -match 'refs/tags/(.+)$') { $Matches[1] } })
         $stable = @($tags | Where-Object { $_ -notmatch '(?i)-(alpha|beta|rc|pre|dev)([.-]?\d+)*$' })
         $pick = if ($stable.Count -gt 0) { $stable[0] } elseif ($tags.Count -gt 0) { $tags[0] } else { $null }
         $ref = if ($pick) { $pick } else { 'HEAD' }
     }
+    if ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$') { throw 'Invalid remote tag.' }
     $marker = Join-Path $src '.git\bench-ref'
     if ($ref -ne 'HEAD' -and (Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq "$($b.Url) $ref")) {
         return @{ Ref = $ref; Commit = (& $git -C $src rev-parse HEAD).Trim() }
@@ -266,14 +288,14 @@ function Get-Source($b) {
             Remove-Item -LiteralPath $tmp -Recurse -Force
         }
         Info "cloning $gitUrl into $tmp ..."
-        $rc = Invoke-Quiet $git @('clone', '--quiet', '--depth', '1', '--no-checkout', $gitUrl, "`"$tmp`"") $glog
+        $rc = Invoke-Quiet $git @('clone', '--quiet', '--depth', '1', '--no-checkout', '--', $gitUrl, "`"$tmp`"") $glog
         if ($rc -ne 0) { throw "git could not clone $gitUrl into $tmp (details in $glog.err)." }
         Move-Item -LiteralPath $tmp -Destination $src -Force
     }
     $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'remove', 'origin') $glog
-    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'add', 'origin', $gitUrl) $glog
+    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'add', '--', 'origin', $gitUrl) $glog
     Info "downloading $ref from $($b.Url) ..."
-    $rc = Invoke-Quiet $git @('-C', "`"$src`"", 'fetch', '--quiet', '--depth', '1', 'origin', $ref) $glog
+    $rc = Invoke-Quiet $git @('-C', "`"$src`"", 'fetch', '--quiet', '--depth', '1', '--', 'origin', $ref) $glog
     if ($rc -ne 0) { throw "git could not download version $ref from $($b.Url) (details in $glog.err)." }
     $rc = Invoke-Quiet $git @('-C', "`"$src`"", '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD') $glog
     if ($rc -ne 0) { throw "git could not check out $ref (details in $glog.err)." }

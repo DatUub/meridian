@@ -16,8 +16,13 @@ if url.rstrip("/").replace("%3A", ":").replace("%3a", ":") == (
     "https://radicle.network/nodes/oak.radicle.garden/rad:" + pengvin_id
 ):
     url = f"https://oak.radicle.garden/{pengvin_id}.git"
-if not url.startswith(("https://", "git@", "ssh://")):
-    sys.exit("Select a Git repository URL to build on Linux.")
+if os.geteuid() == 0 or not re.fullmatch(r"https://[A-Za-z0-9][A-Za-z0-9.-]*(/[A-Za-z0-9_.-]+)+", url):
+    sys.exit("Build as a standard user from an HTTPS repository.")
+if ref and not re.fullmatch(r"[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*", ref):
+    sys.exit("Invalid revision")
+os.environ["GIT_ALLOW_PROTOCOL"] = "https"
+subprocess.run(["zenity", "--question", "--default-cancel", "--no-markup",
+                "--text", f"Unverified community source: {url} ({ref})\nBuilding executes third-party code. Continue?"], check=True)
 base = Path(base).resolve()
 sources = base / (slug + "-src")
 sources.mkdir(parents=True, exist_ok=True)

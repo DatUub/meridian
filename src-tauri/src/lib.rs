@@ -1711,8 +1711,8 @@ fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> Str
         .collect();
     if existing.is_empty() { return String::new(); }
     format!(
-        "{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
-        TAKE_OWNERSHIP_PS,
+        "{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Assert-SafeTree $p\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
+        format!("{}\n{}", include_str!("safe_tree.ps1"), TAKE_OWNERSHIP_PS),
         existing.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1879,8 +1879,8 @@ fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
         .map(|path| powershell_quoted(&path.to_string_lossy()))
         .collect();
     format!(
-        "{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
-        TAKE_OWNERSHIP_PS,
+        "{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Assert-SafeTree $p\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
+        format!("{}\n{}", include_str!("safe_tree.ps1"), TAKE_OWNERSHIP_PS),
         quoted.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1899,7 +1899,7 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
-        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
+        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
         utf16le_base64(&inner)
     );
     let output = no_window(&mut Command::new("powershell"))
@@ -3830,24 +3830,8 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
     if !file.is_file() {
         return Some(format!("PresentMon is missing: {}. {}", display_path(file), fix));
     }
-    // The file that was found right last, with its size and its time. The page asks for the whole state after most
-    // commands, and each time the program was read whole and hashed, and one of another version was started too.
-    // A file that was found wrong is not kept, so it is looked at again each time.
-    static RIGHT: Mutex<Option<(PathBuf, u64, SystemTime)>> = Mutex::new(None);
-    let stamp = fs::metadata(file).ok().and_then(|info| Some((file.to_path_buf(), info.len(), info.modified().ok()?)));
-    if stamp.is_some() && RIGHT.lock().is_ok_and(|kept| *kept == stamp) { return None; }
-    let found_right = || {
-        if let Ok(mut kept) = RIGHT.lock() { *kept = stamp.clone(); }
-        None
-    };
-    if sha256_file(file) == PRESENTMON_SHA256 { return found_right(); }
-    // Another version: the kit accepts each 2.x by the first line of its help.
-    let help = no_window(Command::new(file).arg("--help").stdin(std::process::Stdio::null())).output();
-    let is_2x = help.is_ok_and(|out| [out.stderr, out.stdout].iter().any(|text| {
-        String::from_utf8_lossy(text).lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("PresentMon 2."))
-    }));
-    if is_2x { return found_right(); }
-    Some(format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
+    if PRESENTMON_SHA256.len() == 64 && sha256_file(file) == PRESENTMON_SHA256 { return None; }
+    Some(format!("{} is not Intel PresentMon 2.6.1 (SHA256 verification failed). {}", display_path(file), fix))
 }
 
 /// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
@@ -4241,16 +4225,7 @@ fn new_queue_item(project: &Value, slug: &str, name: &str, revision: &str, kit: 
 /// the Windows kit's catalog and command-line argument handling.
 fn browser_build_entry(url: &str, tag: &str) -> Result<(String, String), String> {
     let url = url.trim().trim_end_matches('/');
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(|c| c.is_whitespace() || matches!(c, ',' | '|' | '"' | '\\'))
-    {
-        return Err("Invalid repository URL.".to_string());
-    }
-    let valid = !tag.is_empty()
-        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '@'))
-        && !tag.contains("..")
-        && !tag.ends_with('.')
-        && tag.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
+    let valid = !tag.is_empty() && forge_browser::valid_source(url, tag);
     if !valid {
         return Err("This release tag cannot be safely passed to the build tools. Use an explicit commit instead.".to_string());
     }
@@ -4273,7 +4248,7 @@ fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> 
             .map(|entry| normalize_build_entry(&entry))
             .collect()
     };
-    if entries.is_empty() {
+    if entries.is_empty() || entries.iter().any(|(url, reference)| !forge_browser::valid_source(url, reference)) {
         return Ok(json!({"ok": false, "message": "Paste at least one HTTPS Git or release URL."}));
     }
     let mut added = 0usize;
@@ -4889,7 +4864,7 @@ fn normalize_run_slug(slug: Option<String>) -> Option<String> {
     })
 }
 
-const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[]]$Paths) {
+const RESET_KIT_PERMISSIONS_PS: &str = concat!(include_str!("safe_tree.ps1"), r#"function Reset-KitPermissions([string[]]$Paths) {
     # Only an elevated run leaves files behind that need another account's rights.
     $me = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
@@ -4909,6 +4884,7 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
     }
     foreach ($folder in $Paths) {
         if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
+        Assert-SafeTree $folder
         foreach ($tool in $tools.Keys) {
             $problem = ''
             try {
@@ -4918,7 +4894,7 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
             if ($problem) { Write-Warning "Permission reset: $tool on $folder did not work ($problem)" }
         }
     }
-}"#;
+}"#);
 
 const PERM_RESET_V3_BEGIN: &str = "# dora-perm-reset v3 begin";
 const PERM_RESET_V3_END: &str = "# dora-perm-reset v3 end";
@@ -7605,6 +7581,10 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         .or_else(|| card.get("revision").and_then(|v| v.as_str()))
         .unwrap_or("latest").to_string();
     let source = build_source_for(&project, &item, &slug);
+    let requested = refresh.as_ref().map(|(_, r)| &r.version).unwrap_or(&revision);
+    if session_user::is_admin() || !forge_browser::valid_source(&source, requested) {
+        return Ok(json!({"ok":false,"message":"Builds require a standard user, an HTTPS repository and a valid Git ref."}));
+    }
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) {
         return Ok(json!({"ok": false, "message": reason}));
     }
@@ -7698,6 +7678,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
         // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
         let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
+        if !effective_setup_source.contains("Confirm-CommunityBuild $b.Url $ref") {
+            return Ok(json!({"ok":false,"message":"Refresh the Activity Kit before building. Source protection is missing."}));
+        }
         let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
             Ok(text) => text,
             Err(err) => {
@@ -9092,7 +9075,7 @@ mod tests {
         let mut newer = fs::read(repo_assets().join(KIT_DIR).join("tools/PresentMon.exe")).unwrap();
         newer.push(0);
         fs::write(&file, newer).unwrap();
-        assert_eq!(presentmon_file_problem(&file), None);
+        assert!(presentmon_file_problem(&file).is_some());
     }
 
     #[test]

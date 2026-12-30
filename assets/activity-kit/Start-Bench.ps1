@@ -115,38 +115,39 @@ if (-not $priv.Ok) {
     $donePath = $elevLog + '.done'
     $psExe = (Get-Process -Id $PID).Path
     if (-not $psExe) { $psExe = 'powershell.exe' }
-    $psExeEsc = $psExe -replace "'", "''"
-    $scriptEsc = $PSCommandPath -replace "'", "''"
-    $logEsc = $elevLog -replace "'", "''"
-    $doneEsc = $donePath -replace "'", "''"
-    # Elevated processes launched by Start-Process -Verb RunAs get a new environment block, so
-    # forward every BENCH_* variable (game/build paths, profile, retry flag, ...) explicitly.
-    $envAssignments = New-Object System.Collections.Generic.List[string]
-    foreach ($envItem in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^BENCH_[A-Za-z0-9_]+$' } | Sort-Object Name)) {
-        $envName = [string]$envItem.Name
-        $envValue = ([string]$envItem.Value) -replace "'", "''"
-        $envAssignments.Add(("`$env:{0} = '{1}'" -f $envName, $envValue))
+    # Only the base64 payload is interpolated into executable code.
+    $forward = @{}
+    foreach ($name in 'BENCH_PROFILE','BENCH_BUILD_SLUG','BENCH_BUILD_NAME','BENCH_COMMIT_ID','BENCH_ELEVATED_RETRY','BENCH_RUN_CODE') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -ne $value) { $forward[$name] = $value }
     }
-    $envAssignmentText = $envAssignments -join "`n"
-    $argLine = ''
-    if ($Code) { $argLine += " -Code '$($Code -replace "'", "''")'" }
-    if ($Only) { $argLine += " -Only '$($Only -replace "'", "''")'" }
-    if ($SwitchesPath) { $argLine += " -SwitchesPath '$($SwitchesPath -replace "'", "''")'" }
-    if ($PresentMonPath) { $argLine += " -PresentMonPath '$($PresentMonPath -replace "'", "''")'" }
+    $argv = @()
+    if ($SwitchesPath -or $PresentMonPath -or $env:BENCH_BUILD_EXE -or $env:BENCH_GAME_EXE) {
+        throw 'Custom executable or test paths cannot cross elevation. Use Performance Log Users instead.'
+    }
+    foreach ($name in 'Code','Only') {
+        $value = Get-Variable -Name $name -ValueOnly
+        if ($value) { $argv += "-$name"; $argv += [string]$value }
+    }
+    $payload = @{ exe=$psExe; script=$PSCommandPath; log=$elevLog; done=$donePath; env=$forward; argv=$argv } | ConvertTo-Json -Compress
+    $data = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $wrapper = @"
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
-$envAssignmentText
+`$d = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json
+Get-ChildItem Env:BENCH_* | Remove-Item
+foreach (`$pair in `$d.env.PSObject.Properties) { [Environment]::SetEnvironmentVariable(`$pair.Name, `$pair.Value) }
+`$argv = @(`$d.argv)
 `$rc = 1
 try {
-    & '$psExeEsc' -NoProfile -ExecutionPolicy Bypass -File '$scriptEsc'$argLine *>> '$logEsc'
+    & `$d.exe -NoProfile -ExecutionPolicy Bypass -File `$d.script @argv *>> `$d.log
     `$rc = `$LASTEXITCODE
     if (`$null -eq `$rc) { `$rc = 0 }
 } catch {
-    Add-Content -LiteralPath '$logEsc' -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
+    Add-Content -LiteralPath `$d.log -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
     `$rc = 1
 }
-Set-Content -LiteralPath '$doneEsc' -Value `$rc -Encoding ascii
+Set-Content -LiteralPath `$d.done -Value `$rc -Encoding ascii
 exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))

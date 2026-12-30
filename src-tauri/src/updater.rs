@@ -38,7 +38,7 @@ fn endpoints_for_channel(beta: bool) -> Result<Vec<tauri::Url>, String> {
         .map(|raw| tauri::Url::parse(raw).map_err(|err| format!("Invalid updater URL: {}", err)))
         .collect()
 }
-const UPDATE_HELPER: &str = r#"param(
+const UPDATE_HELPER: &str = concat!(r#"param(
     [Parameter(Mandatory=$true)][string]$Zip,
     [Parameter(Mandatory=$true)][string]$Target,
     [Parameter(Mandatory=$true)][string]$Exe,
@@ -47,6 +47,7 @@ const UPDATE_HELPER: &str = r#"param(
     [int]$LockWait = 30
 )
 $ErrorActionPreference = 'Stop'
+"#, include_str!("safe_tree.ps1"), r#"
 function Write-Log([string]$Message) {
     try {
         Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format o), $Message)
@@ -54,11 +55,18 @@ function Write-Log([string]$Message) {
 }
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("meridian-update-" + [Guid]::NewGuid().ToString("N"))
 try {
+    Assert-SafeTree $Zip
+    Assert-SafeTree $Target
+    Assert-SafeTree ([IO.Path]::GetDirectoryName($Log)) -ParentsOnly
+    if (Test-Path -LiteralPath $Log) { Assert-SafeTree $Log }
+    Assert-SafeTree ([IO.Path]::GetTempPath()) -ParentsOnly
+    $safeLog = $true
     Write-Log "waiting for process $WaitPid"
     try { Wait-Process -Id $WaitPid -Timeout 90 -ErrorAction Stop } catch { }
     Start-Sleep -Milliseconds 500
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
     Expand-Archive -LiteralPath $Zip -DestinationPath $stage -Force
+    Assert-SafeTree $stage
     $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $stage $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
     if (-not $payload) { throw "Update archive has no Meridian.exe" }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
@@ -72,7 +80,9 @@ try {
         if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
         Start-Sleep -Seconds 1
     }
-    & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    Assert-SafeTree $stage
+    Assert-SafeTree $Target
+    & robocopy.exe $payload $Target /E /XJ /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
     # Shortcuts to the old name must not start an old version.
@@ -84,13 +94,15 @@ try {
     Write-Log "updated $Target; starting $Exe"
     Start-Process -FilePath $Exe -WorkingDirectory $Target
 } catch {
+    if (-not $safeLog) { exit 1 }
+    Assert-SafeTree $Target
     Write-Log ("FAILED: " + $_.Exception.Message)
     try { Start-Process -FilePath $Exe -WorkingDirectory $Target } catch { }
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $stage) { Assert-SafeTree $stage; Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-"#;
+"#);
 
 /// The signed update archive is a Windows program.
 fn only_on_windows() -> Result<(), String> {

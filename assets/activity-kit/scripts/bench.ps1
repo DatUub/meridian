@@ -38,6 +38,7 @@ if ((Get-PSDrive C).Free -lt 8GB) { New-Item -ItemType File -Force (Join-Path $P
 $pauseFile = Join-Path $PSScriptRoot '..\PAUSE'
 if (Test-Path $pauseFile) { Write-Host "$(Get-Date -Format HH:mm:ss) paused before $Tag (remove PAUSE to go on)"; while (Test-Path $pauseFile) { Start-Sleep 5 }; Write-Host "$(Get-Date -Format HH:mm:ss) resumed" }
 if (-not $PresentMon) { $PresentMon = $BenchPresentMon }
+$null = Assert-PresentMon -Path $PresentMon
 $pkg = Split-Path -Parent $GameExe
 $shots = Join-Path $Out "shots_$Tag"
 New-Item -ItemType Directory -Force -Path $Out, $shots | Out-Null
@@ -449,6 +450,7 @@ while ($true) {
                 # (19 Dec) A recording session of ours left by a run that was stopped half way makes the next ones lose their events.
                 try { logman query -ets 2>$null | ForEach-Object { if ($_ -match '^(Bench_\S+)\s') { logman stop $Matches[1] -ets 2>$null | Out-Null } } } catch {}
                 try {
+                    $null = Assert-PresentMon -Path $PresentMon
                     $pm = Start-Process $PresentMon -ArgumentList '--process_id', $p.Id, '--timed', $Seconds, '--terminate_after_timed',
                         '--terminate_on_proc_exit', '--no_console_stats', '--output_file', "`"$framesCsv`"", '--session_name', "Bench_$Tag",
                         '--stop_existing_session' -WindowStyle Hidden -PassThru -RedirectStandardError "$Out\$Tag.presentmon.log"

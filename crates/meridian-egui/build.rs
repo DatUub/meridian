@@ -70,6 +70,8 @@ fn main() {
         "routes",
         "Cargo.toml",
         "Cargo.lock",
+        "build.rs",
+        "app.manifest",
         ".cargo/config.toml",
     ] {
         println!("cargo:rerun-if-changed={}", runner.join(file).display());
@@ -112,6 +114,13 @@ fn main() {
         .expect("read built runner_camera.dll");
     let dll_sha256 = sha256_hex(&dll_bytes);
     build_runner_step(&["--bin", "meridian-runner"], Some(&dll_sha256));
+    // With another DLL than the one it knows, the runner would refuse every flight.
+    let built = |name: &str| fs::read(artifacts.join("release").join(name)).expect("read the built runner");
+    assert!(
+        sha256_hex(&built("runner_camera.dll")) == dll_sha256
+            && built("meridian-runner.exe").windows(64).any(|part| part == dll_sha256.as_bytes()),
+        "meridian-runner.exe does not know the SHA-256 of its runner_camera.dll"
+    );
     for name in ["meridian-runner.exe", "runner_camera.dll"] {
         stage(&artifacts.join("release").join(name), &bundle.join(name));
     }

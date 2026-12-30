@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 fn main() {
-    println!("cargo:rerun-if-env-changed=MERIDIAN_RUNNER_DLL_SHA256");
+    // No rerun-if-env-changed for MERIDIAN_RUNNER_DLL_SHA256: that would build the DLL again, and its SHA-256 would
+    // be another one. Cargo sees by itself that the program reads the variable.
+    println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
         && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
     {

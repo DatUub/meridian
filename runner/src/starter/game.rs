@@ -766,9 +766,13 @@ pub fn exports(dll: &Path) -> Result<[u64; 2], String> {
     Ok([start, stop])
 }
 
+/// The SHA-256 of the DLL that was built with this program. The program sets it, not this library: the library is
+/// the DLL too, so a digest in it would change the DLL that it is the digest of.
+pub static BUILT_WITH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
 /// Verifies `runner_camera.dll` against the build-time embedded SHA-256 digest when present.
 pub fn verify_dll_hash(dll: &Path) -> Result<(), String> {
-    if let Some(expected) = option_env!("MERIDIAN_RUNNER_DLL_SHA256") {
+    if let Some(expected) = BUILT_WITH.get() {
         verify_dll_hash_against(dll, expected)?;
     }
     Ok(())

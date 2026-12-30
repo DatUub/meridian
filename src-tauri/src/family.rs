@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Portions adapted from DatUub/activity-workbench (https://github.com/DatUub/activity-workbench)
+// under GPL-3.0-or-later; modified for Dora Bench (2026-12-21).
+
 //! Build-family detection and environment isolation helpers.
 //!
 //! Families group builds that share an environment variable prefix. Unknown

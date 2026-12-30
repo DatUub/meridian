@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Portions adapted from DatUub/activity-workbench (https://github.com/DatUub/activity-workbench)
+// under GPL-3.0-or-later; modified for Dora Bench (2026-12-21).
+
 //! Preflight checks for a benchmark run.
 //!
 //! `check` verifies the chosen game and build executables and scans the

@@ -10,9 +10,20 @@ Copyright (C) 2026 ERROR890
 
 The GNU General Public License, version 3 only (GPL-3.0-only), in [LICENSE](LICENSE) covers only the code and other material written by ERROR890 in this repository and its history, meaning the changes in commits attributed to the ERROR890 GitHub account. For example, it covers the FairBench kit scripts that ERROR890 wrote in `assets/fairbench-kit`.
 
-It does not cover material written by other contributors, including ScikuVRC and SadSaltySnake. Their work stays under their own copyright and terms unless they license it themselves.
+It does not cover material written by other contributors, including DatUub, ScikuVRC and SadSaltySnake. Their work stays under their own copyright and terms unless they license it themselves. In particular, code and tables originally written by DatUub in `activity-workbench` remain under `GPL-3.0-or-later`.
 
 Bundled third-party files keep their own licenses, for example Intel PresentMon (MIT, copyright Intel Corporation) and the actiVIty kit's save files.
+
+## DatUub/activity-workbench (`GPL-3.0-or-later`)
+
+Upstream repository: <https://github.com/DatUub/activity-workbench>
+
+Portions of the Rust backend brought in from ERROR890's Dec 21–22 commits (see [Dora Bench rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da)) were adapted from [activity-workbench](https://github.com/DatUub/activity-workbench) by **DatUub** (`GPL-3.0-or-later`) and modified for Dora Bench (2026-12-21):
+
+- `src-tauri/src/audit.rs` — G1–G4 audit and `virage_dxgi_frames` / `virageDxgiFrames` logic
+- `src-tauri/src/preflight.rs` — preflight / mod-scan checks and `JAXE_*` / `VESPER_*` entries
+- `src-tauri/src/family.rs` — build-family isolation and `JAXE_*` / `VESPER_*` entries
+- `src-tauri/src/freecam.rs` — `JAXE_*` / `VESPER_*` override blocks and parity environment logic
 
 ## Included separate programs
 

@@ -5,6 +5,8 @@
 The Rust backend and the two bundled kits come from [ERROR890/bench-rs v0.1.2-rc10](https://github.com/ERROR890/bench-rs/tree/14bd340592f327de21fdd30440f7af0c636e65da).
 Copyright (C) 2026 ERROR890. The application code is GPL-3.0-only. See [LICENSE](LICENSE) and [modification notice](CREDITS.md).
 
+That Rust backend (`14bd3405`) includes portions adapted from [DatUub/activity-workbench](https://github.com/DatUub/activity-workbench) (`GPL-3.0-or-later`, modified for Dora Bench on 2026-12-21) in `src-tauri/src/audit.rs`, `src-tauri/src/preflight.rs`, `src-tauri/src/family.rs`, and `src-tauri/src/freecam.rs`. Those portions retain their `GPL-3.0-or-later` notice.
+
 Standard Kit is in `assets/kit4` and `assets/activity-bench-kit.zip`. Alternate Kit is in
 `assets/kit3` and `assets/kit3.zip`. Both archives are embedded in the executable.
 The actiVIty kit material and supplied save data remain under their respective owners’ terms.

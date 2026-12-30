@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Portions adapted from DatUub/activity-workbench (https://github.com/DatUub/activity-workbench)
+// under GPL-3.0-or-later; modified for Dora Bench (2026-12-21).
+
 // Freecam flight support for Dora Bench: build the command line and parity
 // environment for a VIrage flyover run, guard the cache wipe, and read the
 // run folder back. The app starts the user's own virage.exe itself; this

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Portions adapted from DatUub/activity-workbench (https://github.com/DatUub/activity-workbench)
+// under GPL-3.0-or-later; modified for Dora Bench (2026-12-21).
+
 //! Check a benchmark run's game logs for proof of a fair run.
 //!
 //! The audit builds a gate receipt: G1 pipeline compilation, G2 ray tracing

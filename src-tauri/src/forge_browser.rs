@@ -145,6 +145,8 @@ fn safe_full_name(full_name: &str) -> Result<String, String> {
     let parts: Vec<&str> = trimmed.split('/').collect();
     let valid = parts.len() == 2 && parts.iter().all(|part| {
         !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('.')
             && part != &"."
             && part != &".."
             && part.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
@@ -323,6 +325,9 @@ mod tests {
         assert_eq!(safe_full_name("Mandy/Mandy").unwrap(), "Mandy/Mandy");
         assert!(safe_full_name("Mandy/Mandy?x=1").is_err());
         assert!(safe_full_name("../etc").is_err());
+        for name in ["-owner/repo", "owner/-repo", "owner/repo.", "owner/repo/extra"] {
+            assert!(safe_full_name(name).is_err());
+        }
     }
 
     #[test]

@@ -53,16 +53,43 @@ fn download_json(url: &str, scratch: &ScratchFolder) -> Result<Value, String> {
     read_json(&file).ok_or_else(|| format!("{url} did not answer with JSON."))
 }
 
+// ZIP names have slash separators on every platform. Check the mapped destination too.
+fn safe_destination(root: &Path, relative: &Path) -> bool {
+    if relative.as_os_str().is_empty() || !relative.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
+        return false;
+    }
+    let path = root.join(relative);
+    for component in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        match fs::symlink_metadata(component) {
+            Ok(meta) => {
+                if meta.is_symlink() { return false; }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 { return false; }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Unpacks the files of `archive` for which `place` gives a path below `target`.
 fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf>) -> Result<(), String> {
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        if entry.name().contains([':', '\\']) || entry.name().split('/').any(|part| part == "..") {
+            continue;
+        }
         // `enclosed_name` is empty for entries that would land outside the target.
         let Some(relative) = entry.enclosed_name().filter(|_| entry.is_file()).and_then(|name| place(&name)) else {
             continue;
         };
+        if !safe_destination(target, &relative) { return Err("Unsafe archive destination".into()); }
         let mut bytes = Vec::new();
         std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
         write_file(&target.join(relative), &bytes)?;
@@ -416,6 +443,9 @@ mod tests {
         let out = dir.0.join("out");
         unpack(&archive, &out, |name| (!name.ends_with("skip.txt")).then(|| name.to_owned())).unwrap();
         assert!(out.join("top/keep.txt").is_file());
+        for mapped in [PathBuf::from("../outside.txt"), dir.0.join("outside.txt")] {
+            assert!(unpack(&archive, &out, |_| Some(mapped.clone())).is_err());
+        }
         assert!(!out.join("top/skip.txt").exists() && !dir.0.join("outside.txt").exists());
     }
 

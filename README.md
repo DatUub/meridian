@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/banner-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/banner-light.svg">
-    <img src="docs/assets/banner-light.svg" alt="meridian - Clean-room benchmarking suite in Rust" width="100%">
+    <img src="docs/assets/banner-light.svg" alt="meridian - Uniform benchmarking suite in Rust" width="100%">
   </picture>
 </p>
 
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ERROR890/meridian/releases/latest">Download</a> │ <a href="#quick-start">Getting Started</a> │ <a href="docs/">Documentation</a> │ <a href="docs/INTEGRITY.md">Benchmark Integrity</a> │ <a href="CONTRIBUTING.md">Contributing</a> │ <a href="SUPPORT.md">Support</a> │ <a href="runner/CREDITS.md">Credits</a>
+  <a href="https://github.com/ERROR890/meridian/releases/latest">Download</a> │ <a href="#quick-start">Getting Started</a> │ <a href="docs/">Documentation</a> │ <a href="docs/INTEGRITY.md">Benchmark Integrity</a> │ <a href="CONTRIBUTING.md">Contributing</a> │ <a href="SUPPORT.md">Support</a> │ <a href="CREDITS.md">Credits</a>
 </p>
 
 **Uniform benchmarking & parity verification.**
@@ -392,14 +392,14 @@ Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-b
 
 ## License
 
-Copyright (C) 2026 ERROR890
+Copyright (C) 2026 ERROR890 and contributors. Upstream components retain their respective copyrights and license notices; see [CREDITS.md](CREDITS.md) and [runner/CREDITS.md](runner/CREDITS.md).
 
 Meridian is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 only (`GPL-3.0-only`). It is distributed without any warranty. See [LICENSE](LICENSE) for the full text.
 
-**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Meridian, called Dora Bench until v0.2.0-rc3a, grew out of that app; its code here is our own.
+**ScikuVRC** created the original [LUNA Benchmark Studio](https://github.com/ScikuVRC/luna-benchmark-studio). Meridian (called Dora Bench until v0.2.0-rc3a) grew out of that app and also adapts preflight, freecam, audit, and family detection code from [DatUub/activity-workbench](https://github.com/DatUub/activity-workbench) (`GPL-3.0-or-later`) in its live `src-tauri` code path. See [CREDITS.md](CREDITS.md) for the full attribution and modification record.
 
-The flight program `meridian-runner` is our own. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHook VI](https://github.com/modpapi/scripthook-vi) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The camera paths of `meridian-city` are by ERROR890 and BZRK.
+The flight program `meridian-runner` is Meridian's native Rust runner (`0.2.2`). Its script hook, camera, and addresses build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), [ScriptHookVI](https://github.com/nanoeray/ScriptHookVI) (MIT) and its NativeDB copy (CC BY 4.0), and [VIper](https://github.com/viper-community/viper) (LGPL-2.1-or-later). The camera paths of `meridian-city` are by ERROR890 and BZRK, and `meridian-heavy` (`sky-run` and `blast-plaza`) is by BZRK. [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where.
 
 Meridian v0.2 and v0.3 used a port of VIrage by The VIrage Team (GPL-3.0-or-later). Meridian v0.4.0 introduced our native flight runner. See [Legacy flights](docs/legacy-flights.md) for retired releases, historical source and guidance on comparing results.
 
-Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
+Bundled third-party files keep their own licenses: Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation), the embedded UI fonts Inter (`crates/meridian-egui/fonts/OFL-Inter.txt`, SIL OFL 1.1) and JetBrains Mono (`crates/meridian-egui/fonts/OFL-JetBrainsMono.txt`, SIL OFL 1.1), and the Activity Kit files under `assets/activity-kit` derived from the actiVIty program's kit (including its save files).

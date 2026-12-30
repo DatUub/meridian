@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from DatUub/activity-workbench (GPL-3.0-or-later) and modified by
+// Meridian contributors (2026-12-22–2026-12-29). See CREDITS.md.
+//
 // Freecam flight support for Meridian: build the parity environment for a
 // flyover run, guard the cache wipe, and read the run folder back. This
 // module never starts a process.

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from DatUub/activity-workbench (GPL-3.0-or-later) and modified by
+// Meridian contributors (2026-12-22–2026-12-28). See CREDITS.md.
+
 //! Build-family detection and environment isolation helpers.
 //!
 //! Families group builds that share an environment variable prefix. Unknown

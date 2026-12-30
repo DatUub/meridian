@@ -109,6 +109,7 @@ jobs:
           version=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           mkdir out
           cp target/release/bundle/appimage/*.AppImage "out/Meridian-$version-linux-x86_64.AppImage"
+          cp LICENSE CREDITS.md crates/meridian-egui/fonts/OFL-Inter.txt crates/meridian-egui/fonts/OFL-JetBrainsMono.txt out/
           (cd out && sha256sum *.AppImage | tee SHA256SUMS.txt)
 
       - name: Start it

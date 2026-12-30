@@ -319,21 +319,62 @@ function Set-NoDriverProfile([string]$src) {
     }
     $done
 }
+$script:DoraVcVarsLoaded = $false
+function Import-VcVars([string]$path) {
+    if ($script:DoraVcVarsLoaded) { return }
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Visual Studio C++ build tools were not found (vcvars64.bat is missing).' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c "call "' + ($path -replace '"', '""') + '" >nul && set"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw 'Could not start cmd.exe for the Visual Studio build environment.' }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "Visual Studio build environment failed (exit $($proc.ExitCode)): $($stderr.Trim())" }
+    foreach ($line in ($stdout -split "`r?`n")) {
+        if ($line -match '^(?<name>[^=]+)=(?<value>.*)$') {
+            $name = $Matches['name']
+            $value = $Matches['value']
+            if ($name -and $name[0] -ne '=') {
+                try { [Environment]::SetEnvironmentVariable($name, $value, 'Process') } catch { }
+            }
+        }
+    }
+    $script:DoraVcVarsLoaded = $true
+}
+
 function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
-    $lk = if ($locked) { ' --locked' } else { '' }
-    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $src + '" && cargo build --release' + $lk + ' -p ' + $pkg + ' > "' + $blog + '" 2>&1'
-    $p = Start-Process cmd.exe -ArgumentList '/d', '/s', '/c', "`"$cmdLine`"" -NoNewWindow -PassThru
+    if ($pkg -cnotmatch '^[A-Za-z0-9_-]+$') { throw "Invalid Cargo package name '$pkg'." }
+    Import-VcVars $vcvars
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) { throw 'cargo was not found on PATH.' }
+    $cargoArgs = @('build', '--release')
+    if ($locked) { $cargoArgs += '--locked' }
+    $cargoArgs += @('-p', $pkg)
+    $outLog = "$blog.stdout"
+    $p = Start-Process -FilePath $cargo.Source -ArgumentList $cargoArgs -WorkingDirectory $src -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $blog
     $null = $p.Handle
     $t0 = Get-Date
     while (-not $p.HasExited) {
         Start-Sleep -Seconds 5
         $n = 0
-        if (Test-Path $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+        if (Test-Path -LiteralPath $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
         Write-Host ("`r       {0} min, {1} parts compiled   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
     }
     Write-Host ''
     $p.WaitForExit()
-    $p.ExitCode
+    $code = $p.ExitCode
+    if (Test-Path -LiteralPath $outLog) {
+        $stdout = [IO.File]::ReadAllText($outLog)
+        if ($stdout) { [IO.File]::AppendAllText($blog, $stdout) }
+        Remove-Item -LiteralPath $outLog -Force -ErrorAction SilentlyContinue
+    }
+    return $code
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -562,6 +603,9 @@ foreach ($b in $chosen) {
         # What kind of build it is.
         $pk = Find-Package $src
         if (-not $pk) { throw "no program found in its source (no Rust package with a main program), so the kit can't run it yet. Tell the actiVIty team." }
+        if ($pk.Package -cnotmatch '^[A-Za-z0-9_-]+$' -or $pk.Bin -cnotmatch '^[A-Za-z0-9_-]+$') {
+            throw "its Cargo.toml has an invalid package or binary name."
+        }
         $isAuto = $b.Launcher -eq 'auto'
         if (-not $isAuto -and -not $Profiles.ContainsKey($b.Launcher)) { throw "its launcher '$($b.Launcher)' isn't in this kit." }
         Ok "$($pk.Family) family, program $($pk.Bin).exe$(if ($pk.Prefix -notin 'LARP', 'VICTORY') { ", settings names $($pk.Prefix)_*" })"

@@ -502,6 +502,7 @@ fn allowed_file(name: &str) -> bool {
     let parts: Vec<_> = name.split('/').collect();
     match parts.as_slice() {
         ["freecam.json" | "gate_receipt.json" | "background.json" | "out-of-memory.json"] => true,
+        ["warmup" | "measured", "load.csv"] => true,
         ["warmup" | "measured", run, rest @ ..] if *run == "run" || (run.len() == 25 && run.starts_with("20")
             && run.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b'T' | b'Z' | b'-'))) =>
             matches!(rest, ["result.json" | "run.json" | "frames.csv" | "presents.csv" | "camera.log" | "victory.log"
@@ -541,9 +542,28 @@ fn private_csv(body: &[u8]) -> io::Result<Vec<u8>> {
 fn private_csv_and_prefix_exclusion() {
     assert!(!allowed_file("measured/run/pfx/drive_c/victory.log"));
     assert!(!allowed_file("measured/run/private.txt"));
+    assert!(allowed_file("warmup/load.csv"));
+    assert!(allowed_file("measured/load.csv"));
     assert_eq!(private_csv(b"User Name,hostname,time\njoe,pc,1.0\n").unwrap(), b"User Name,hostname,time\n<private>,<private>,1.0\n");
     let clean = private_csv(b"label,time\n\"/home/stranger/file, test\",1.020\n").unwrap();
     assert_eq!(String::from_utf8(clean).unwrap(), "label,time\n\"/home/<user>/file, test\",1.020\n");
+}
+
+#[test]
+fn load_csv_is_included_in_the_exported_zip() {
+    use std::io::Read as _;
+    let dir = crate::build_repairs::ScratchFolder::new("flightzipload").unwrap();
+    let flight = dir.0.join("20261226T010203Z-demo-series-s");
+    fs::create_dir_all(flight.join("measured")).unwrap();
+    fs::write(flight.join("freecam.json"), r#"{"status":"complete","complete":true}"#).unwrap();
+    let body = format!("{}\n1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\n", crate::flight_load::HEADER);
+    fs::write(flight.join("measured").join(crate::flight_load::FILE), &body).unwrap();
+    let metadata = Metadata { build_info: json!({"name": "demo"}), pc_info: json!({}) };
+    let (zip, _) = write_with(&flight, &metadata).unwrap();
+    let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    let mut text = String::new();
+    archive.by_name("measured/load.csv").unwrap().read_to_string(&mut text).unwrap();
+    assert_eq!(text, body);
 }
 
 fn has_extension(file: &Path, list: &[&str]) -> bool {

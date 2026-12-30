@@ -5042,7 +5042,7 @@ fn patch_start_bench_nvidia_heap_text(original: &str) -> String {
     }
     let env_anchor = "$env:BENCH_RUN_CODE = $Code\n";
     let env_replacement = "$env:BENCH_RUN_CODE = $Code\nif ($NvidiaHeapMb -gt 0) { $env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb }\n";
-    if !text.contains("BENCH_NVIDIA_HEAP_MB") && text.contains(env_anchor) {
+    if !text.contains("$env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb") && text.contains(env_anchor) {
         text = text.replacen(env_anchor, env_replacement, 1);
     }
     let hashtable_anchor = "        $a = @{ Name = $next.Name; Play = (Resolve-Kit $f[1]); Proc = $f[2]; WorldTimeout = [int]$f[5]; Console = $next.Console }\n";
@@ -8271,6 +8271,32 @@ mod tests {
         let _ = finalize_result_zip(&zip_path);
         let entries_after = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
         assert_eq!(entries_before, entries_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_result_zip_marks_a_completed_passing_run_publishable() {
+        let dir = std::env::temp_dir().join(format!("dora-finalize-pass-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let zip_path = dir.join("passed_run.zip");
+        let gates = json!({
+            "G1": {"status": "PASS"}, "G2": {"status": "PASS"},
+            "G3": {"status": "PASS"}, "G4": {"status": "PASS"},
+            "Item5": {"status": "PASS"}, "Parity": {"status": "PASS"}
+        });
+        write_test_zip(&zip_path, &[
+            ("gate_receipt.json", json!({"overall": "PASS", "runStatus": "COMPLETED", "gates": gates, "parity": {"status": "PASS"}}).to_string()),
+            ("run_summary.json", json!({"overallStatus": "COMPLETED"}).to_string()),
+            ("build-info.json", json!({"name": "demo", "commit": "0123456789abcdef"}).to_string()),
+        ]);
+
+        let (notes, _) = finalize_result_zip(&zip_path);
+        assert!(notes.iter().any(|n| n.contains("publishable yes")), "{:?}", notes);
+        let marker: Value = serde_json::from_str(&fs::read_to_string(dir.join("passed_run.ready")).expect("ready marker")).expect("marker json");
+        assert_eq!(marker["verdict"], "PASS");
+        assert_eq!(marker["status"], "Completed");
+        assert_eq!(marker["publishable"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 

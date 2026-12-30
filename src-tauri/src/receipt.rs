@@ -157,7 +157,7 @@ pub fn parse_gate_receipt(value: &serde_json::Value) -> Option<ReceiptSummary> {
         }
     }
 
-    let eligible = run_status.as_deref() == Some("COMPLETED") && reasons.is_empty()
+    let eligible = run_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("COMPLETED")) && reasons.is_empty()
         && ["G1", "G2", "G3", "G4", "Item5"].iter().all(|key| value["gates"][*key]["status"] == "PASS")
         && value["parity"].get("status").is_none_or(|status| status == "PASS");
     let overall = if overall == Some(Verdict::Pass) && !eligible {
@@ -363,8 +363,8 @@ pub fn write_ready_marker(
         .unwrap_or_default();
 
     let verdict = receipt.and_then(|r| r.overall);
-    let publishable = complete && status == "COMPLETED" && verdict == Some(Verdict::Pass)
-        && receipt.is_some_and(|r| r.run_status.as_deref() == Some("COMPLETED") && r.reasons.is_empty());
+    let publishable = complete && status.eq_ignore_ascii_case("COMPLETED") && verdict == Some(Verdict::Pass)
+        && receipt.is_some_and(|r| r.run_status.as_deref().is_some_and(|status| status.eq_ignore_ascii_case("COMPLETED")) && r.reasons.is_empty());
     let marker = ReadyMarker {
         schema: 1,
         build: build.to_string(),

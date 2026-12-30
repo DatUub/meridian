@@ -113,7 +113,7 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
         })
         .into_owned();
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
-        r#"(?i)(?:/[^\s"<>\\,;]+)?/(?:compatdata/\d+/pfx|\.wine|drive_c)(?:/[^\s"<>\\,;]*)?"#));
+        r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
     text = PREFIX.replace_all(&text, "<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
@@ -145,12 +145,6 @@ fn private_names() -> Vec<String> {
         .map(|value| last(&value))
         .filter(|name| name.chars().count() >= 3 && !COMMON.contains(&name.to_lowercase().as_str()))
         .collect();
-    #[cfg(target_os = "linux")]
-    for key in ["USER", "LOGNAME", "HOSTNAME"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() { names.push(value); }
-        }
-    }
     names.sort_by_key(|name| std::cmp::Reverse(name.len()));
     names.dedup();
     names
@@ -474,4 +468,8 @@ mod tests {
 fn linux_identity_and_prefix_are_private() {
     let text = clean("/home/stranger/file alice myhost /games/compatdata/42/pfx/drive_c/private", &["alice".into(), "myhost".into()]);
     for secret in ["stranger", "alice", "myhost", "private"] { assert!(!text.contains(secret), "{text}"); }
+    let windows_prefix = clean(r"C:\Users\bob\SteamLibrary\steamapps\compatdata\42\pfx\drive_c\private", &[]);
+    assert!(!windows_prefix.contains("bob") && !windows_prefix.contains("SteamLibrary") && !windows_prefix.contains("compatdata") && !windows_prefix.contains("private"), "{windows_prefix}");
+    let json_prefix = clean(r#"{"path":"C:\\Users\\bob\\SteamLibrary\\steamapps\\compatdata\\42\\pfx\\drive_c\\private"}"#, &[]);
+    assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
 }

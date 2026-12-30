@@ -3,7 +3,8 @@
 //! work out the statistics.
 
 use std::io::Read;
-use std::path::PathBuf;
+#[cfg(test)]
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};

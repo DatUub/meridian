@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Adapted from DatUub/activity-workbench (GPL-3.0-or-later) and modified by
+// Meridian contributors (2026-12-22–2026-12-29). See CREDITS.md.
+
 //! Check a benchmark run's game logs for proof of a fair run (Gate Rubric v3).
 //!
 //! The audit builds a gate receipt: G1 pipeline compilation (G1a waits,

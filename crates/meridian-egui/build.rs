@@ -48,12 +48,12 @@ fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let runner = root.join("runner");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let bundle = out
+    let profile = out
         .ancestors()
         .find(|p| p.file_name().is_some_and(|name| name == "build"))
         .and_then(Path::parent)
-        .expect("Cargo profile directory above build/")
-        .join("runner");
+        .expect("Cargo profile directory above build/");
+    let bundle = profile.join("runner");
     for file in [
         "src",
         "routes",
@@ -97,6 +97,15 @@ fn main() {
     );
     for name in ["meridian-runner.exe", "runner_camera.dll"] {
         stage(&artifacts.join("release").join(name), &bundle.join(name));
+    }
+    for name in ["LICENSE", "CREDITS.md"] {
+        stage(&root.join(name), &profile.join(name));
+    }
+    for name in ["OFL-Inter.txt", "OFL-JetBrainsMono.txt"] {
+        stage(
+            &root.join("crates/meridian-egui/fonts").join(name),
+            &profile.join(name),
+        );
     }
     for name in ["LICENSE", "CREDITS.md", "SOURCES.md"] {
         stage(&runner.join(name), &bundle.join(name));

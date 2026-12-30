@@ -7,6 +7,10 @@ use crate::{
 use eframe::egui::{self, Label, RichText, Ui};
 use serde_json::{json, Value};
 
+/// The native egui front end has no Tauri updater runtime. Keep that visible instead of
+/// omitting the App Updates controls that the Tauri front end shows.
+const NATIVE_UPDATES_UNAVAILABLE: &str = "In-app updates are disabled in the native egui build. Download the latest Meridian ZIP from GitHub Releases and replace this folder by hand.";
+
 #[derive(Default)]
 pub(crate) struct SettingsUi {
     original: Value,
@@ -356,6 +360,15 @@ impl MeridianApp {
                 ui.monospace(s(settings, key));
             }
         });
+        widgets::card(ui, p, |ui| {
+            widgets::heading(ui, p, "App Updates", 14.);
+            ui.label(format!("Installed version: v{}", s(&self.snapshot, "version")));
+            widgets::muted(ui, p, NATIVE_UPDATES_UNAVAILABLE, 12.);
+            ui.horizontal(|ui| {
+                let _ = widgets::small_button(ui, p, "Check for updates", ButtonKind::Secondary, false);
+                let _ = widgets::small_button(ui, p, "Install update and restart", ButtonKind::Secondary, false);
+            });
+        });
         if previous_theme != draft["theme"] {
             let preview = json!({"settings":{"theme":draft["theme"]},"themes":self.snapshot["themes"]});
             self.palette = crate::theme::Palette::from_snapshot(&preview);
@@ -395,4 +408,10 @@ fn changing_a_path_does_not_change_consent_or_disk_guard() {
     assert_eq!(changes(&original, &draft).unwrap(), json!({"game":"new"}));
     draft["disk_guard_gb"] = json!("NaN");
     assert!(changes(&original, &draft).is_err());
+}
+
+#[test]
+fn native_app_updates_are_explicitly_disabled() {
+    assert!(NATIVE_UPDATES_UNAVAILABLE.contains("disabled"));
+    assert!(NATIVE_UPDATES_UNAVAILABLE.contains("GitHub Releases"));
 }

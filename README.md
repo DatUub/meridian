@@ -364,16 +364,18 @@ Build the native Windows UI and companion tools with `cargo build --release --lo
 
 ## In-app updates
 
-**Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
+In the Tauri front end, **Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
 
-The updater expects public key ID `941DA758C5244BE8`. Keep signing credentials offline and outside the repository. On a trusted Windows x64 host, prepare the locked tools before making credentials available.
+The native egui front end does not host the Tauri updater runtime. Its **Settings > App Updates** card is explicitly disabled and points to the GitHub Releases download instead of silently omitting or faking the check and install controls.
+
+The updater expects public key ID `941DA758C5244BE8`. Keep signing credentials offline and outside the repository. On a trusted Windows x64 host, prepare the locked tools in a separate process before making credentials available:
 
 ```powershell
-npm ci --prefix tools/signer --ignore-scripts --no-audit
+tools/prepare-signer.ps1
 cargo build --locked -p meridian --example verify_update
 ```
 
-After the final build, run `tools/sign-release.ps1` interactively with `-Version` and `-KeyPath`. Add `-Beta` for the opt-in channel. Enter the password at the signer prompt. The script verifies the update ZIP against the configured public key before creating the manifest.
+After the final build, run `tools/sign-release.ps1` interactively with `-Version` and `-KeyPath`. Add `-Beta` for the opt-in channel. It requires the prepared signer, asks for a non-empty password for a password-protected signing key, and does not put the password on the command line. The script verifies the update ZIP against the configured public key before creating the manifest.
 
 Attach both zips and the `.sig` to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
 

@@ -7,29 +7,24 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $zip = Join-Path $root "out\Meridian-$Version-update-win-x64.zip"
 $signerRoot = Join-Path $PSScriptRoot 'signer'
-if (-not (Test-Path -LiteralPath (Join-Path $signerRoot 'package-lock.json') -PathType Leaf)) {
-    throw 'The locked signer package-lock.json is missing.'
-}
-$npm = Get-Command npm -ErrorAction SilentlyContinue
-if (-not $npm) { throw 'npm is needed to install the locked signer dependencies.' }
-# Install exactly the locked dependency tree before any signing credential is read.
-& $npm.Source ci --prefix $signerRoot --ignore-scripts --no-audit --no-fund
-if ($LASTEXITCODE -ne 0) { throw 'Could not install the locked signer dependencies.' }
-$signer = Join-Path $signerRoot 'node_modules\@tauri-apps\cli-win32-x64-msvc\cli.win32-x64-msvc.node'
 $cli = Join-Path $signerRoot 'node_modules\@tauri-apps\cli'
-foreach ($folder in $cli, (Split-Path $signer)) {
-    if ((Get-Content -Raw -LiteralPath (Join-Path $folder 'package.json') | ConvertFrom-Json).version -cne '2.9.6') {
-        throw 'The locked signer dependencies did not install the expected version.'
-    }
+$signer = Join-Path $signerRoot 'node_modules\@tauri-apps\cli-win32-x64-msvc\cli.win32-x64-msvc.node'
+if (-not (Test-Path -LiteralPath $cli -PathType Container) -or -not (Test-Path -LiteralPath $signer -PathType Leaf)) {
+    throw 'Run tools/prepare-signer.ps1 before signing.'
 }
-if (-not (Test-Path -LiteralPath $signer -PathType Leaf)) { throw 'Native signer missing.' }
+if (-not (Test-Path -LiteralPath $KeyPath -PathType Leaf)) { throw 'The signing key file was not found.' }
+if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) { throw 'The update ZIP was not found.' }
 if (Test-Path -LiteralPath "$zip.sig") { throw 'Move the old signature aside before signing.' }
 if ([Console]::IsInputRedirected) { throw 'Use an interactive terminal for the signer password prompt.' }
 Push-Location $root
 try {
     Remove-Item Env:TAURI_SIGNING_PRIVATE_KEY, Env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
     Remove-Item Env:TAURI_PRIVATE_KEY, Env:TAURI_PRIVATE_KEY_PASSWORD -ErrorAction SilentlyContinue
-    $password = Read-Host 'Signing password (press Enter only for an unencrypted key)' -AsSecureString
+    $password = Read-Host 'Signing key password' -AsSecureString
+    if ($password.Length -eq 0) {
+        $password.Dispose()
+        throw 'A non-empty signing key password is required.'
+    }
     $buffer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($password)
     try {
         $env:TAURI_PRIVATE_KEY_PASSWORD = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($buffer)

@@ -87,7 +87,7 @@ function Get-ActivitySiteId($Info, [string]$Fallback) {
 }
 $buildKey = $Name -replace '-(ss|sx)(-[^-]+)?$', ''
 $console = if ($Name -match '-sx(-|$)') { 'sx' } else { 'ss' }
-$runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] } else { '' }
+$runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] -replace '[^A-Za-z0-9._-]', '_' } else { '' }
 $biFile = Join-Path $BuildsDir "build-info\$buildKey.json"
 $siteId = $buildKey
 $siteVersion = ''

@@ -39,6 +39,7 @@ if ((Get-PSDrive C).Free -lt 8GB) { New-Item -ItemType File -Force (Join-Path $P
 $pauseFile = Join-Path $PSScriptRoot '..\PAUSE'
 if (Test-Path $pauseFile) { Write-Host "$(Get-Date -Format HH:mm:ss) paused before $Tag (remove PAUSE to go on)"; while (Test-Path $pauseFile) { Start-Sleep 5 }; Write-Host "$(Get-Date -Format HH:mm:ss) resumed" }
 if (-not $PresentMon) { $PresentMon = $BenchPresentMon }
+$null = Assert-PresentMon -Path $PresentMon
 $pkg = Split-Path -Parent $GameExe
 $shots = Join-Path $Out "shots_$Tag"
 New-Item -ItemType Directory -Force -Path $Out, $shots | Out-Null
@@ -310,20 +311,27 @@ function Clear-OrphanBenchEtwSessions {
 # A game exe at a drive root (D:\) would scan the whole drive, and protected folders such as
 # D:\$RECYCLE.BIN throw PermissionDenied: skip the scan there (a fixed line, so the compare below still binds) and ignore unreadable folders.
 $snap = { if ([IO.Path]::GetPathRoot($pkg) -eq $pkg.TrimEnd('\') + '\') { return 'drive root: not scanned' }; Get-ChildItem -LiteralPath $pkg -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
+if ($Proc -cnotmatch '^[A-Za-z0-9._-]+$' -or $Proc -in '.','..') {
+    throw "Refusing invalid process name '$Proc'."
+}
 $before = & $snap
-Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
 # A crashed game can take a while to go (crash dump): wait until none is left, so this run never
 # picks up the last one's process.
 $gone = Get-Date
-while ((Get-Process $Proc -ErrorAction SilentlyContinue) -and ((Get-Date) - $gone).TotalSeconds -lt 60) {
-    Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500
+while ((Get-Process -Name $Proc -ErrorAction SilentlyContinue) -and ((Get-Date) - $gone).TotalSeconds -lt 60) {
+    Get-Process -Name $Proc -ErrorAction SilentlyContinue | Stop-Process -Force; Start-Sleep -Milliseconds 500
 }
 . (Join-Path $PSScriptRoot 'launch_env.ps1')
 foreach ($k in @($DataEnv) + @($ExtraEnv | ForEach-Object { ($_ -split '=', 2)[0] } | Where-Object { $_ })) {
     if (-not (Test-BenchVariable $k)) { throw "'$k' is no switch of a build and is not set." }
 }
 Set-Item "Env:$DataEnv" $DataDir
-$extra = @(foreach ($e in $ExtraEnv) { $k, $v = $e -split '=', 2; if ($k) { Set-Item "Env:$k" $v; $k } })
+$extra = @(foreach ($e in $ExtraEnv) {
+    $k, $v = $e -split '=', 2
+    if (-not $k) { continue }
+    [Environment]::SetEnvironmentVariable($k, $v, 'Process'); $k
+})
 # The same again for launchers that clear their own variables first: launch_env.ps1 applies these last.
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }
@@ -453,6 +461,7 @@ while ($true) {
                 # (19 Dec) A recording session of ours left by a run that was stopped half way makes the next ones lose their events.
                 try { logman query -ets 2>$null | ForEach-Object { if ($_ -match '^(Bench_\S+)\s') { logman stop $Matches[1] -ets 2>$null | Out-Null } } } catch {}
                 try {
+                    $null = Assert-PresentMon -Path $PresentMon
                     $pm = Start-Process $PresentMon -ArgumentList '--process_id', $p.Id, '--timed', $Seconds, '--terminate_after_timed',
                         '--terminate_on_proc_exit', '--no_console_stats', '--output_file', "`"$framesCsv`"", '--session_name', "Bench_$Tag",
                         '--stop_existing_session' -WindowStyle Hidden -PassThru -RedirectStandardError "$Out\$Tag.presentmon.log"

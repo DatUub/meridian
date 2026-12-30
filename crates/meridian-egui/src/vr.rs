@@ -89,12 +89,18 @@ pub fn cached_runtime_probe() -> RuntimeProbe {
 }
 
 pub fn detect_openxr_runtime() -> RuntimeProbe {
+    use std::io::Read as _;
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     let Some((path, source)) = active_runtime_manifest() else {
         return RuntimeProbe::synthetic();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return RuntimeProbe::synthetic();
     };
+    let mut text = String::new();
+    if file.take(MAX_MANIFEST_BYTES).read_to_string(&mut text).is_err() {
+        return RuntimeProbe::synthetic();
+    }
     parse_runtime_manifest(&text, source).unwrap_or_else(RuntimeProbe::synthetic)
 }
 

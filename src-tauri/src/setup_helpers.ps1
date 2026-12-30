@@ -29,24 +29,35 @@ function Invoke-DoraNative([string]$src, [string]$pkg, [string]$blog, [bool]$loc
     $native = Join-Path $src 'native'
     if (-not (Test-Path -LiteralPath (Join-Path $native 'Cargo.toml'))) { return $null }
     $log = "$blog.native"
+    $outLog = "$log.stdout"
     $target = 'x86_64-pc-windows-msvc'
-    $lk = if ($locked) { ' --locked' } else { '' }
-    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $native + '" && cargo build --release' + $lk + ' -p darner-native --target ' + $target + ' > "' + $log + '" 2>&1'
+    Import-VcVars $vcvars
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) { throw 'cargo was not found on PATH.' }
+    $cargoArgs = @('build', '--release')
+    if ($locked) { $cargoArgs += '--locked' }
+    $cargoArgs += @('-p', 'darner-native', '--target', $target)
     Write-Host '       compiling darner-native ...'
-    $p = Start-BuildProcess 'cmd.exe' "/d /s /c `"$cmdLine`"" "$log.cmd" "$log.cmd.err" $src
+    Push-Location -LiteralPath $native
+    try { $p = Start-BuildProcess $cargo.Path ($cargoArgs -join ' ') $outLog $log $src } finally { Pop-Location }
     $t0 = Get-Date
     try {
         while (-not $p.HasExited) {
             Start-Sleep -Seconds 5
             $n = 0
-            if (Test-Path $log) { $n = @(Select-String -LiteralPath $log -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+            if (Test-Path -LiteralPath $log) { $n = @(Select-String -LiteralPath $log -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
             Write-Host ("`r       {0} min, {1} parts compiled (darner-native)   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
         }
     } finally { Stop-BuildProcess $p }   # Ctrl+C does not reach it by itself
     Write-Host ''
     $p.WaitForExit()
+    if (Test-Path -LiteralPath $outLog) {
+        $stdout = [IO.File]::ReadAllText($outLog)
+        if ($stdout) { [IO.File]::AppendAllText($log, $stdout) }
+        Remove-Item -LiteralPath $outLog -Force -ErrorAction SilentlyContinue
+    }
     if ($p.ExitCode -ne 0) {
-        if (Test-Path $log) { Copy-Item -LiteralPath $log -Destination $blog -Force }
+        if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination $blog -Force }
         return $p.ExitCode
     }
     $release = Join-Path $native "target\$target\release"

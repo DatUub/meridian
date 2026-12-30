@@ -352,8 +352,7 @@ cargo test --locked
 node --check ui/app.js
 node --check ui/frames.js
 cargo test --locked --manifest-path runner/Cargo.toml
-cargo build --release --locked -p meridian
-cargo build --release --locked --manifest-path runner/Cargo.toml
+cargo build --release --locked -p meridian-egui -p meridian --bins
 ```
 
 For a development launch without the Tauri CLI, run `cargo run -p meridian`. The frontend is plain static HTML/CSS/JS in `ui/`, embedded through `frontendDist` in `src-tauri/tauri.conf.json`; there is no npm build step. To fly from such a build, put the folder `runner` with `meridian-runner.exe`, `runner_camera.dll`, `tools`, `tracks` and `routes` beside the program. [docs/architecture.md](docs/architecture.md) shows how the parts fit together.
@@ -373,14 +372,16 @@ Build the native Windows UI and companion tools with `cargo build --release --lo
 
 **Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. The updates are the releases of Meridian by ERROR890: installing one replaces Macabre Bench Tool with the original app. Macabre Bench Tool makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the Meridian repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the app's folder, and restarts the app.
 
-The signing key is the one of Dora Bench (ID `941DA758C5244BE8`), so installed copies accept Meridian. The private key stays out of the repository and outside release zips. After building a release:
+The native egui front end does not host the Tauri updater runtime. Its **Settings > App Updates** card is explicitly disabled and points to the GitHub Releases download instead of silently omitting or faking the check and install controls.
+
+The updater expects public key ID `941DA758C5244BE8`. Keep signing credentials offline and outside the repository. On a trusted Windows x64 host, prepare the locked tools in a separate process before making credentials available:
 
 ```powershell
-npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --app-version <version> Meridian-<version>-update-win-x64.zip
-python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
-# For opt-in beta channel releases:
-python tools/package.py manifest --beta Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
+tools/prepare-signer.ps1
+cargo build --locked -p meridian --example verify_update
 ```
+
+After the final build, run `tools/sign-release.ps1` interactively with `-Version` and `-KeyPath`. Add `-Beta` for the opt-in channel. It requires the prepared signer, asks for a non-empty password for a password-protected signing key, and does not put the password on the command line. The script verifies the update ZIP against the configured public key before creating the manifest.
 
 Attach both zips and the `.sig` to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
 
@@ -399,7 +400,7 @@ Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-b
 
 ## License
 
-Copyright (C) 2026 ERROR890
+Copyright (C) 2026 ERROR890 and contributors. Upstream components retain their respective copyrights and license notices; see [CREDITS.md](CREDITS.md) and [runner/CREDITS.md](runner/CREDITS.md).
 
 Parts adapted from [Activity Workbench](https://github.com/DatUub/activity-workbench): Copyright (C) 2026 DatUub
 
@@ -413,4 +414,4 @@ The flight program `meridian-runner` was written for Meridian. Its script hook, 
 
 Meridian v0.2 and v0.3 used a port of VIrage by The VIrage Team (GPL-3.0-or-later). Meridian v0.4.0 introduced our native flight runner. See [Legacy flights](docs/legacy-flights.md) for retired releases, historical source and guidance on comparing results.
 
-Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
+Bundled third-party files keep their own licenses: Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation), the embedded UI fonts Inter (`crates/meridian-egui/fonts/OFL-Inter.txt`, SIL OFL 1.1) and JetBrains Mono (`crates/meridian-egui/fonts/OFL-JetBrainsMono.txt`, SIL OFL 1.1), and the Activity Kit files under `assets/activity-kit` derived from the actiVIty program's kit (including its save files).

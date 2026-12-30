@@ -19,6 +19,37 @@ param(
 if ([Console]::IsOutputRedirected) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {} }
 $dir = $PSScriptRoot
 
+# Rejects reparse points on a path and its parents; existing directories are checked recursively too.
+function Assert-SafeTree([string]$Path, [switch]$ParentsOnly, [switch]$AllowMissing) {
+    $full = [IO.Path]::GetFullPath($Path)
+    for ($part = $full; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        $attrs = $null
+        try { $attrs = [IO.File]::GetAttributes($part) } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
+        if ($null -ne $attrs) {
+            if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $part" }
+        } elseif (-not $AllowMissing) {
+            throw "Path not found: $part"
+        }
+    }
+    if ($ParentsOnly -or -not [IO.Directory]::Exists($full)) { return }
+    foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($full)) {
+        $attrs = [IO.File]::GetAttributes($child)
+        if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $child" }
+        if ($attrs -band [IO.FileAttributes]::Directory) { Assert-SafeTree $child }
+    }
+}
+
+function Get-SafeElevatedPath([string]$Name, [string]$Value, [string]$Kind) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw "$Name is empty." }
+    if ($Value.IndexOfAny([char[]]@([char]0, [char]10, [char]13)) -ge 0) { throw "$Name contains an invalid character." }
+    if (-not [IO.Path]::IsPathRooted($Value)) { throw "$Name must be an absolute path." }
+    $full = [IO.Path]::GetFullPath($Value)
+    if ($Kind -eq 'dir' -and -not [IO.Directory]::Exists($full)) { throw "$Name does not name an existing folder." }
+    if ($Kind -eq 'file' -and -not [IO.File]::Exists($full)) { throw "$Name does not name an existing file." }
+    Assert-SafeTree $full -ParentsOnly
+    return $full
+}
+
 # Checks fair\switches.json: non-empty (48 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
 # and resolution with series-s and series-x. Returns { Ok, Reason, Count }. -Path lets a test point it at a copy.
 function Test-BenchSwitches {
@@ -110,45 +141,89 @@ if (-not $priv.Ok) {
     }
     $env:BENCH_ELEVATED_RETRY = '1'
     $logDir = Join-Path $env:TEMP 'DoraBench'
-    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    if ([IO.File]::Exists($logDir)) { throw "The elevated log path is a file: $logDir" }
+    Assert-SafeTree $logDir -AllowMissing -ParentsOnly
+    if (-not [IO.Directory]::Exists($logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+    Assert-SafeTree $logDir
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $elevLog = Join-Path $logDir ("elevated-" + $stamp + ".log")
     $donePath = $elevLog + '.done'
+    Assert-SafeTree $elevLog -AllowMissing
+    Assert-SafeTree $donePath -AllowMissing
     $psExe = (Get-Process -Id $PID).Path
     if (-not $psExe) { $psExe = 'powershell.exe' }
-    # Text for a string in single quotes. PowerShell ends one at ' and also at the four typographic single quotes, so
-    # each of them is doubled: the rest of a folder's name would run as a command, with administrator rights.
-    function Get-Quoted([string]$Text) { "'" + ($Text -replace "(['\u2018-\u201B])", '$1$1') + "'" }
-    $psExeEsc = Get-Quoted $psExe
-    $scriptEsc = Get-Quoted $PSCommandPath
-    $logEsc = Get-Quoted $elevLog
-    $doneEsc = Get-Quoted $donePath
-    # Elevated processes launched by Start-Process -Verb RunAs get a new environment block, so
-    # forward every BENCH_* variable (game/build paths, profile, retry flag, ...) explicitly.
-    $envAssignments = New-Object System.Collections.Generic.List[string]
-    foreach ($envItem in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^BENCH_[A-Za-z0-9_]+$' } | Sort-Object Name)) {
-        $envAssignments.Add('$env:' + [string]$envItem.Name + ' = ' + (Get-Quoted $envItem.Value))
+    if ($SwitchesPath -or $PresentMonPath -or $env:BENCH_PRESENTMON) {
+        throw 'Custom switches or PresentMon test overrides cannot cross elevation. Use Performance Log Users instead.'
     }
-    $envAssignmentText = $envAssignments -join "`n"
-    $argLine = ''
-    if ($Code) { $argLine += " -Code $(Get-Quoted $Code)" }
-    if ($Only) { $argLine += " -Only $(Get-Quoted $Only)" }
-    if ($SwitchesPath) { $argLine += " -SwitchesPath $(Get-Quoted $SwitchesPath)" }
-    if ($PresentMonPath) { $argLine += " -PresentMonPath $(Get-Quoted $PresentMonPath)" }
+    # Only validated values go into the base64 payload; no value is interpolated into executable code.
+    $forward = @{}
+    foreach ($name in 'BENCH_BUILD_NAME','BENCH_COMMIT_ID','BENCH_ELEVATED_RETRY','BENCH_RUN_CODE','BENCH_EXTRA_ENV') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value) { continue }
+        if ($value -match '[\x00-\x1f]') { throw "$name contains an invalid character." }
+        if ($name -eq 'BENCH_RUN_CODE' -and $value -and $value -notmatch '^AV-[A-Z0-9]{4}-[A-Z0-9]{4}$') { throw 'BENCH_RUN_CODE is invalid.' }
+        $forward[$name] = $value
+    }
+    $profileValue = [Environment]::GetEnvironmentVariable('BENCH_PROFILE')
+    if ($null -ne $profileValue -and $profileValue.Trim() -ne '') {
+        if ($profileValue -notin @('series-s','series-x')) { throw 'BENCH_PROFILE must be series-s or series-x.' }
+        $forward['BENCH_PROFILE'] = $profileValue
+    }
+    $slugValue = [Environment]::GetEnvironmentVariable('BENCH_BUILD_SLUG')
+    if ($null -ne $slugValue -and $slugValue.Trim() -ne '') {
+        if ($slugValue -notmatch '^[A-Za-z0-9._-]+$' -or $slugValue -in '.','..') { throw 'BENCH_BUILD_SLUG is invalid.' }
+        $forward['BENCH_BUILD_SLUG'] = $slugValue
+    }
+    foreach ($item in @(
+        @('BENCH_BUILD_EXE','file'), @('BENCH_GAME_EXE','file'), @('BENCH_BUILD_DIR','dir'),
+        @('BENCH_RESULTS_DIR','dir'), @('BENCH_DATA_DIR','dir')
+    )) {
+        $value = [Environment]::GetEnvironmentVariable($item[0])
+        if ($null -eq $value -or $value.Trim() -eq '') { continue }
+        $forward[$item[0]] = Get-SafeElevatedPath $item[0] $value $item[1]
+    }
+    foreach ($name in 'BENCH_NVIDIA_HEAP_MB','BENCH_NVIDIA_HEAP_ACTIVE_MB') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value -or $value.Trim() -eq '') { continue }
+        if ($value -notmatch '^\d{1,5}$') { throw "$name must be a number." }
+        $forward[$name] = $value
+    }
+    $allowNoEtw = [Environment]::GetEnvironmentVariable('BENCH_ALLOW_NO_ETW')
+    if ($null -ne $allowNoEtw -and $allowNoEtw.Trim() -ne '') {
+        if ($allowNoEtw -notin @('0','1')) { throw 'BENCH_ALLOW_NO_ETW must be 0 or 1.' }
+        $forward['BENCH_ALLOW_NO_ETW'] = $allowNoEtw
+    }
+    $argv = @()
+    foreach ($name in 'Code','Only') {
+        $value = Get-Variable -Name $name -ValueOnly
+        if ($value) { $argv += "-$name"; $argv += [string]$value }
+    }
+    $payload = @{ exe=$psExe; script=$PSCommandPath; log=$elevLog; done=$donePath; env=$forward; argv=$argv } | ConvertTo-Json -Compress
+    $data = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $wrapper = @"
 `$ErrorActionPreference = 'Stop'
 `$ProgressPreference = 'SilentlyContinue'
-$envAssignmentText
+`$d = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json
+foreach (`$name in @([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -like 'BENCH_*' })) { [Environment]::SetEnvironmentVariable(`$name, `$null) }
+foreach (`$pair in `$d.env.PSObject.Properties) { [Environment]::SetEnvironmentVariable(`$pair.Name, `$pair.Value) }
+foreach (`$targetPath in @(`$d.log, `$d.done)) {
+    for (`$part = [IO.Path]::GetFullPath(`$targetPath); `$part; `$part = [IO.Path]::GetDirectoryName(`$part)) {
+        `$attrs = `$null
+        try { `$attrs = [IO.File]::GetAttributes(`$part) } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
+        if (`$null -ne `$attrs -and (`$attrs -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse point: `$part" }
+    }
+}
+`$argv = @(`$d.argv)
 `$rc = 1
 try {
-    & $psExeEsc -NoProfile -ExecutionPolicy Bypass -File $scriptEsc$argLine *>> $logEsc
+    & `$d.exe -NoProfile -ExecutionPolicy Bypass -File `$d.script @argv *>> `$d.log
     `$rc = `$LASTEXITCODE
     if (`$null -eq `$rc) { `$rc = 0 }
 } catch {
-    Add-Content -LiteralPath $logEsc -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
+    Add-Content -LiteralPath `$d.log -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
     `$rc = 1
 }
-Set-Content -LiteralPath $doneEsc -Value `$rc -Encoding ascii
+Set-Content -LiteralPath `$d.done -Value `$rc -Encoding ascii
 exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))

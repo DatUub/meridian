@@ -17,6 +17,7 @@ if ($help -and "$($help.StdOut)`n$($help.StdErr)" -match 'Usage:.*<[A-Z_]*EXE>')
     . (Join-Path $Kit 'scripts\launch_env.ps1')
     $options = @(if ("$($help.StdOut)`n$($help.StdErr)" -match '--console') { '--console', $benchConsole })
     $limit = 2400
+    if ($GameExe -match '["\r\n]') { throw "Invalid GameExe path." }
     $p = Start-Process -FilePath $exe -ArgumentList (@($info.prep, "`"$GameExe`"") + $options) -NoNewWindow -PassThru `
         -RedirectStandardOutput "$logs\prep.log" -RedirectStandardError "$logs\prep.log.err"
     $null = $p.Handle

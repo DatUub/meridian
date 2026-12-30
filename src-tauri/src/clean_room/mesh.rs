@@ -20,9 +20,7 @@ pub(super) fn evaluate(warm: &str, measured: &str) -> GateVerdict {
             }
         }
         e.fault |= pattern!(r"\b(record_clamp_at|parts_for)\b").is_match(log);
-        // The number must immediately follow the drop label.
-        for c in pattern!(r"dropped per frame:\s*([\d.]+)\s+indirect executions").captures_iter(log)
-        {
+        for c in pattern!(r"\bdropped_indirect_per_frame\s*[:=]\s*([\d.]+)").captures_iter(log) {
             e.fault |= c[1].parse::<f64>().is_ok_and(|n| n > 0.0);
         }
         for c in

@@ -607,7 +607,7 @@ mod parity {
     #[test]
     fn rt_violations_win_without_memory() {
         for fault in ["refused=3)", "geom=0/2/0", "why_sum=3 blas=0/0 tlas=2/3",
-                      "copies_without_source=1", "dispatches_dropped_not_ready=1"] {
+                      "missing_source_ops=1", "dispatches_dropped_not_ready=1"] {
             assert_eq!(rt::evaluate(RT, fault), Fail, "{fault}");
         }
     }
@@ -623,9 +623,8 @@ mod parity {
 
     #[test]
     fn sync_warnings_and_bypasses() {
-        let rate = "queues: waits a present passed unmet per frame: fence 0.00, memory value 0.00";
-        assert_eq!(sync::evaluate(&format!("INFO {rate}"), true, 2), Hold);
-        assert_eq!(sync::evaluate(&format!("WARN {rate}"), true, 2), Fail);
+        assert_eq!(sync::evaluate("unmet_wait_rate=0.00", true, 2), Hold);
+        assert_eq!(sync::evaluate("unmet_wait_rate=0.25", true, 2), Fail);
         for text in ["forced_wait", "held submission runs anyway", "a wait on the presenting queue was not met", "unmet_waits=1"] {
             assert_eq!(sync::evaluate(text, false, 0), Fail);
         }
@@ -636,8 +635,8 @@ mod parity {
         assert_eq!(mesh::evaluate(MESH, ""), Pass);
         assert_eq!(mesh::evaluate(MESH, "hardware_limit_clamps=1"), Hold);
         assert_eq!(mesh::evaluate(MESH, "internal_caps=1"), Fail);
-        assert_eq!(mesh::evaluate(MESH, "dropped per frame: 24 indirect executions"), Fail);
-        assert_eq!(mesh::evaluate(MESH, "dropped per frame: 24 without a host pipeline (0 being made), 84 indirect executions"), Pass);
+        assert_eq!(mesh::evaluate(MESH, "dropped_indirect_per_frame=24"), Fail);
+        assert_eq!(mesh::evaluate(MESH, "dropped_indirect_per_frame=0"), Pass);
         assert_eq!(mesh::evaluate("", &MESH.replace("=4", "=0")), Hold);
     }
 

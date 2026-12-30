@@ -81,10 +81,15 @@ fn unpack_within(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<
     let mut left = limits.all;
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        // Names in a ZIP have "/" on every system. With "\\" or ":" one means something else on Windows.
+        if entry.name().map_err(|e| e.to_string())?.contains([':', '\\']) { continue; }
         // `enclosed_name` is empty for entries that would land outside the target.
         let Some(relative) = entry.enclosed_name().filter(|_| entry.is_file()).and_then(|name| place(&name)) else {
             continue;
         };
+        if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) || goes_through_link(target, &relative) {
+            return Err(format!("{} in the ZIP would land outside its folder, so it was not used.", relative.display()));
+        }
         // What comes out is counted, not the size that the ZIP gives for it.
         let most = limits.one.min(left);
         let mut bytes = Vec::new();
@@ -109,9 +114,11 @@ fn goes_through_link(folder: &Path, relative: &Path) -> bool {
 }
 
 /// Copies the files of a folder over another one. Leaves a `.git` at its top alone.
+/// Refuses symlinks and reparse points on both source and destination.
 fn copy_files(from: &Path, to: &Path) -> Result<(), String> {
-    for entry in walkdir::WalkDir::new(from) {
+    for entry in walkdir::WalkDir::new(from).follow_links(false) {
         let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_symlink() { continue; }
         let relative = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
         if entry.file_type().is_file() && !relative.starts_with(".git") {
             if goes_through_link(to, relative) {
@@ -457,6 +464,9 @@ mod tests {
         let out = dir.0.join("out");
         unpack(&archive, &out, |name| (!name.ends_with("skip.txt")).then(|| name.to_owned())).unwrap();
         assert!(out.join("top/keep.txt").is_file());
+        for mapped in [PathBuf::from("../outside.txt"), dir.0.join("outside.txt")] {
+            assert!(unpack(&archive, &out, |_| Some(mapped.clone())).is_err());
+        }
         assert!(!out.join("top/skip.txt").exists() && !dir.0.join("outside.txt").exists());
     }
 

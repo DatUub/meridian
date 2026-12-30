@@ -8,10 +8,14 @@
 //! and starts that exe again. So the update archive has that layout, with Meridian.exe beside it.
 
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+#[cfg(not(windows))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+#[cfg(not(windows))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
@@ -23,8 +27,6 @@ const RELEASE_EXE: &str = "Meridian.exe";
 /// The name of the exe up to v0.2.0-rc3a. A folder that was updated from there still has it.
 const OLD_EXE: &str = "Dora-Bench.exe";
 const MAX_UPDATE_BYTES: usize = 512 * 1024 * 1024;
-const MAX_UPDATE_FILES: usize = 50_000;
-const MAX_UNPACKED_BYTES: u64 = 4 << 30;
 const STABLE_ENDPOINTS: [&str; 2] = [
     "https://raw.githubusercontent.com/ERROR890/meridian/updater/meridian-latest.json",
     "https://raw.githubusercontent.com/ERROR890/bench-rs/updater/meridian-latest.json",
@@ -47,28 +49,57 @@ fn is_release_download(url: &tauri::Url) -> bool {
         && ["/ERROR890/meridian/releases/download/", "/ERROR890/bench-rs/releases/download/"].iter().any(|start| url.path().starts_with(start))
 }
 
-const UPDATE_HELPER: &str = r#"param(
-    [Parameter(Mandatory=$true)][string]$Zip,
-    [Parameter(Mandatory=$true)][string]$Target,
-    [Parameter(Mandatory=$true)][string]$Exe,
-    [Parameter(Mandatory=$true)][int]$WaitPid,
-    [Parameter(Mandatory=$true)][string]$Log,
-    [int]$LockWait = 30
-)
+const UPDATE_HELPER: &str = concat!(r#"
 $ErrorActionPreference = 'Stop'
+"#, include_str!("safe_tree.ps1"), r#"
 function Write-Log([string]$Message) {
     try {
         Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format o), $Message)
     } catch { }
 }
-$stage = Join-Path ([IO.Path]::GetTempPath()) ("meridian-update-" + [Guid]::NewGuid().ToString("N"))
+$Stage = $env:MERIDIAN_UPDATE_STAGE
+$Sha256 = $env:MERIDIAN_UPDATE_SHA256
+$Target = $env:MERIDIAN_UPDATE_TARGET
+$Exe = $env:MERIDIAN_UPDATE_EXE
+$WaitPid = [int]$env:MERIDIAN_UPDATE_WAIT_PID
+$Log = $env:MERIDIAN_UPDATE_LOG
+$ProtectTarget = $env:MERIDIAN_UPDATE_PROTECT_TARGET -eq '1'
+$UntrustedSids = @()
+if ($env:MERIDIAN_UPDATE_UNTRUSTED_SIDS) {
+    $UntrustedSids = @($env:MERIDIAN_UPDATE_UNTRUSTED_SIDS -split ',' | Where-Object { $_ })
+}
+$LockWait = 30
 try {
+    if (-not $Stage -or -not (Test-Path -LiteralPath $Stage -PathType Container)) { throw "Staging folder is missing." }
+    Assert-SafeTree $Stage
+    Assert-NoUntrustedWrite -Path $Stage -ExtraSids $UntrustedSids
+    $archive = Join-Path $Stage "update.zip"
+    $payloadDir = Join-Path $Stage "payload"
+    Assert-SafeTree $archive
+    Assert-SafeTree $Target
+    Assert-SafeTree ([IO.Path]::GetDirectoryName($Log)) -ParentsOnly
+    if (Test-Path -LiteralPath $Log) { Assert-SafeTree $Log }
+    $safeLog = $true
+    if ($ProtectTarget) {
+        Assert-NoUntrustedWrite -Path $Target -ExtraSids $UntrustedSids
+        if (Test-Path -LiteralPath $Exe) { Assert-NoUntrustedWrite -Path $Exe -ExtraSids $UntrustedSids }
+    }
     Write-Log "waiting for process $WaitPid"
     try { Wait-Process -Id $WaitPid -Timeout 90 -ErrorAction Stop } catch { }
     Start-Sleep -Milliseconds 500
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Expand-Archive -LiteralPath $Zip -DestinationPath $stage -Force
-    $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $stage $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
+    if ($Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "Invalid expected update hash." }
+    if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "Update archive is missing." }
+    if (Test-Path -LiteralPath $payloadDir) { throw "Payload folder already exists." }
+    $initial = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($initial -ne $Sha256) { throw "Update archive changed after verification." }
+    New-Item -ItemType Directory -Path $payloadDir | Out-Null
+    Assert-SafeTree $payloadDir
+    Assert-SafeTree $archive
+    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($actual -ne $Sha256) { throw "Update archive changed before extraction." }
+    Expand-Archive -LiteralPath $archive -DestinationPath $payloadDir -Force
+    Assert-SafeTree $payloadDir
+    $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $payloadDir $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
     if (-not $payload) { throw "Update archive has no Meridian.exe" }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
     # A program that is still open cannot be replaced. This is found out before any file changes: an update that
@@ -81,25 +112,40 @@ try {
         if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
         Start-Sleep -Seconds 1
     }
-    & (Join-Path ([Environment]::SystemDirectory) "robocopy.exe") $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    Assert-SafeTree $Stage
+    Assert-SafeTree $Target
+    & (Join-Path ([Environment]::SystemDirectory) "robocopy.exe") $payload $Target /E /XJ /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
     # Shortcuts to the old name must not start an old version.
     $old = Join-Path $Target "Dora-Bench.exe"
     if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath (Join-Path $Target "Meridian.exe") -Destination $old -Force }
     $Exe = Join-Path $Target "Meridian.exe"
-    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
+    Assert-SafeTree $Exe
+    if ($ProtectTarget) {
+        Assert-NoUntrustedWrite -Path $Target -ExtraSids $UntrustedSids
+        Assert-NoUntrustedWrite -Path $Exe -ExtraSids $UntrustedSids
+    }
     Write-Log "updated $Target; starting $Exe"
+    Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
     Start-Process -FilePath $Exe -WorkingDirectory $Target
 } catch {
+    if (-not $safeLog) { exit 1 }
+    Assert-SafeTree $Target
     Write-Log ("FAILED: " + $_.Exception.Message)
-    try { Start-Process -FilePath $Exe -WorkingDirectory $Target } catch { }
+    try {
+        if ($ProtectTarget) {
+            Assert-NoUntrustedWrite -Path $Target -ExtraSids $UntrustedSids
+            if (Test-Path -LiteralPath $Exe) { Assert-NoUntrustedWrite -Path $Exe -ExtraSids $UntrustedSids }
+        }
+        if (Test-Path -LiteralPath $Exe) { Assert-SafeTree $Exe } else { Assert-SafeTree ([IO.Path]::GetDirectoryName($Exe)) -ParentsOnly }
+        Start-Process -FilePath $Exe -WorkingDirectory $Target
+    } catch { }
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($Stage -and (Test-Path -LiteralPath $Stage)) { Assert-SafeTree $Stage; Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-"#;
+"#);
 
 /// The signed update archive is a Windows program.
 fn only_on_windows() -> Result<(), String> {
@@ -119,29 +165,38 @@ fn error_text(err: impl std::fmt::Display) -> String {
 /// A downloaded release ZIP must be the portable Meridian archive and may not contain paths
 /// that escape its one folder.
 fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 2000;
+    const MAX_UNCOMPRESSED: u64 = 1024 * 1024 * 1024;
     if bytes.len() > MAX_UPDATE_BYTES {
         return Err("The update package is larger than 512 MB.".into());
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| format!("The update package is not a valid ZIP: {}", err))?;
-    if archive.len() > MAX_UPDATE_FILES {
+    if archive.len() > MAX_ENTRIES {
         return Err("The update package has too many files.".into());
     }
-    let mut unpacked = 0u64;
     let mut has_exe = false;
     let mut root = None;
+    let mut total_uncompressed: u64 = 0;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
-        let raw = file.name().replace('\\', "/");
-        unpacked = unpacked.saturating_add(file.size());
-        if unpacked > MAX_UNPACKED_BYTES {
-            return Err("The update package unpacks to more than 4 GB.".into());
+        let raw = file.name().map_err(|err| format!("Could not read the update package: {}", err))?.replace('\\', "/");
+        if file.is_symlink() {
+            return Err(format!("Symlink not allowed in update package: {}", raw));
         }
-        // The names of folders are checked as well: one with ".." in it is made outside the folder.
-        let folder_entry = raw.ends_with('/');
-        let raw = raw.strip_suffix('/').unwrap_or(&raw).to_string();
-        if folder_entry && RELEASE_ROOTS.contains(&raw.as_str()) { continue; }
-        let (folder, rel) = raw.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
+        let is_dir = raw.ends_with('/');
+        let trimmed = raw.strip_suffix('/').unwrap_or(&raw);
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!("Duplicate entry in the update package: {}", raw));
+        }
+        if is_dir && RELEASE_ROOTS.contains(&trimmed) {
+            if root.get_or_insert_with(|| trimmed.to_string()) != trimmed {
+                return Err(format!("Unexpected file in the update package: {}", raw));
+            }
+            continue;
+        }
+        let (folder, rel) = trimmed.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
             .ok_or_else(|| format!("Unexpected file in the update package: {}", raw))?;
         if root.get_or_insert_with(|| folder.to_string()) != folder {
             return Err(format!("Unexpected file in the update package: {}", raw));
@@ -149,11 +204,16 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
         if rel.is_empty()
             || rel.starts_with('/')
             || rel.contains(':')
-            || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with('.') || part.ends_with(' '))
         {
             return Err(format!("Unsafe path in the update package: {}", raw));
         }
-        if rel == RELEASE_EXE && !folder_entry { has_exe = true; }
+        if is_dir { continue; }
+        total_uncompressed = total_uncompressed.saturating_add(file.size());
+        if total_uncompressed > MAX_UNCOMPRESSED {
+            return Err("The update package expands past 1 GB.".into());
+        }
+        if rel == RELEASE_EXE { has_exe = true; }
     }
     if !has_exe {
         return Err("The update package has no Meridian.exe.".into());
@@ -184,30 +244,220 @@ fn app_is_busy(state: &crate::AppState) -> bool {
     job || build || build_pid || crate::run_record::runs().elsewhere().is_some()
 }
 
-/// Where the archive, the helper and its log wait until Meridian has closed. The helper runs with Meridian's rights.
-/// When Meridian runs elevated under another account than the person at the screen, its data folder is that
-/// person's, who could then change the helper before it starts. So the files wait in the folder of Meridian's own
-/// account. `own_local`: the LOCALAPPDATA of this process.
-fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Path>) -> Result<PathBuf, String> {
-    if !behind_elevation { return Ok(app_data.join("updates")); }
-    match own_local.filter(|local| local.is_absolute()) {
-        Some(local) => Ok(local.join("Meridian").join("updates")),
-        // Never the shared folder instead: nothing is installed.
-        None => Err("Macabre Bench Tool runs as an administrator and did not find the data folder of that account (LOCALAPPDATA), so the update was not installed. Download the latest ZIP from GitHub Releases.".into()),
-    }
+/// Where the archive, the unpacked files and the log wait until Meridian has closed. The helper runs with Meridian's
+/// rights. Every program of the user can change Meridian's data folder, and so could swap an unpacked file that an
+/// administrator's helper then copies. So an elevated Meridian lets them wait in the folder that gets the update,
+/// which `assert_elevated_target_safe` has checked. `elevated_target`: that folder, if Meridian is elevated.
+fn staging_folder(app_data: &Path, elevated_target: Option<&Path>) -> PathBuf {
+    elevated_target.map_or_else(|| app_data.join("updates"), |target| target.join(".updates"))
 }
 
-/// The start of the update helper. The app and the test share it, so that the test covers the real flags.
-fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
+/// Refuses a path when any ancestor or the path itself is a symlink or junction.
+fn assert_safe_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() {
+        return Err(format!("Update path is not absolute: {}", path.display()));
+    }
+    for part in path.ancestors().filter(|part| !part.as_os_str().is_empty()) {
+        let meta = match fs::symlink_metadata(part) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("Could not inspect {}: {}", part.display(), err)),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("Refusing update path through a link: {}", part.display()));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const REPARSE_POINT: u32 = 0x400;
+            if meta.file_attributes() & REPARSE_POINT != 0 {
+                return Err(format!("Refusing update path through a reparse point: {}", part.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn random_u128() -> Result<u128, String> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, len: u32, flags: u32) -> i32;
+    }
+    let mut bytes = [0u8; 16];
+    let status = unsafe {
+        BCryptGenRandom(std::ptr::null_mut(), bytes.as_mut_ptr(), bytes.len() as u32, 0x0000_0002)
+    };
+    if status < 0 {
+        return Err(format!("Could not generate a staging name (BCryptGenRandom {status:#x})."));
+    }
+    Ok(u128::from_le_bytes(bytes))
+}
+
+#[cfg(not(windows))]
+fn random_u128() -> Result<u128, String> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u128;
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed) as u128;
+    Ok(nanos ^ (count << 64) ^ (u128::from(std::process::id()) << 32))
+}
+
+/// Checks the staging folder's ACL in a separate PowerShell process. The helper repeats this
+/// check before it uses the folder, so a folder that another account can change is never used.
+#[cfg(windows)]
+fn assert_no_untrusted_write(path: &Path, extra_sids: &[String]) -> Result<(), String> {
+    for sid in extra_sids {
+        if sid.is_empty() || !sid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err("Invalid account SID for the update ACL check.".into());
+        }
+    }
+    let extra = if extra_sids.is_empty() {
+        "@()".to_string()
+    } else {
+        format!("@({})", extra_sids.iter().map(|sid| format!("'{}'", sid)).collect::<Vec<_>>().join(","))
+    };
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n{}\ntry {{ Assert-NoUntrustedWrite -Path $env:MERIDIAN_ACL_PATH -ExtraSids {} }} \
+         catch {{ [Console]::Out.WriteLine($_.Exception.Message); exit 1 }}",
+        include_str!("safe_tree.ps1"),
+        extra
+    );
     let mut command = Command::new(crate::hw_meta::windows_tool("powershell"));
     command
-        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
-        .arg(script)
-        .arg("-Zip").arg(zip)
-        .arg("-Target").arg(target)
-        .arg("-Exe").arg(exe)
-        .arg("-WaitPid").arg(wait_pid.to_string())
-        .arg("-Log").arg(log)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand"])
+        .arg(super::utf16le_base64(&script))
+        .env("MERIDIAN_ACL_PATH", path)
+        .env_remove("PSModulePath")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = command.output().map_err(|err| format!("Could not check update path permissions: {}", err))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let detail = stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("#< CLIXML") && !line.starts_with("<Objs"))
+        .unwrap_or("permission check failed");
+    Err(detail.to_string())
+}
+
+#[cfg(not(windows))]
+fn assert_no_untrusted_write(_path: &Path, _extra_sids: &[String]) -> Result<(), String> { Ok(()) }
+
+fn assert_private_staging(path: &Path, untrusted_sids: &[String]) -> Result<(), String> {
+    assert_safe_path(path)?;
+    assert_no_untrusted_write(path, untrusted_sids)
+}
+
+/// Creates an unpredictable, new directory and verifies that another account cannot change it.
+fn create_staging_folder(base: &Path, untrusted_sids: &[String]) -> Result<PathBuf, String> {
+    assert_safe_path(base)?;
+    fs::create_dir_all(base).map_err(|err| format!("Could not create {}: {}", base.display(), err))?;
+    assert_safe_path(base)?;
+    for _ in 0..16 {
+        let stage = base.join(format!("update-{:032x}", random_u128()?));
+        match fs::create_dir(&stage) {
+            Ok(()) => {
+                if let Err(why) = assert_safe_path(&stage).and_then(|()| assert_private_staging(&stage, untrusted_sids)) {
+                    let _ = fs::remove_dir(&stage);
+                    return Err(why);
+                }
+                return Ok(stage);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(format!("Could not create a staging folder in {}: {}", base.display(), err)),
+        }
+    }
+    Err(format!("Could not create a unique staging folder in {}.", base.display()))
+}
+
+fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|err| format!("Could not create {}: {}", path.display(), err))?;
+    file.write_all(bytes).map_err(|err| format!("Could not write {}: {}", path.display(), err))?;
+    file.sync_all().map_err(|err| format!("Could not flush {}: {}", path.display(), err))
+}
+
+fn elevated_target_sids() -> Result<Vec<String>, String> {
+    let own = super::own_account().ok_or("Could not identify the Windows account running Meridian.")?;
+    let own_sid = crate::session_user::sid_of(&own)
+        .ok_or("Could not verify the Windows account running Meridian for an elevated update.")?;
+    let mut sids = vec![own_sid];
+    if let Some(user) = crate::session_user::behind_elevation() {
+        let interactive = crate::session_user::sid_of(&user.account)
+            .ok_or("Could not verify the signed-in user's Windows account for an elevated update.")?;
+        if !sids.iter().any(|sid| sid.eq_ignore_ascii_case(&interactive)) {
+            sids.push(interactive);
+        }
+    }
+    Ok(sids)
+}
+
+/// An elevated helper must never replace or restart an executable from a folder that a
+/// non-elevated or different account can change.
+fn assert_elevated_target_safe(elevated: bool, target: &Path, exe: Option<&Path>, extra_sids: &[String]) -> Result<(), String> {
+    if !elevated {
+        return Ok(());
+    }
+    assert_safe_path(target)?;
+    let refuse = |path: &Path, why: String| {
+        Err(format!(
+            "Meridian is running as an administrator from {}, which another or non-elevated account can change. \
+             In-app updates will not replace or restart an elevated copy from there. Move Meridian to a protected \
+             folder such as Program Files, or download the latest ZIP from GitHub Releases. ({why})",
+            path.display()
+        ))
+    };
+    if let Err(why) = assert_no_untrusted_write(target, extra_sids) {
+        return refuse(target, why);
+    }
+    if let Some(exe) = exe.filter(|path| path.exists()) {
+        if let Err(why) = assert_no_untrusted_write(exe, extra_sids) {
+            return refuse(exe, why);
+        }
+    }
+    Ok(())
+}
+
+/// The start of the update helper. The script is passed in memory with `-EncodedCommand`, not
+/// as a file in the staging folder, so changing that folder cannot replace the helper code.
+fn helper_command(
+    script: &str,
+    stage: &Path,
+    sha256: &str,
+    target: &Path,
+    exe: &Path,
+    wait_pid: u32,
+    log: &Path,
+    protect_target: bool,
+    untrusted_sids: &[String],
+) -> Command {
+    let mut command = Command::new(crate::hw_meta::windows_tool("powershell"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-EncodedCommand"])
+        .arg(super::utf16le_base64(script))
+        .env("MERIDIAN_UPDATE_STAGE", stage)
+        .env("MERIDIAN_UPDATE_SHA256", sha256)
+        .env("MERIDIAN_UPDATE_TARGET", target)
+        .env("MERIDIAN_UPDATE_EXE", exe)
+        .env("MERIDIAN_UPDATE_WAIT_PID", wait_pid.to_string())
+        .env("MERIDIAN_UPDATE_LOG", log)
+        .env("MERIDIAN_UPDATE_PROTECT_TARGET", if protect_target { "1" } else { "0" })
+        .env("MERIDIAN_UPDATE_UNTRUSTED_SIDS", untrusted_sids.join(","))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -270,6 +520,9 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     }
     let target = exe.parent().map(Path::to_path_buf)
         .ok_or("Could not find the app's folder.")?;
+    let elevated = crate::session_user::is_admin();
+    let untrusted_sids = if elevated { elevated_target_sids()? } else { Vec::new() };
+    assert_elevated_target_safe(elevated, &target, Some(&exe), &untrusted_sids)?;
     ensure_writable_folder(&target)?;
 
     let beta = crate::beta_updates_enabled(&crate::read_state());
@@ -308,18 +561,41 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
 
     if app_is_busy(&state) { return Err(busy_message().into()); }
 
-    let own_local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-    let updates = staging_folder(&crate::app_data_dir(), crate::session_user::behind_elevation().is_some(), own_local.as_deref())?;
-    fs::create_dir_all(&updates).map_err(|err| format!("Could not create {}: {}", updates.display(), err))?;
-    let zip_path = updates.join(format!("Meridian-{}-update.zip", update.version));
-    let script_path = updates.join("apply-update.ps1");
-    let log_path = updates.join("apply-update.log");
-    fs::write(&zip_path, &bytes).map_err(|err| format!("Could not save the update: {}", err))?;
-    fs::write(&script_path, UPDATE_HELPER).map_err(|err| format!("Could not save the updater: {}", err))?;
-    let _ = fs::write(&log_path, "");
+    let updates = staging_folder(&crate::app_data_dir(), elevated.then_some(target.as_path()));
+    let stage = create_staging_folder(&updates, &untrusted_sids)?;
+    let zip_path = stage.join("update.zip");
+    let log_path = stage.join("apply-update.log");
+    write_new_file(&zip_path, &bytes)?;
+    let zip_sha256 = match crate::receipt::sha256_file(&zip_path) {
+        Ok(digest) => digest,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Could not hash the update: {}", err));
+        }
+    };
+    if let Err(err) = write_new_file(&log_path, b"") {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(err);
+    }
 
-    let mut command = helper_command(&script_path, &zip_path, &target, &exe, std::process::id(), &log_path);
-    let child = command.spawn().map_err(|err| format!("Could not start the updater: {}", err))?;
+    let mut command = helper_command(
+        UPDATE_HELPER,
+        &stage,
+        &zip_sha256,
+        &target,
+        &exe,
+        std::process::id(),
+        &log_path,
+        elevated,
+        &untrusted_sids,
+    );
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!("Could not start the updater: {}", err));
+        }
+    };
     drop(child);
 
     let exiting = app.clone();
@@ -389,8 +665,12 @@ mod tests {
         assert!(refused(&[("Other/Meridian.exe", "MZ")]).contains("Unexpected file"));
         assert!(refused(&[("Meridian/Meridian.exe", "MZ"), ("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Unexpected file"), "one folder only");
         assert!(refused(&[("Meridian/../evil.txt", "x"), ("Meridian/Meridian.exe", "MZ")]).contains("Unsafe path"));
+        assert!(refused(&[("Meridian/../escape/", ""), ("Meridian/Meridian.exe", "MZ")]).contains("Unsafe path"));
         assert!(refused(&[("Meridian/activity-kit/Start-Bench.ps1", "# kit")]).contains("Meridian.exe"));
         assert!(refused(&[("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Meridian.exe"), "a release from before the new name");
+        assert!(validate_portable_release_zip(&release_zip(&[
+            ("Meridian/", ""), ("Meridian/activity-kit/", ""), ("Meridian/Meridian.exe", "MZ"),
+        ])).is_ok(), "safe directory entries stay accepted");
         assert!(validate_portable_release_zip(b"not a zip").is_err());
     }
 
@@ -414,18 +694,33 @@ mod tests {
         assert!(beta.iter().all(|u| u.as_str().ends_with("/updater/meridian-beta.json")));
     }
 
-    /// A standard user who gave an administrator's password has Meridian's data in their own folder. The helper
-    /// runs as that administrator, so it must not wait where the standard user can write.
-    #[cfg(windows)]
+    /// Meridian's data folder can be changed by every program of the user, which an elevated helper must not rely on.
     #[test]
-    fn the_helper_waits_where_only_meridians_own_account_can_write() {
-        let (shared, own) = (Path::new(r"D:\Profiles\guest\Local\Meridian"), Path::new(r"D:\Profiles\admin\Local"));
-        assert_eq!(staging_folder(shared, false, Some(own)).unwrap(), shared.join("updates"), "one account: its own data folder, as before");
-        assert_eq!(staging_folder(shared, false, None).unwrap(), shared.join("updates"));
-        assert_eq!(staging_folder(shared, true, Some(own)).unwrap(), own.join("Meridian").join("updates"));
-        for unknown in [None, Some(Path::new("Local"))] {
-            assert!(staging_folder(shared, true, unknown).unwrap_err().contains("was not installed"), "never the shared folder: {unknown:?}");
-        }
+    fn an_elevated_update_waits_in_the_protected_folder() {
+        let (data, target) = (Path::new("data"), Path::new("programs").join("Meridian"));
+        assert_eq!(staging_folder(data, None), data.join("updates"));
+        assert_eq!(staging_folder(data, Some(&target)), target.join(".updates"));
+    }
+
+    /// The helper with the real validation, but with `Start-Process` and the lock wait made test-safe.
+    #[cfg(windows)]
+    fn test_helper(lock_wait: u32) -> String {
+        let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
+        assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
+        let wait = "$LockWait = 30";
+        assert_eq!(UPDATE_HELPER.matches(wait).count(), 1);
+        UPDATE_HELPER
+            .replace(start, "Write-Log \"started $Exe\"")
+            .replace(wait, &format!("$LockWait = {lock_wait}"))
+    }
+
+    #[cfg(windows)]
+    fn stage_with_archive(dir: &crate::build_repairs::ScratchFolder, archive: &[(&str, &str)]) -> (PathBuf, String) {
+        let stage = create_staging_folder(&dir.0.join("updates"), &[]).unwrap();
+        let zip = stage.join("update.zip");
+        write_new_file(&zip, &release_zip(archive)).unwrap();
+        let digest = crate::receipt::sha256_file(&zip).unwrap();
+        (stage, digest)
     }
 
     /// Runs the helper on a folder. It writes down what it would start.
@@ -444,16 +739,10 @@ mod tests {
         let target = dir.0.join("Dora Bench");
         fs::create_dir_all(&target).unwrap();
         for (name, body) in installed { fs::write(target.join(name), body).unwrap(); }
-        fs::write(dir.0.join("update.zip"), release_zip(archive)).unwrap();
-        let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
-        assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
-        // The test does not wait half a minute for a program that stays open.
-        let wait = "[int]$LockWait = 30";
-        assert_eq!(UPDATE_HELPER.matches(wait).count(), 1);
-        fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"").replace(wait, "[int]$LockWait = 1")).unwrap();
+        let (stage, digest) = stage_with_archive(&dir, archive);
         let _open = in_use.map(|name| fs::OpenOptions::new().read(true).share_mode(0).open(target.join(name)).unwrap());
         // No process has this id.
-        let status = helper_command(&dir.0.join("apply.ps1"), &dir.0.join("update.zip"), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
+        let status = helper_command(&test_helper(1), &stage, &digest, &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"), false, &[])
             .status().unwrap();
         (dir, status)
     }
@@ -478,6 +767,109 @@ mod tests {
         let (dir, status) = run_update(&archive, &installed, None);
         assert!(status.success(), "{status}");
         assert_eq!(fs::read_to_string(dir.0.join("Dora Bench").join("runner").join("meridian-runner.exe")).unwrap(), "new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_update_archive_is_rejected_before_extracting() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-hash").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("Meridian.exe"), "old").unwrap();
+        let (stage, _) = stage_with_archive(&dir, &[("Dora Bench/Meridian.exe", "new")]);
+        let status = helper_command(&test_helper(1), &stage, &"0".repeat(64), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"), false, &[])
+            .status().unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(fs::read_to_string(target.join("Meridian.exe")).unwrap(), "old");
+        let log = fs::read_to_string(dir.0.join("log.txt")).unwrap();
+        assert!(log.contains("Update archive changed after verification"), "{log}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_archive_hash_is_checked_again_immediately_before_extraction() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-rehash").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("Meridian.exe"), "old").unwrap();
+        let (stage, digest) = stage_with_archive(&dir, &[("Dora Bench/Meridian.exe", "new")]);
+        let first = "    $initial = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash\n    if ($initial -ne $Sha256) { throw \"Update archive changed after verification.\" }";
+        let script = test_helper(1);
+        assert_eq!(script.matches(first).count(), 1);
+        let tampered = format!("{}\n    Set-Content -LiteralPath $archive -Value 'tampered'", first);
+        let script = script.replace(first, &tampered);
+        let status = helper_command(&script, &stage, &digest, &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"), false, &[])
+            .status().unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(fs::read_to_string(target.join("Meridian.exe")).unwrap(), "old");
+        let log = fs::read_to_string(dir.0.join("log.txt")).unwrap();
+        assert!(log.contains("Update archive changed before extraction"), "{log}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staging_paths_are_unpredictable_and_acl_checked() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-stage").unwrap();
+        let base = dir.0.join("updates");
+        let first = create_staging_folder(&base, &[]).unwrap();
+        let second = create_staging_folder(&base, &[]).unwrap();
+        assert_ne!(first, second, "every update gets a fresh unpredictable folder");
+        assert_eq!(first.parent(), Some(base.as_path()));
+        assert!(first.file_name().unwrap().to_string_lossy().starts_with("update-"));
+        assert_private_staging(&first, &[]).unwrap();
+        let granted = Command::new("icacls")
+            .arg(&first)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{}", String::from_utf8_lossy(&granted.stderr));
+        let refused = assert_private_staging(&first, &[]).unwrap_err();
+        assert!(refused.contains("Refusing") && refused.contains("S-1-5-32-545"), "{refused}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn elevated_updates_refuse_user_writable_targets() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-elevated").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        let exe = target.join("Meridian.exe");
+        fs::write(&exe, "old").unwrap();
+        let own = super::super::own_account().expect("the test account");
+        let sid = crate::session_user::sid_of(&own).expect("the test account SID");
+        let sids = [sid];
+        let refused = assert_elevated_target_safe(true, &target, Some(&exe), &sids).unwrap_err();
+        assert!(refused.contains("running as an administrator") && refused.contains("another or non-elevated account"), "{refused}");
+        assert!(assert_elevated_target_safe(false, &target, Some(&exe), &sids).is_ok(), "unelevated updates keep working in a user folder");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_protected_update_refuses_a_target_users_can_change() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-protected").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("Meridian.exe"), "old").unwrap();
+        let granted = Command::new("icacls")
+            .arg(&target)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)M"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{}", String::from_utf8_lossy(&granted.stderr));
+        let (stage, digest) = stage_with_archive(&dir, &[("Dora Bench/Meridian.exe", "new")]);
+        let log = dir.0.join("log.txt");
+        let status = helper_command(&test_helper(1), &stage, &digest, &target, &target.join("Meridian.exe"), 999_999_999, &log, true, &[])
+            .status().unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(fs::read_to_string(target.join("Meridian.exe")).unwrap(), "old");
+        let text = fs::read_to_string(log).unwrap();
+        assert!(text.contains("Refusing") && !text.contains("started "), "{text}");
+    }
+
+    #[test]
+    fn directory_sync_refuses_junctions() {
+        assert!(UPDATE_HELPER.contains("\"robocopy.exe\") $payload $Target /E /XJ /IS /IT"), "the sync must keep /XJ");
+        assert!(!UPDATE_HELPER.contains("$payload $Target /E /IS"), "never sync through junctions");
     }
 
     #[cfg(windows)]

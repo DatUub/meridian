@@ -102,7 +102,7 @@ function Test-IntelPresentMon {
     }
     $sha = ''
     try { $sha = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } catch { $sha = '' }
-    if ($sha -eq $BenchPresentMonSha) {
+    if ($sha -match '^[a-f0-9]{64}$' -and $sha -eq $BenchPresentMonSha) {
         return [pscustomobject]@{ Ok = $true; Reason = 'SHA256 matches Intel PresentMon 2.6.1'; Version = '2.6.1'; Sha = $sha }
     }
     if ($Path -match 'FrameView|PresentMon_x64') {

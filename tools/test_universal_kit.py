@@ -198,6 +198,15 @@ class LinuxRun(Folder):
         self.assertEqual((summary["median_ms"], summary["longest_ms"]), (16.0, 16.0))
         self.assertNotIn("MsBetweenPresents", target.read_text())
 
+    def test_only_the_pinned_presentmon_can_run(self):
+        candidate = self.dir / "PresentMon.exe"
+        with self.assertRaises(FileNotFoundError):
+            fairkit_mode.verify_presentmon(candidate)
+        candidate.write_bytes(b"synthetic fixture")
+        with self.assertRaises(ValueError):
+            fairkit_mode.verify_presentmon(candidate)
+        fairkit_mode.verify_presentmon(REPO / "assets/activity-kit/tools/PresentMon.exe")
+
     def test_the_kits_own_presentmon_comes_before_frameview(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(fairkit_mode.sys, "platform", "win32"):
             root = pathlib.Path(temp) / "universal"

@@ -1977,7 +1977,7 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
-        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
+        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
         utf16le_base64(&inner)
     );
     let output = no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
@@ -3035,7 +3035,7 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
 fn read_result_zip_within(path: &Path, most: u64) -> Option<ResultZip> {
     let file = fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
     let mut data = ResultZip::default();
     let mut discovered: Vec<PassData> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -3773,7 +3773,11 @@ fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
     } else if background_image.contains("://") || safe_names::network_path_problem(&background_image).is_some() {
         String::new()
     } else {
-        file_to_data_url(Path::new(&background_image)).unwrap_or_default()
+        let allowed_dir = app_data_dir().join("backgrounds");
+        match (fs::canonicalize(&allowed_dir), fs::canonicalize(Path::new(&background_image))) {
+            (Ok(root), Ok(file)) if file.starts_with(&root) => file_to_data_url(&file).unwrap_or_default(),
+            _ => String::new(),
+        }
     };
     let background_dim = project.get("background_dim").and_then(|v| v.as_f64()).unwrap_or(0.90);
     let background_blur = project.get("background_blur").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -4139,7 +4143,9 @@ fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
                 // The text fields of Settings (`settings_data`). Nothing else: a page could set every value of the
                 // project before, also those that say which files are started or deleted.
                 "build_dir" | "game" | "source" | "ref" | "presentmon" | "zip_output" => {
-                    if let Some(text) = value.as_str() { st["projects"][idx][key.as_str()] = json!(text); }
+                    if let Some(text) = value.as_str().filter(|text| safe_names::network_path_problem(text).is_none()) {
+                        st["projects"][idx][key.as_str()] = json!(text);
+                    }
                 }
                 _ => eprintln!("[settings] Not saved, because it is no setting: {}", key.chars().filter(|c| !c.is_control()).take(60).collect::<String>()),
             }
@@ -4364,7 +4370,7 @@ fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> 
             Err(message) => return Ok(json!({"ok": false, "message": message})),
         }
     };
-    if entries.is_empty() {
+    if entries.is_empty() || entries.iter().any(|(url, reference)| !forge_browser::valid_source(url, reference)) {
         return Ok(json!({"ok": false, "message": "Paste at least one HTTPS Git or release URL."}));
     }
     let mut added = 0usize;
@@ -5189,7 +5195,7 @@ fn patch_start_bench_nvidia_heap_text(original: &str) -> String {
     }
     let env_anchor = "$env:BENCH_RUN_CODE = $Code\n";
     let env_replacement = "$env:BENCH_RUN_CODE = $Code\nif ($NvidiaHeapMb -gt 0) { $env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb }\n";
-    if !text.contains("BENCH_NVIDIA_HEAP_MB") && text.contains(env_anchor) {
+    if !text.contains("$env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb") && text.contains(env_anchor) {
         text = text.replacen(env_anchor, env_replacement, 1);
     }
     let hashtable_anchor = "        $a = @{ Name = $next.Name; Play = (Resolve-Kit $f[1]); Proc = $f[2]; WorldTimeout = [int]$f[5]; Console = $next.Console }\n";
@@ -6643,8 +6649,8 @@ fn append_hw_meta(zip_path: &Path) -> Result<bool, String> {
         let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
         let archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let present = archive.file_names().any(|name| {
-            Path::new(name).file_name().and_then(|s| s.to_str())
-                .map(|base| base.eq_ignore_ascii_case("hw-meta.json")).unwrap_or(false)
+            name.ok().and_then(|n| Path::new(n.as_ref()).file_name().and_then(|s| s.to_str())
+                .map(|base| base.eq_ignore_ascii_case("hw-meta.json"))).unwrap_or(false)
         });
         if present { return Ok(false); }
     }
@@ -7771,6 +7777,13 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         .or_else(|| card.get("revision").and_then(|v| v.as_str()))
         .unwrap_or("latest").to_string();
     let source = build_source_for(&project, &item, &slug);
+    let requested = refresh.as_ref().map(|(_, r)| &r.version).unwrap_or(&revision);
+    if session_user::is_admin() {
+        return Ok(json!({"ok": false, "message": "Building runs programs of the build's makers, so it is not done with administrator rights. Close the app and start it normally, without \"Run as administrator\"."}));
+    }
+    if !forge_browser::valid_source(&source, requested) {
+        return Ok(json!({"ok": false, "message": "The build needs an HTTPS address of a repository and a valid version (a tag, branch or commit)."}));
+    }
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) {
         return Ok(json!({"ok": false, "message": reason}));
     }
@@ -7834,10 +7847,16 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
             }
             if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
-            let display = name.replace('|', " ").replace(['\r', '\n'], " ");
+            let clean_field = |raw: &str| raw.replace('|', " ").replace(['\r', '\n', '\0'], " ").trim().to_string();
+            let safe_slug = clean_field(&slug);
+            let safe_source = clean_field(source.trim());
+            if safe_slug.is_empty() || safe_slug != slug.trim() || safe_source.is_empty() || safe_source != source.trim() {
+                return Ok(json!({"ok": false, "message": "Build slug or source URL contains characters that are not allowed in catalog.txt."}));
+            }
+            let display = clean_field(&name);
             let mut updated = existing_catalog;
             if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
-            updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
+            updated.push_str(&format!("{}|{}|{}||{}|auto\n", safe_slug, display, safe_source, "NVIDIA, AMD"));
             if let Err(err) = fs::write(&catalog_path, updated) {
                 return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
             }
@@ -7870,6 +7889,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
         // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
         let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
+        if !effective_setup_source.contains("Confirm-CommunityBuild $b.Url $ref") {
+            return Ok(json!({"ok":false,"message":"Refresh the Activity Kit before building. Source protection is missing."}));
+        }
         let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
             Ok(text) => text,
             Err(err) => {
@@ -8068,7 +8090,7 @@ fn export_results_png(path: Option<String>) -> Value {
         if !p.is_file() { continue; }
         let Ok(file) = fs::File::open(&p) else { continue; };
         let Ok(mut archive) = zip::ZipArchive::new(file) else { continue; };
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
         for name in names {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some("results_screen.png") {
                 continue;
@@ -8079,7 +8101,8 @@ fn export_results_png(path: Option<String>) -> Value {
                 let mut buf = Vec::new();
                 if std::io::Read::read_to_end(&mut std::io::Read::take(entry, MOST + 1), &mut buf).is_ok() && buf.len() as u64 <= MOST
                     && buf.starts_with(b"\x89PNG\r\n\x1a\n") {
-                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results").to_string();
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results");
+                    let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
                     found = Some((stem, buf));
                     break;
                 }
@@ -8285,6 +8308,7 @@ pub fn run() {
                 }
             }
             hw_meta::warm_up_in_background();
+            #[cfg(debug_assertions)]
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
                     let path = PathBuf::from(dir);
@@ -8479,6 +8503,32 @@ mod tests {
         let _ = finalize_result_zip(&zip_path);
         let entries_after = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
         assert_eq!(entries_before, entries_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_result_zip_marks_a_completed_passing_run_publishable() {
+        let dir = std::env::temp_dir().join(format!("dora-finalize-pass-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let zip_path = dir.join("passed_run.zip");
+        let gates = json!({
+            "G1": {"status": "PASS"}, "G2": {"status": "PASS"},
+            "G3": {"status": "PASS"}, "G4": {"status": "PASS"},
+            "Item5": {"status": "PASS"}, "Parity": {"status": "PASS"}
+        });
+        write_test_zip(&zip_path, &[
+            ("gate_receipt.json", json!({"overall": "PASS", "runStatus": "COMPLETED", "gates": gates, "parity": {"status": "PASS", "consoleValuesHeld": true}}).to_string()),
+            ("run_summary.json", json!({"overallStatus": "COMPLETED"}).to_string()),
+            ("build-info.json", json!({"name": "demo", "commit": "0123456789abcdef"}).to_string()),
+        ]);
+
+        let (notes, _) = finalize_result_zip(&zip_path);
+        assert!(notes.iter().any(|n| n.contains("publishable yes")), "{:?}", notes);
+        let marker: Value = serde_json::from_str(&fs::read_to_string(dir.join("passed_run.ready")).expect("ready marker")).expect("marker json");
+        assert_eq!(marker["verdict"], "PASS");
+        assert_eq!(marker["status"], "Completed");
+        assert_eq!(marker["publishable"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -9430,23 +9480,23 @@ mod tests {
     fn the_administrator_restart_runs_nothing_out_of_a_name() {
         let tmp = TestDir::new("elevated-names");
         let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("Start-Bench.ps1")).unwrap().replace("\r\n", "\n");
-        let start = bundled.find("    # Text for a string in single quotes.").unwrap();
+        let start = bundled.find("    # Only validated values go into the base64 payload").unwrap();
         let part = &bundled[start..start + bundled[start..].find("    $encoded = ").unwrap()];
         let said = run_script(tmp.path(), &format!(r#"
 Get-ChildItem Env: | Where-Object {{ $_.Name -like 'BENCH_*' }} | ForEach-Object {{ Remove-Item "Env:$($_.Name)" }}
 $bad = 'x' + (@(0x27, 0x2018, 0x2019, 0x201A, 0x201B | ForEach-Object {{ [string][char]$_ + '; $script:ran = 1; ' + [char]$_ }}) -join '')
 $psExe = 'Show-Arguments'; $elevLog = Join-Path $PSScriptRoot 'log.txt'; $donePath = Join-Path $PSScriptRoot 'done.txt'
-$env:BENCH_TEST = $bad; $Code = $bad; $Only = $bad; $SwitchesPath = $bad; $PresentMonPath = $bad
+$env:BENCH_BUILD_NAME = $bad; $Code = $bad; $Only = $bad
 {part}
-$script:ran = 0; $env:BENCH_TEST = ''
+$script:ran = 0; $env:BENCH_BUILD_NAME = ''; $env:BENCH_OTHER = 'x'
 function Show-Arguments {{ $script:got = $args; $global:LASTEXITCODE = 0 }}
 . ([scriptblock]::Create(($wrapper -replace 'exit \$rc\s*$', '')))
 "ran $script:ran"
-"env $($env:BENCH_TEST -ceq $bad)"
+"env $($env:BENCH_BUILD_NAME -ceq $bad) [$env:BENCH_OTHER]"
 "arguments $(@($script:got | Where-Object {{ $_ -ceq $bad }}).Count)"
 "done $((Get-Content -LiteralPath $donePath -Raw).Trim())"
 "#));
-        assert_eq!(said, "ran 0\nenv True\narguments 4\ndone 0\n");
+        assert_eq!(said, "ran 0\nenv True []\narguments 2\ndone 0\n");
     }
 
     #[cfg(windows)]
@@ -10039,10 +10089,10 @@ $t = Get-Date
         // And it is what the kit uses.
         let text = |file: &str| fs::read_to_string(kit.join(file)).unwrap();
         for (file, start) in [("scripts/bench.ps1", "$launcher = Start-BuildProcess "), ("scripts/run_bench.ps1", "$preRes = Invoke-BuildProcess "),
-            ("scripts/setup.ps1", "$p = Start-BuildProcess 'cmd.exe'"), ("Start-Bench.ps1", "$help = Invoke-BuildProcess ")] {
+            ("scripts/setup.ps1", "$p = Start-BuildProcess $cargo.Path "), ("Start-Bench.ps1", "$help = Invoke-BuildProcess ")] {
             assert!(text(file).contains(start) && text(file).contains("lower_rights.ps1"), "{file}");
         }
-        assert!(include_str!("setup_helpers.ps1").contains("$p = Start-BuildProcess 'cmd.exe'"));
+        assert!(include_str!("setup_helpers.ps1").contains("$p = Start-BuildProcess $cargo.Path "));
     }
 
     #[cfg(windows)]

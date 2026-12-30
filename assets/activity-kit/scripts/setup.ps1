@@ -248,11 +248,30 @@ function Assert-SafeSource($b) {
     $env:GIT_ALLOW_PROTOCOL = 'https:ssh'
 }
 # Gets the build's source at its version into <work>\<name>-src. Returns the commit.
+function Confirm-CommunityBuild($url, $ref) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ((New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Builds require a standard user. Restart without administrator rights.'
+    }
+    if ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(/[a-zA-Z0-9_.-]+)+\z' -or $url -match '/\.\.?(/|$)') {
+        throw 'Invalid HTTPS repository.'
+    }
+    if ($ref -and ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$')) {
+        throw 'Invalid Git ref.'
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    $message = "Unverified community source: $url`nVersion: $ref`nBuilding runs third-party code as your user. Continue?"
+    if ([Windows.Forms.MessageBox]::Show($message, 'Meridian build', 'YesNo', 'Warning', 'Button2') -ne 'Yes') {
+        throw 'Community build declined.'
+    }
+}
 function Get-Source($b) {
     Assert-SafeSource $b
+    $env:GIT_TERMINAL_PROMPT = '0'
     $src = Join-Path $BuildsDir "$($b.Name)-src"
     $glog = Join-Path $BuildsDir "logs\git-$($b.Name).log"
     $ref = $b.Version
+    Confirm-CommunityBuild $b.Url $ref
     # Git address: the page address with .git (some git hosts refuse it without).
     $gitUrl = if ($b.Url -match '\.git$') { $b.Url } else { "$($b.Url).git" }
     if (-not $ref) {
@@ -265,6 +284,7 @@ function Get-Source($b) {
         $pick = if ($stable.Count -gt 0) { $stable[0] } elseif ($tags.Count -gt 0) { $tags[0] } else { $null }
         $ref = if ($pick) { $pick } else { 'HEAD' }
     }
+    if ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$') { throw 'Invalid remote tag.' }
     $marker = Join-Path $src '.git\bench-ref'
     if ($ref -ne 'HEAD' -and (Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq "$($b.Url) $ref")) {
         return @{ Ref = $ref; Commit = (& $git -C $src rev-parse HEAD).Trim() }
@@ -317,24 +337,62 @@ function Set-NoDriverProfile([string]$src) {
     }
     $done
 }
+$script:DoraVcVarsLoaded = $false
+function Import-VcVars([string]$path) {
+    if ($script:DoraVcVarsLoaded) { return }
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Visual Studio C++ build tools were not found (vcvars64.bat is missing).' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c "call "' + ($path -replace '"', '""') + '" >nul && set"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw 'Could not start cmd.exe for the Visual Studio build environment.' }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "Visual Studio build environment failed (exit $($proc.ExitCode)): $($stderr.Trim())" }
+    foreach ($line in ($stdout -split "`r?`n")) {
+        if ($line -match '^(?<name>[^=]+)=(?<value>.*)$') {
+            $name = $Matches['name']
+            $value = $Matches['value']
+            if ($name -and $name[0] -ne '=') {
+                try { [Environment]::SetEnvironmentVariable($name, $value, 'Process') } catch { }
+            }
+        }
+    }
+    $script:DoraVcVarsLoaded = $true
+}
+
 function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
     if (-not (Test-CargoName $pkg)) { throw "The package name '$pkg' in the source cannot be used on a command line." }
-    $lk = if ($locked) { ' --locked' } else { '' }
-    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $src + '" && cargo build --release' + $lk + ' -p ' + $pkg + ' > "' + $blog + '" 2>&1'
+    Import-VcVars $vcvars
+    $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cargo) { throw 'cargo was not found on PATH.' }
+    $outLog = "$blog.stdout"
     # A source brings programs that cargo runs while it compiles.
-    $p = Start-BuildProcess 'cmd.exe' "/d /s /c `"$cmdLine`"" "$blog.cmd" "$blog.cmd.err" $src
+    Push-Location -LiteralPath $src
+    try { $p = Start-BuildProcess $cargo.Path "build --release$(if ($locked) { ' --locked' }) -p $pkg" $outLog $blog $src } finally { Pop-Location }
     $t0 = Get-Date
     try {
         while (-not $p.HasExited) {
             Start-Sleep -Seconds 5
             $n = 0
-            if (Test-Path $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+            if (Test-Path -LiteralPath $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
             Write-Host ("`r       {0} min, {1} parts compiled   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
         }
     } finally { Stop-BuildProcess $p }   # Ctrl+C does not reach it by itself
     Write-Host ''
     $p.WaitForExit()
-    $p.ExitCode
+    $code = $p.ExitCode
+    if (Test-Path -LiteralPath $outLog) {
+        $stdout = [IO.File]::ReadAllText($outLog)
+        if ($stdout) { [IO.File]::AppendAllText($blog, $stdout) }
+        Remove-Item -LiteralPath $outLog -Force -ErrorAction SilentlyContinue
+    }
+    return $code
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -565,6 +623,9 @@ foreach ($b in $chosen) {
         # What kind of build it is.
         $pk = Find-Package $src
         if (-not $pk) { throw "no program found in its source (no Rust package with a main program), so the kit can't run it yet. Tell the actiVIty team." }
+        if ($pk.Package -cnotmatch '^[A-Za-z0-9_-]+$' -or $pk.Bin -cnotmatch '^[A-Za-z0-9_-]+$') {
+            throw "its Cargo.toml has an invalid package or binary name."
+        }
         $isAuto = $b.Launcher -eq 'auto'
         if (-not $isAuto -and -not $Profiles.ContainsKey($b.Launcher)) { throw "its launcher '$($b.Launcher)' isn't in this kit." }
         Ok "$($pk.Family) family, program $($pk.Bin).exe$(if ($pk.Prefix -notin 'LARP', 'VICTORY') { ", settings names $($pk.Prefix)_*" })"
@@ -633,6 +694,10 @@ foreach ($b in $chosen) {
             }
         }
         if ($isAuto) {
+            if ($b.Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $b.Name -in '.','..') {
+                throw "Invalid build name '$($b.Name)'."
+            }
+            $safeDisplay = ($b.Display -replace '[\r\n\x00]', ' ').Trim()
             $prep = if ($pk.Family -eq 'larp') { @(@('preload', 'precompile', 'prepare-shaders') | Where-Object { $_ -in $cmds } | Select-Object -First 1) }
                     else { @(@('shaders', 'warm') | Where-Object { $_ -in $cmds }) }
             $rt = Find-Rt $src $pk.Family $pk.Prefix
@@ -640,7 +705,7 @@ foreach ($b in $chosen) {
             $dataEnv = 'BENCH_DATA_DIR'
             $bd = Join-Path $Kit "builds\$($b.Name)"
             New-Item -ItemType Directory -Force $bd | Out-Null
-            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $($b.Display) runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
+            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $safeDisplay runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
             Set-Content (Join-Path $bd 'prep.ps1') "# Made by Setup: the build's own shader preparation, through the kit's generic $($pk.Family)-family script.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-prep.ps1')" -Encoding ascii
             $launcherDir = "builds\$($b.Name)"
         } else {

@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import zipfile
+import hashlib
 from pathlib import Path
 
 import psutil
@@ -482,6 +483,12 @@ def utc_offset_min():
     return int(dt.datetime.now().astimezone().utcoffset().total_seconds() // 60)
 
 
+def verify_presentmon(path):
+    expected = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a"
+    if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
+        raise ValueError("PresentMon SHA256 mismatch. Restore the bundled Intel 2.6.1 binary.")
+
+
 def resolve_presentmon(config: dict, root: Path, override=None):
     explicit = override or config.get("presentmon")
     if explicit:
@@ -902,8 +909,8 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
     presentmon = resolve_presentmon(config, root, entry.get("presentmon"))
     if presentmon and key != "windows":
         presentmon = None
-    if presentmon and not Path(presentmon).is_file():
-        presentmon = None
+    if presentmon:
+        verify_presentmon(presentmon)
 
     track_name = str(entry.get("track_process_name") or entry.get("process_name") or "")
     # An empty track_command_regex in the config takes every process of that name.
@@ -1095,6 +1102,7 @@ def run_pass(entry: dict, root: Path, run_dir: Path, config: dict, code: str) ->
                     # `now` and here and can take seconds: MangoHud's frames were then cut out that much too late.
                     world_clock = time.time() - (time.monotonic() - now)
                     if presentmon and not pm_started:
+                        verify_presentmon(presentmon)
                         stop_old_recordings()
                         try:
                             if pm_err is None:

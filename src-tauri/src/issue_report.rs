@@ -109,9 +109,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
         (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
         // One in quotes can have spaces.
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*)"[^"\r\n]+""#), "$1$2\"<secret>\""),
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*)'[^'\r\n]+'"#), "$1$2'<secret>'"),
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*)[^\s"'<,;&][^\s"',;&]*"#), "$1$2<secret>"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)"[^"\r\n]+""#), "$1$2\"<secret>\""),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)'[^'\r\n]+'"#), "$1$2'<secret>'"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)[^\s"'<,;&][^\s"',;&]*"#), "$1$2<secret>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
@@ -128,6 +128,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
             format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
         })
         .into_owned();
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
+    text = PREFIX.replace_all(&text, "<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
@@ -508,4 +511,16 @@ mod tests {
             assert!(!is_issue_page(url), "{url}");
         }
     }
+}
+
+#[test]
+fn linux_identity_and_prefix_are_private() {
+    let text = clean("/home/someone/file alice myhost /games/compatdata/42/pfx/drive_c/private", &["alice".into(), "myhost".into()]);
+    for secret in ["someone", "alice", "myhost", "private"] { assert!(!text.contains(secret), "{text}"); }
+    let windows_prefix = clean(r"C:\Users\bob\SteamLibrary\steamapps\compatdata\42\pfx\drive_c\private", &[]);
+    assert!(!windows_prefix.contains("bob") && !windows_prefix.contains("SteamLibrary") && !windows_prefix.contains("compatdata") && !windows_prefix.contains("private"), "{windows_prefix}");
+    let json_prefix = clean(r#"{"path":"C:\\Users\\bob\\SteamLibrary\\steamapps\\compatdata\\42\\pfx\\drive_c\\private"}"#, &[]);
+    assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
+    let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
+    assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
 }

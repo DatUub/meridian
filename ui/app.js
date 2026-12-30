@@ -2896,7 +2896,13 @@
     const title = `<h2 class="card-title">Frame times</h2>`;
     const failed = answers.map((answer, run) => (answer.ok ? "" : `${paired ? `${"AB"[run]}: ` : ""}${answer.message}`)).filter(Boolean);
     if (failed.length) {
-      view.element.innerHTML = `${title}<p class="hint">${esc(failed.join(" "))}</p>`;
+      const heading = document.createElement("h2");
+      heading.className = "card-title";
+      heading.textContent = "Frame times";
+      const hint = document.createElement("p");
+      hint.className = "hint";
+      hint.textContent = failed.join(" ");
+      view.element.replaceChildren(heading, hint);
       return;
     }
     const flights = dirs.map((dir) => (freecam?.history || []).find((flight) => flight.dir === dir) || {});

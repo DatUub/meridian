@@ -24,7 +24,12 @@ jobs:
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-feature=+crt-static${sep}--remap-path-prefix=$env:GITHUB_WORKSPACE=.${sep}--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo"
-          cargo build --release --locked --manifest-path runner/Cargo.toml
+          cargo build --release --locked --manifest-path runner/Cargo.toml --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner refuses every other DLL than this one.
+          $env:MERIDIAN_RUNNER_DLL_SHA256 = (Get-FileHash runner\target\release\runner_camera.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          cargo build --release --locked --manifest-path runner/Cargo.toml --bin meridian-runner
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path runner-bundle\routes -Force | Out-Null
           Copy-Item runner\target\release\meridian-runner.exe runner-bundle\ -Force
           Copy-Item runner\target\release\runner_camera.dll runner-bundle\ -Force
@@ -109,6 +114,7 @@ jobs:
           version=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           mkdir out
           cp target/release/bundle/appimage/*.AppImage "out/Meridian-$version-linux-x86_64.AppImage"
+          cp LICENSE CREDITS.md crates/meridian-egui/fonts/OFL-Inter.txt crates/meridian-egui/fonts/OFL-JetBrainsMono.txt out/
           (cd out && sha256sum *.AppImage | tee SHA256SUMS.txt)
 
       - name: Start it

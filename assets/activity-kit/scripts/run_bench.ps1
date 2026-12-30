@@ -141,9 +141,7 @@ function Test-NvidiaGpuPresent {
     return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
 }
 function Find-NvidiaProfileInspector {
-    $candidates = @()
-    if ($env:BENCH_NPI_EXE) { $candidates += $env:BENCH_NPI_EXE }
-    $candidates += @(
+    $candidates = @(
         (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
         (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
         (Join-Path $Kit 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
@@ -160,8 +158,6 @@ function Find-NvidiaProfileInspector {
         $found = Get-ChildItem -LiteralPath $toolsDir -Recurse -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($found) { return $found.FullName }
     }
-    $cmd = Get-Command 'nvidiaProfileInspector.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
     return $null
 }
 function Invoke-NvidiaProfileImport {

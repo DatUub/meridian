@@ -8140,27 +8140,32 @@ fn export_results_png(path: Option<String>) -> Value {
     })
 }
 
-#[tauri::command]
-fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Value, String> {
-    if let Some(message) = safe_names::network_path_problem(&path) { return Ok(json!({"ok": false, "message": message})); }
+/// Copies a picture that the user chose into the app's own folder. Only pictures there are shown.
+fn keep_background(path: &str, bg_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(message) = safe_names::network_path_problem(path) { return Err(message.to_string()); }
     let src = PathBuf::from(path.trim());
-    if !src.is_file() {
-        return Ok(json!({"ok": false, "message": format!("Image not found: {}", src.display())}));
-    }
+    if !src.is_file() { return Err(format!("Image not found: {}", src.display())); }
     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        return Ok(json!({"ok": false, "message": "Unsupported image type. Use .png, .jpg, .jpeg or .webp."}));
+        return Err("Unsupported image type. Use .png, .jpg, .jpeg or .webp.".to_string());
     }
-    let bg_dir = app_data_dir().join("backgrounds");
-    if let Err(err) = fs::create_dir_all(&bg_dir) {
-        return Ok(json!({"ok": false, "message": format!("Could not create backgrounds folder: {}", err)}));
-    }
+    fs::create_dir_all(bg_dir).map_err(|err| format!("Could not create backgrounds folder: {}", err))?;
     let digest = sha256_file(&src);
     let short = if digest.len() >= 12 { &digest[..12] } else { digest.as_str() };
     let dest = bg_dir.join(format!("{}.{}", short, ext));
-    if let Err(err) = fs::copy(&src, &dest) {
-        return Ok(json!({"ok": false, "message": format!("Could not copy image: {}", err)}));
+    // The picture can be the kept one itself.
+    if !dest.is_file() || sha256_file(&dest) != digest {
+        fs::copy(&src, &dest).map_err(|err| format!("Could not copy image: {}", err))?;
     }
+    Ok(dest)
+}
+
+#[tauri::command]
+fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let dest = match keep_background(&path, &app_data_dir().join("backgrounds")) {
+        Ok(dest) => dest,
+        Err(message) => return Ok(json!({"ok": false, "message": message})),
+    };
     let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);

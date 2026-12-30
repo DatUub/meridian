@@ -311,9 +311,8 @@ function Clear-OrphanBenchEtwSessions {
 # A game exe at a drive root (D:\) would scan the whole drive, and protected folders such as
 # D:\$RECYCLE.BIN throw PermissionDenied: skip the scan there (a fixed line, so the compare below still binds) and ignore unreadable folders.
 $snap = { if ([IO.Path]::GetPathRoot($pkg) -eq $pkg.TrimEnd('\') + '\') { return 'drive root: not scanned' }; Get-ChildItem -LiteralPath $pkg -Recurse -Force -File -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } | Sort-Object }
-if ($Proc -cnotmatch '^[A-Za-z0-9._-]+$' -or $Proc -in '.','..') {
-    throw "Refusing invalid process name '$Proc'."
-}
+# The same rule as in run_bench.ps1: a program can have a space or brackets in its name, and never a wildcard.
+if ($Proc -notmatch '\A[\w .()+-]+\z') { throw "'$Proc' is not the name of a program." }
 $before = & $snap
 Get-Process -Name $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
 # A crashed game can take a while to go (crash dump): wait until none is left, so this run never

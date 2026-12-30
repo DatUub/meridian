@@ -564,7 +564,8 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     let updates = staging_folder(&crate::app_data_dir(), elevated.then_some(target.as_path()));
     let stage = create_staging_folder(&updates, &untrusted_sids)?;
     let zip_path = stage.join("update.zip");
-    let log_path = stage.join("apply-update.log");
+    // Beside the folder that the helper deletes at its end: the reason of an update that failed was deleted with it.
+    let log_path = updates.join("apply-update.log");
     write_new_file(&zip_path, &bytes)?;
     let zip_sha256 = match crate::receipt::sha256_file(&zip_path) {
         Ok(digest) => digest,
@@ -573,6 +574,7 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
             return Err(format!("Could not hash the update: {}", err));
         }
     };
+    let _ = fs::remove_file(&log_path);
     if let Err(err) = write_new_file(&log_path, b"") {
         let _ = fs::remove_dir_all(&stage);
         return Err(err);

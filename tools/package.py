@@ -33,8 +33,8 @@ ASSETS = REPO / "assets"
 KIT = "activity-kit"
 # The command line programs beside Meridian.exe. cargo build --release builds them too.
 TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
-# Freecam's flight program. Its source is in runner/, and it is a workspace of its own: build it with
-# cargo build --release --locked --manifest-path runner/Cargo.toml
+# Freecam's flight program. Its source is in runner/, a workspace of its own. The build of meridian-egui builds it too,
+# in two steps, so that the program knows the SHA-256 of its camera DLL.
 RUNNER = REPO / "runner"
 RUNNER_BUILD = RUNNER / "target" / "release"
 RUNNER_PROGRAMS = ("meridian-runner.exe", "runner_camera.dll")

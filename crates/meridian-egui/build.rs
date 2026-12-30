@@ -38,6 +38,8 @@ fn main() {
     }
     // Native file dialogs link against the version 6 common controls.
     if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // The DLLs that the program names come from Windows, not from the folder that it lies in.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rerun-if-changed=app.manifest");
         println!(

@@ -247,13 +247,12 @@ function Assert-SafeSource($b) {
     if ($b.Version -and ($b.Version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._/+@-]*\z' -or $b.Version.Contains('..'))) { throw "'$($b.Version)' is not a version that git may get." }
     $env:GIT_ALLOW_PROTOCOL = 'https:ssh'
 }
-# Gets the build's source at its version into <work>\<name>-src. Returns the commit.
 function Confirm-CommunityBuild($url, $ref) {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     if ((New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Builds require a standard user. Restart without administrator rights.'
     }
-    if ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(/[a-zA-Z0-9_.-]+)+\z' -or $url -match '/\.\.?(/|$)') {
+    if ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(/(rad:)?[a-zA-Z0-9_.-]+)+\z' -or $url -match '[/:]\.\.?(/|$)') {
         throw 'Invalid HTTPS repository.'
     }
     if ($ref -and ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$')) {
@@ -265,6 +264,7 @@ function Confirm-CommunityBuild($url, $ref) {
         throw 'Community build declined.'
     }
 }
+# Gets the build's source at its version into <work>\<name>-src. Returns the commit.
 function Get-Source($b) {
     Assert-SafeSource $b
     $env:GIT_TERMINAL_PROMPT = '0'
@@ -694,9 +694,6 @@ foreach ($b in $chosen) {
             }
         }
         if ($isAuto) {
-            if ($b.Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $b.Name -in '.','..') {
-                throw "Invalid build name '$($b.Name)'."
-            }
             $safeDisplay = ($b.Display -replace '[\r\n\x00]', ' ').Trim()
             $prep = if ($pk.Family -eq 'larp') { @(@('preload', 'precompile', 'prepare-shaders') | Where-Object { $_ -in $cmds } | Select-Object -First 1) }
                     else { @(@('shaders', 'warm') | Where-Object { $_ -in $cmds }) }

@@ -485,6 +485,8 @@ def utc_offset_min():
 
 def verify_presentmon(path):
     expected = "809c339627136cb618b1c702a330045614d90bed42a9a4c74f0d817d8142845a"
+    if not Path(path).is_file():
+        raise FileNotFoundError(f"PresentMon is missing: {path}. Restore the bundled Intel 2.6.1 binary.")
     if hashlib.sha256(Path(path).read_bytes()).hexdigest() != expected:
         raise ValueError("PresentMon SHA256 mismatch. Restore the bundled Intel 2.6.1 binary.")
 

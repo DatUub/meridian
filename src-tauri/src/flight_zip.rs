@@ -504,9 +504,11 @@ fn allowed_file(name: &str) -> bool {
     match parts.as_slice() {
         ["freecam.json" | "gate_receipt.json" | "background.json" | "out-of-memory.json"] => true,
         ["warmup" | "measured", "load.csv"] => true,
+        // What the flight ran with.
+        ["settings", id, "settings.ini"] => !id.is_empty() && id.bytes().all(|b| b.is_ascii_hexdigit()),
         ["warmup" | "measured", run, rest @ ..] if *run == "run" || (run.len() == 25 && run.starts_with("20")
             && run.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b'T' | b'Z' | b'-'))) =>
-            matches!(rest, ["result.json" | "run.json" | "frames.csv" | "presents.csv" | "camera.log" | "victory.log"
+            matches!(rest, ["result.json" | "report.txt" | "run.json" | "frames.csv" | "presents.csv" | "camera.log" | "victory.log"
                 | "game-stdout.txt" | "game-stderr.txt" | "load.jsonl" | "background.jsonl"] | ["metrics", "virage.jsonl"]),
         _ => false,
     }
@@ -552,7 +554,8 @@ fn private_csv_and_prefix_exclusion() {
     assert!(!allowed_file("measured/run/pfx/drive_c/victory.log"));
     assert!(!allowed_file("measured/run/private.txt"));
     assert!(allowed_file("warmup/load.csv"));
-    assert!(allowed_file("measured/load.csv"));
+    assert!(allowed_file("measured/load.csv") && allowed_file("measured/run/report.txt"));
+    assert!(allowed_file("settings/7952987A/settings.ini") && !allowed_file("settings/7952987A/storage/settings.ini"));
     assert_eq!(private_csv(b"User Name,hostname,time\njoe,pc,1.0\n").unwrap(), b"User Name,hostname,time\n<private>,<private>,1.0\n");
     let clean = private_csv(b"label,time\n\"/home/someone/file, test\",1.020\n").unwrap();
     assert_eq!(String::from_utf8(clean).unwrap(), "label,time\n\"/home/<user>/file, test\",1.020\n");

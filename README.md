@@ -370,7 +370,7 @@ Build the native Windows UI and companion tools with `cargo build --release --lo
 
 ## In-app updates
 
-**Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. The updates are the releases of Meridian by ERROR890: installing one replaces Macabre Bench Tool with the original app. Macabre Bench Tool makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the Meridian repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the app's folder, and restarts the app.
+In the Tauri front end, **Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. The updates are the releases of Meridian by ERROR890: installing one replaces Macabre Bench Tool with the original app. Macabre Bench Tool makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the Meridian repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the app's folder, and restarts the app.
 
 The native egui front end does not host the Tauri updater runtime. Its **Settings > App Updates** card is explicitly disabled and points to the GitHub Releases download instead of silently omitting or faking the check and install controls.
 

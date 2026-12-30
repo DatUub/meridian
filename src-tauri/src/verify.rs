@@ -50,7 +50,7 @@ fn read(path: &Path) -> Result<Files, String> {
     for at in 0..archive.len() {
         let entry = archive.by_index(at).map_err(|err| failed(&err))?;
         if entry.is_dir() { continue; }
-        let (name, mut body) = (entry.name().to_string(), Vec::new());
+        let (name, mut body) = (entry.name().map_err(|err| failed(&err))?.into_owned(), Vec::new());
         // The size in the ZIP's list can be wrong, so the reading itself has the limit.
         entry.take(left + 1).read_to_end(&mut body).map_err(|err| failed(&err))?;
         left = left.checked_sub(body.len() as u64).ok_or("This is no results ZIP: its files are too large.")?;

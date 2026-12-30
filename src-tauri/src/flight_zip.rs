@@ -635,7 +635,7 @@ mod tests {
         assert_eq!(zip, dir.0.join("zips").join("demo-ss-freecam-20261222T174759Z.zip"));
         assert_eq!((Some(&zip), unread.len()), (path_for(&flight).as_ref(), 0));
         let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
         let part = "warmup/20261222T174817Z-0b4a5fb0";
         for name in ["build-info.json".to_string(), "pc-info.json".to_string(), "freecam.json".to_string(),
             format!("{part}/run.json"), format!("{part}/victory.log"), format!("{part}/presents.csv"),

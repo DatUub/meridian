@@ -2952,7 +2952,7 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
 fn read_result_zip_within(path: &Path, most: u64) -> Option<ResultZip> {
     let file = fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
     let mut data = ResultZip::default();
     let mut discovered: Vec<PassData> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -6481,8 +6481,8 @@ fn append_hw_meta(zip_path: &Path) -> Result<bool, String> {
         let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
         let archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let present = archive.file_names().any(|name| {
-            Path::new(name).file_name().and_then(|s| s.to_str())
-                .map(|base| base.eq_ignore_ascii_case("hw-meta.json")).unwrap_or(false)
+            name.ok().and_then(|n| Path::new(n.as_ref()).file_name().and_then(|s| s.to_str())
+                .map(|base| base.eq_ignore_ascii_case("hw-meta.json"))).unwrap_or(false)
         });
         if present { return Ok(false); }
     }
@@ -7874,7 +7874,7 @@ fn export_results_png(path: Option<String>) -> Value {
         if !p.is_file() { continue; }
         let Ok(file) = fs::File::open(&p) else { continue; };
         let Ok(mut archive) = zip::ZipArchive::new(file) else { continue; };
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
         for name in names {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some("results_screen.png") {
                 continue;

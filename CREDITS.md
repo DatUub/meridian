@@ -18,7 +18,6 @@ Commit `14bd340` (`2026-12-22`, *Add freecam flights, pre-checks and a log check
 - **`src-tauri/src/freecam.rs`** (modified `2026-12-22`–`2026-12-29`): 42-prefix partition (`VICTORY_LINE_PREFIXES` + `OTHER_FAMILY_PREFIXES`), `effective_cap` / `frame_rate_rule` / `write_title_settings`, `environment()` overrides (`RR`, `DRAW_SCALE`, `CROWD_DENSITY`, `TRAFFIC_DENSITY`, removing `NO_MODS`), picture locks, and VIrage `run.json`/CSV alias parsing (`frames_lows`).
 - **`src-tauri/src/audit.rs`** (modified `2026-12-22`–`2026-12-29`): `alias_of`, schema v1 `"activity/gate-receipt"`, kit4 non-strict G1 drop policy + `draws_skipped_while_pipeline_made` + 4-branch `shortcut_draw` + `cold_cache_wiped` HOLD, G2 `updates_without_source`/`copies_without_source` + 8-item missing list, G3 Tequila unmet-wait WARN rule, G4 strict-adjacent indirect drop + both-nonzero rule, Item 5 generic FG regex + unconfirmed HOLD, `value_ok` / LOD / `harmless` helpers, noise tokens, key aliases, the `classify_crash` branch sequence, and receipt field name `manualReviewRequired`.
 - **`src-tauri/src/family.rs`** (modified `2026-12-22`–`2026-12-28`): 16-family bijection (`FAMILIES`), including `larp_neo`, `vibox`, `legend`, `sixmoon`, `kelvaroq`, and `ocean-drive`.
-- **`src-tauri/src/clean_room/{sync,rt,mesh}.rs` (+ `tests.rs`)** (modified `2026-12-28`–`2026-12-29`): opt-in shadow-only auditor (`MERIDIAN_CLEAN_ROOM_SHADOW=1`) currently shares 3 rules with `activity-workbench`: `sync.rs` Tequila unmet-wait WARN rule, `rt.rs` `updates_without_source`/`copies_without_source`, and `mesh.rs` strict-adjacent indirect drop.
 
 The `JAXE_*` and `VESPER_*` environment overrides, and the receipt field names `virageDxgiFrames` and `virage_dxgi_frames`, were removed on `2026-12-29`.
 
@@ -34,6 +33,7 @@ These parts are Meridian's own work, not `activity-workbench` material:
 
 - the native Rust flight runner (`meridian-runner` `0.2.2`; `0.1.0+meridian.1` was the retired v0.3 VIrage port)
 - the native `egui` frontend (`crates/meridian-egui`)
+- the opt-in shadow auditor (`src-tauri/src/clean_room/`, rewritten on `2026-12-30` with independent generic rules)
 - `KvReceipt` parsing
 - Gate Rubric v3
 - the `vr-openxr-v1` prototype

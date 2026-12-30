@@ -588,8 +588,50 @@ impl Game {
         Ok(modules.into_iter().find(|m| m.name.eq_ignore_ascii_case(DLL_NAME)))
     }
 
-    /// Loads the DLL and finds it in the module list.
+    /// Finds the loaded module matching the canonical full path of `expected`.
+    pub fn dll_at(&self, expected: &Path) -> Result<Option<Module>, String> {
+        let want = std::fs::canonicalize(expected)
+            .map_err(|e| format!("{} can't be resolved: {e}", expected.display()))?;
+        let want_lower = want.to_string_lossy().to_ascii_lowercase();
+        // SAFETY: the snapshot is closed; the entry has its size set.
+        unsafe {
+            let snapshot = (0..50)
+                .find_map(|_| {
+                    let s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, self.pid);
+                    if s != INVALID_HANDLE_VALUE {
+                        return Some(s);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                })
+                .ok_or_else(|| last_error("the module list can't be read"))?;
+            let mut e: MODULEENTRY32W = zeroed();
+            e.dwSize = size_of::<MODULEENTRY32W>() as u32;
+            let mut more = Module32FirstW(snapshot, &mut e);
+            let mut matched = None;
+            while more != 0 {
+                let exe_path = text(&e.szExePath);
+                let canon = std::fs::canonicalize(&exe_path)
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_else(|_| exe_path.to_ascii_lowercase());
+                if canon == want_lower {
+                    matched = Some(Module {
+                        name: text(&e.szModule),
+                        base: e.modBaseAddr as u64,
+                        size: u64::from(e.modBaseSize),
+                    });
+                    break;
+                }
+                more = Module32NextW(snapshot, &mut e);
+            }
+            CloseHandle(snapshot);
+            Ok(matched)
+        }
+    }
+
+    /// Loads the DLL and finds it in the module list by canonical path.
     pub fn load(&self, dll: &Path) -> Result<Module, String> {
+        verify_dll_hash(dll)?;
         let path: Vec<u8> = wide(dll.as_os_str()).iter().flat_map(|c| c.to_le_bytes()).collect();
         let what = "loading the DLL";
         let answer = self.call(
@@ -598,10 +640,17 @@ impl Game {
             &path,
             Duration::from_secs(30),
         )?;
-        match self.dll()? {
+        if answer == 0 {
+            return Err(
+                "LoadLibraryW returned 0 (failed to load runner_camera.dll). If security software \
+                 has reported something, tell the user and add no exception"
+                    .into(),
+            );
+        }
+        match self.dll_at(dll)? {
             Some(m) if answer == m.base as u32 => Ok(m),
             found => Err(format!(
-                "LoadLibraryW answered {answer:#x} and the module list shows {found:?}. If \
+                "LoadLibraryW answered {answer:#x} and the canonical module check shows {found:?}. If \
                  security software has reported something, tell the user and add no exception"
             )),
         }
@@ -680,6 +729,32 @@ fn system(module: windows_sys::core::PCWSTR, name: &std::ffi::CStr) -> Result<u6
 pub fn exports(dll: &Path) -> Result<[u64; 2], String> {
     let [start, stop, _, _] = exports_all(dll)?;
     Ok([start, stop])
+}
+
+/// Verifies `runner_camera.dll` against the build-time embedded SHA-256 digest when present.
+pub fn verify_dll_hash(dll: &Path) -> Result<(), String> {
+    if let Some(expected) = option_env!("MERIDIAN_RUNNER_DLL_SHA256") {
+        verify_dll_hash_against(dll, expected)?;
+    }
+    Ok(())
+}
+
+/// Verifies `dll` bytes match the expected 64-character hex SHA-256 digest.
+pub fn verify_dll_hash_against(dll: &Path, expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    let bytes = std::fs::read(dll).map_err(|e| format!("{} can't be read: {e}", dll.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "{} SHA-256 mismatch (expected {}, got {})",
+            dll.display(),
+            expected_hex.trim(),
+            actual
+        ));
+    }
+    Ok(())
 }
 
 /// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`, parsed directly from the

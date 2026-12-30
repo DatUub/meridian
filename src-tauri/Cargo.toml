@@ -25,7 +25,7 @@ walkdir = "2"
 sha2 = "0.10"
 regex = "1"
 base64 = "0.22"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 csv = "1.3"
 

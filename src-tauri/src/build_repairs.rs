@@ -87,7 +87,8 @@ fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf
     let mut total_bytes: u64 = 0;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
-        if entry.name().contains([':', '\\']) || entry.name().split('/').any(|part| part == "..") {
+        let entry_name = entry.name().map_err(|e| e.to_string())?;
+        if entry_name.contains([':', '\\']) || entry_name.split('/').any(|part| part == "..") {
             continue;
         }
         // `enclosed_name` is empty for entries that would land outside the target.

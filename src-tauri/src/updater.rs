@@ -147,7 +147,7 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
     let mut root = None;
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
-        let raw = file.name().replace('\\', "/");
+        let raw = file.name().map_err(|err| format!("Could not read the update package: {}", err))?.replace('\\', "/");
         let is_dir = raw.ends_with('/');
         let trimmed = raw.trim_end_matches('/');
         if is_dir && RELEASE_ROOTS.contains(&trimmed) {

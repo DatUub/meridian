@@ -226,7 +226,8 @@ pub(crate) fn hidden_command(program: &Path) -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+        // Without the module folders of PowerShell 7: see `no_window` in lib.rs.
+        command.env_remove("PSModulePath").creation_flags(CREATE_NO_WINDOW);
     }
     #[cfg(not(windows))]
     crate::appimage::as_host(&mut command);

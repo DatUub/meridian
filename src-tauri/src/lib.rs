@@ -5642,7 +5642,7 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 fn hide_powershell_console(cmd: &mut tokio::process::Command) {
     // Tokio's Windows-only creation_flags maps to the same CREATE_NO_WINDOW flag as
     // std::os::windows::process::CommandExt::creation_flags, without suppressing UAC.
-    cmd.creation_flags(CREATE_NO_WINDOW);
+    no_window_async(cmd);
 }
 
 #[cfg(not(windows))]
@@ -5651,10 +5651,14 @@ fn hide_powershell_console(_cmd: &mut tokio::process::Command) {}
 // Meridian is a windowed program, so every console program it starts (tasklist, taskkill, powershell, cmd, curl,
 // nvidia-smi) opens a console window of its own unless it is started with CREATE_NO_WINDOW. The UI polls
 // get_live_status once a second during a run, and its tasklist check flashed a window each time.
+//
+// PSModulePath goes too: opened from PowerShell 7, the app inherits the module folders of that version, and Windows
+// PowerShell then loads modules that it cannot run and loses its own commands. Start-Bench.ps1 stopped at Get-FileHash.
+// Without the variable, Windows PowerShell uses its own folders.
 #[cfg(windows)]
 fn no_window(cmd: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    cmd.env_remove("PSModulePath").creation_flags(CREATE_NO_WINDOW)
 }
 
 #[cfg(not(windows))]
@@ -5664,7 +5668,7 @@ fn no_window(cmd: &mut Command) -> &mut Command {
 
 #[cfg(windows)]
 fn no_window_async(cmd: &mut tokio::process::Command) -> &mut tokio::process::Command {
-    cmd.creation_flags(CREATE_NO_WINDOW)
+    cmd.env_remove("PSModulePath").creation_flags(CREATE_NO_WINDOW)
 }
 
 #[cfg(not(windows))]
@@ -11229,6 +11233,31 @@ exit 0
         assert_eq!((run_project_index(&state, &first), queue_item_project(&state, "q1")), (0, 0));
         // Its own kit is gone from the list: the chosen one takes what is left, as before.
         assert_eq!((run_project_index(&state, &tmp.path().join("gone")), queue_item_project(&state, "q9")), (1, 1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_keeps_its_own_commands_when_the_app_was_opened_from_powershell_7() {
+        // PowerShell 7 puts its own module folders in front. A module that names the command, and that only version 7 can load, stands in.
+        let tmp = TestDir::new("powershell-7-modules");
+        let module = tmp.path().join("Microsoft.PowerShell.Utility");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join("Microsoft.PowerShell.Utility.psd1"), "@{ ModuleVersion = '7.0.0.0'; PowerShellVersion = '3.0'; GUID = '1da87e53-152b-403e-98dc-74d7b4d63d59'; CompatiblePSEditions = @('Core'); CmdletsToExport = @('Get-FileHash') }").unwrap();
+        let args = ["-NoProfile", "-NonInteractive", "-Command", "(Get-Command Get-FileHash -ErrorAction SilentlyContinue).Name"];
+        let found = |output: std::process::Output| String::from_utf8_lossy(&output.stdout).trim() == "Get-FileHash";
+        let inherited = || {
+            let mut command = Command::new("powershell");
+            command.args(args).env("PSModulePath", tmp.path());
+            command
+        };
+        assert!(!found(inherited().output().unwrap()), "the stand-in does not hide the command, so this test shows nothing");
+        assert!(found(no_window(&mut inherited()).output().unwrap()));
+        let mut bench = tokio::process::Command::from(inherited());
+        hide_powershell_console(&mut bench);
+        assert!(found(tokio::runtime::Runtime::new().unwrap().block_on(bench.output()).unwrap()));
+        let path = Path::new("kit");
+        let setup = setup_build_command(path, path, path, "a", "b", path, None);
+        assert!(setup.as_std().get_envs().any(|(name, value)| name == "PSModulePath" && value.is_none()));
     }
 
     #[test]

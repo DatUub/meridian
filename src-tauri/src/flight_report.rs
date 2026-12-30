@@ -90,8 +90,8 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
 const STYLE: &str = "body{margin:0;background:#f6f5f2;color:#23262b;font:16px/1.5 'Segoe UI',system-ui,sans-serif}main{max-width:60rem;margin:auto;padding:2rem 1.25rem}h1{margin:0}h2{margin:2rem 0 .5rem}h3{margin:1.25rem 0 0}p{margin:.25rem 0}\
 dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.75rem;margin:1.25rem 0}dl div{background:#fff;border:1px solid #dcd9d2;border-radius:6px;padding:.6rem .8rem}dt{color:#5d626b;font-size:.85rem}dd{margin:0;font-size:1.25rem;font-weight:600}\
 svg{display:block;width:100%;background:#fff;border:1px solid #dcd9d2;border-radius:6px;margin-top:.4rem}polyline{fill:none;stroke:#2f5d8a;stroke-width:1.2}line{stroke:#c9c5bc;stroke-dasharray:4 4}text{fill:#5d626b;font-size:11px}\
-table{border-collapse:collapse;width:100%}td{border-top:1px solid #dcd9d2;padding:.4rem .6rem .4rem 0;vertical-align:top;overflow-wrap:anywhere}.pass{color:#2c6e49}.fail,.reject{color:#a3352b}footer{margin-top:2.5rem;color:#5d626b;font-size:.85rem}\
-@media(prefers-color-scheme:dark){body{background:#1d1f23;color:#e6e4df}dl div,svg{background:#26292e;border-color:#3a3e45}td{border-color:#3a3e45}dt,text,footer{color:#a2a7b0;fill:#a2a7b0}polyline{stroke:#8db4dc}line{stroke:#4a4f57}.pass{color:#7fc49c}.fail,.reject{color:#e58f86}}";
+table{border-collapse:collapse;width:100%}td{border-top:1px solid #dcd9d2;padding:.4rem .6rem .4rem 0;vertical-align:top;overflow-wrap:anywhere}.pass{color:#2c6e49}.fail{color:#a3352b}footer{margin-top:2.5rem;color:#5d626b;font-size:.85rem}\
+@media(prefers-color-scheme:dark){body{background:#1d1f23;color:#e6e4df}dl div,svg{background:#26292e;border-color:#3a3e45}td{border-color:#3a3e45}dt,text,footer{color:#a2a7b0;fill:#a2a7b0}polyline{stroke:#8db4dc}line{stroke:#4a4f57}.pass{color:#7fc49c}.fail{color:#e58f86}}";
 
 #[cfg(test)]
 mod tests {

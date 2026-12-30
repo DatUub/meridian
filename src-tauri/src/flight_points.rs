@@ -439,23 +439,23 @@ fn run_info(summary: &Value) -> Value {
 
 fn run_summary(summary: &Value, receipt: &Value, quality: &Value, passes: &[Pass], notes: &[String]) -> Value {
     let check = &summary["check"];
-    let mut warnings: Vec<String> = check["gates"].as_object().into_iter().flatten().map(|(name, gate)| (format!("GATE_{{}} {name}"), gate))
-        .chain(check["parity"].is_object().then(|| ("PARITY_{}".to_string(), &check["parity"])))
-        .filter(|(_, gate)| gate["status"] != "PASS")
-        .map(|(name, gate)| format!("{}: {}", name.replace("{}", gate["status"].as_str().unwrap_or("HOLD")), gate["detail"].as_str().unwrap_or(""))).collect();
+    let mut warnings: Vec<String> = Vec::new();
     warnings.extend(notes.iter().cloned());
     warnings.extend(summary["note"].as_str().map(str::to_string));
     let status = if summary["cancelled"] == true { "CANCELLED" } else if summary["complete"] == true { "COMPLETED" } else { "FAILED" };
+    let fg_enabled = check
+        .pointer("/frames/frame_generation_active")
+        .and_then(Value::as_bool);
     json!({
         "overallStatus": status, "kit": KIT, "track": summary["track"], "console": summary["console"],
         "startedUtc": summary["started_utc"], "finishedUtc": summary["finished_utc"].as_str().or(receipt["generatedUtc"].as_str()),
-        "gateOverall": check["overall"], "consoleValuesHeld": values_held(summary), "heap_retry_used": false,
+        "consoleValuesHeld": values_held(summary), "heap_retry_used": false,
         "applied_nvidia_heap_mb": summary["nvidia_heap"]["wanted_mb"], "active_nvidia_heap_mb": summary["nvidia_heap"]["active_mb"],
         "initial_exit_code": null, "warnings": warnings, "quality": quality,
         "passes": passes.iter().map(|pass| json!({
             "pass": pass.tag, "warmUp": pass.warm, "reachedWorld": pass.summary["reached_world"], "crashed": pass.summary["crashed"], "avgFps": pass.summary["avg_fps"],
             "totalFrames": pass.summary["total_frames"], "frameTimeSource": pass.summary["frame_time_source"], "rayTracing": pass.summary["ray_tracing"],
-            "started": pass.summary["started"], "finished": pass.summary["finished"], "fg_enabled": check["gates"]["Item5"]["counts"]["fg_enabled"].as_u64().filter(|_| check["gates"]["Item5"]["status"] == "PASS").map(|count| count > 0),
+            "started": pass.summary["started"], "finished": pass.summary["finished"], "fg_enabled": fg_enabled,
         })).collect::<Vec<_>>(),
     })
 }
@@ -605,9 +605,10 @@ mod tests {
         let (_dir, flight) = flight(true);
         let files = of(&flight, &summary());
         let run = made_json(&files, "run_summary.json");
-        assert_eq!((&run["overallStatus"], &run["kit"], &run["console"], &run["gateOverall"], &run["consoleValuesHeld"]), (&json!("COMPLETED"), &json!("Freecam"), &json!("series-x"), &json!("HOLD"), &Value::Null));
+        assert_eq!((&run["overallStatus"], &run["kit"], &run["console"], &run["consoleValuesHeld"]), (&json!("COMPLETED"), &json!("Freecam"), &json!("series-x"), &Value::Null));
+        assert!(run.get("gateOverall").is_none());
         assert_eq!((&run["applied_nvidia_heap_mb"], &run["finishedUtc"]), (&json!(2048), &json!("2026-12-26T01:30:00Z")));
-        assert_eq!(run["warnings"], json!(["GATE_HOLD G2: no counters", "GATE_HOLD Item5: unknown", "PARITY_HOLD: no readback"]));
+        assert_eq!(run["warnings"], json!([]));
         assert_eq!(run["passes"].as_array().unwrap().iter().map(|pass| (pass["pass"].as_str().unwrap(), pass["avgFps"].as_f64().unwrap(), pass["fg_enabled"].is_null())).collect::<Vec<_>>(), [("coast", 10.0, true), ("zone-2", 4.0, true)]);
         let info = made_json(&files, "run-info.json");
         assert_eq!((&info["kit"], &info["started"], &info["utcOffsetMin"]), (&json!("meridian-freecam"), &json!("2026-12-26T01:02:03"), &json!(0)));
@@ -654,7 +655,7 @@ mod tests {
         assert_eq!((&house["crashed"], &house["end"], house.get("total_frames")), (&json!(true), &json!("the game crashed"), None));
         let run = made_json(&files, "run_summary.json");
         assert_eq!((&run["overallStatus"], &run["passes"][0]["crashed"], &run["passes"][1]["crashed"]), (&json!("FAILED"), &json!(false), &json!(true)));
-        assert_eq!(run["warnings"].as_array().unwrap().len(), 3);
+        assert_eq!(run["warnings"], json!([]));
     }
 
     #[test]

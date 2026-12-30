@@ -417,10 +417,12 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     if let Some(page) = crate::flight_report::page(&summary, &quality, &round.zones) { points.push(("report.html".to_string(), page)); }
     // freecam.json in the ZIP names the build as build-info.json does.
     let (name, display) = (slug_for_bots(&metadata.build_info, text(&summary, "slug")), text(&metadata.build_info, "display"));
-    let renamed = (summary.is_object() && !name.is_empty() && name != text(&summary, "slug")).then(|| {
-        let mut copy = summary.clone();
-        copy["slug"] = json!(name);
-        if !display.is_empty() { copy["build"] = json!(display); }
+    let scrubbed_freecam = summary.is_object().then(|| {
+        let mut copy = scrub_exported_freecam(&summary);
+        if !name.is_empty() && name != text(&summary, "slug") {
+            copy["slug"] = json!(name);
+            if !display.is_empty() { copy["build"] = json!(display); }
+        }
         serde_json::to_string_pretty(&copy).unwrap_or_default()
     });
     fs::create_dir_all(target.parent().unwrap_or(flight)).map_err(failed)?;
@@ -449,8 +451,14 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             let body = crate::issue_report::clean_copy(&body);
             add(name, body.as_bytes())?;
         }
-        if summary["complete"] != true || summary["status"] != "complete" || !crate::receipt::read_gate_receipt(&flight.join("gate_receipt.json"))
-            .is_some_and(|receipt| receipt.valid) {
+        let receipt_valid = summary
+            .pointer("/check/valid")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| {
+                crate::receipt::read_gate_receipt(&flight.join("gate_receipt.json"))
+                    .map_or(true, |receipt| receipt.valid)
+            });
+        if summary["complete"] != true || summary["status"] != "complete" || !receipt_valid {
             add("DIAGNOSTIC-ONLY.txt", b"Not publishable: failed or incomplete flight.\n")?;
         }
         // A log of the game is in the ZIP twice: under the name of its first zone, as the kit has it, and where the
@@ -474,7 +482,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 has_measured_victory_log = true;
             }
             let body = match fs::read(&file) {
-                Ok(_) if name == "freecam.json" && renamed.is_some() => renamed.clone().unwrap_or_default().into_bytes(),
+                Ok(_) if name == "freecam.json" && scrubbed_freecam.is_some() => scrubbed_freecam.clone().unwrap_or_default().into_bytes(),
                 Ok(body) => body,
                 Err(_) => { unread.push(name); continue; }
             };
@@ -506,10 +514,26 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
     Ok((target, unread))
 }
 
+/// Strips legacy G0-G6 verdict/gate fields from `freecam.json` before packing it into an exported ZIP.
+fn scrub_exported_freecam(summary: &Value) -> Value {
+    let mut copy = summary.clone();
+    if let Some(obj) = copy.as_object_mut() {
+        for key in ["overall", "gates", "verdict", "gateOverall", "gateReceipt", "integrityGateStrip", "manualReviewRequired"] {
+            obj.remove(key);
+        }
+        if let Some(check) = obj.get_mut("check").and_then(Value::as_object_mut) {
+            for key in ["overall", "gates", "verdict", "manualReviewRequired"] {
+                check.remove(key);
+            }
+        }
+    }
+    copy
+}
+
 fn allowed_file(name: &str) -> bool {
     let parts: Vec<_> = name.split('/').collect();
     match parts.as_slice() {
-        ["freecam.json" | "gate_receipt.json" | "background.json" | "out-of-memory.json"] => true,
+        ["freecam.json" | "background.json" | "out-of-memory.json"] => true,
         ["warmup" | "measured", "load.csv"] => true,
         ["warmup" | "measured", run, rest @ ..] if *run == "run" || (run.len() == 25 && run.starts_with("20")
             && run.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b'T' | b'Z' | b'-'))) =>
@@ -713,6 +737,81 @@ mod tests {
         assert_eq!(read("run_summary.json"), clean(summary_of_run));
         let page = crate::flight_report::page(&summary, &crate::quality::of(&measured), &crate::quality::zones(camera, &frames)).unwrap();
         assert_eq!(read("report.html"), clean(&page));
+    }
+
+    #[test]
+    fn exported_zip_contains_no_gate_artifacts_and_passes_verify() {
+        let dir = crate::build_repairs::ScratchFolder::new("flightzip-nogates").unwrap();
+        let flight = dir.0.join("20261230T010203Z-demo-series-x");
+        let run = flight.join("measured").join("run");
+        fs::create_dir_all(&run).unwrap();
+        let camera = "H 2 1000 20 1 10\nU 1 21 2 6 1\nP 0 5000\nP 4 10000\nP 5 12000\nP 6 12100\nZ RELEASED 0\n";
+        let frames = (0..20).fold("Application,ProcessID,SwapChainAddress,MsBetweenPresents,CPUStartQPC\n".to_string(), |text, at| text + &format!("demo.exe,42,0xA,100,{}\n", 10_001 + at * 100));
+        for (name, text) in [("camera.log", camera), ("frames.csv", frames.as_str()), ("game-stdout.txt", "ok\n"), ("game-stderr.txt", "")] {
+            fs::write(run.join(name), text).unwrap();
+        }
+        fs::write(run.join("result.json"), json!({"schema": 1, "status": "ok", "zones": [{"name": "coast", "status": "ok", "reason": null, "seconds": 2.0, "capture": {"frames": 20, "low_1pct_fps": 10.0}}]}).to_string()).unwrap();
+        // Place a legacy gate_receipt.json and legacy verdict keys in freecam.json on disk.
+        fs::write(flight.join("gate_receipt.json"), json!({"overall": "REJECT", "runStatus": "COMPLETED", "gates": {"G1": {"status": "FAIL"}}}).to_string()).unwrap();
+        let summary = json!({
+            "build": "demo", "console": "series-x", "console_label": "Series X", "track": "city",
+            "fps_cap": 240, "rules": "2026-12-24-uniform", "complete": true, "status": "complete",
+            "started_utc": "2026-12-30T01:02:03Z", "finished_utc": "2026-12-30T01:05:00Z",
+            "measured": {
+                "fps": 10.0, "low_1pct_fps": 10.0, "frames": 20,
+                "p50_ms": 100.0, "p95_ms": 100.0, "p99_ms": 100.0,
+                "track_sha256": "ab",
+                "passes": [{"index": 1, "name": "coast", "frames": 20, "fps": 10.0, "low_1pct_fps": 10.0, "p50_ms": 100.0, "p95_ms": 100.0, "p99_ms": 100.0}]
+            },
+            "check": {
+                "valid": true,
+                "overall": "HOLD",
+                "gates": {"G1": {"status": "PASS", "detail": ""}, "G2": {"status": "HOLD", "detail": "no counters"}},
+                "verdict": "HOLD",
+                "kv_receipt": {"profile": "series-x", "output": "3840x2160", "internal": "2560x1440"},
+                "frames": {"presented": 20, "generated": 0, "frame_generation_active": false},
+                "findings": []
+            }
+        });
+        fs::write(flight.join("freecam.json"), summary.to_string()).unwrap();
+
+        let (zip, unread) = write_with(&flight, &test_metadata()).unwrap();
+        assert!(unread.is_empty(), "{unread:?}");
+        let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+        let mut names = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).unwrap();
+            let entry_name = entry.name().unwrap().into_owned();
+            let lower = entry_name.to_ascii_lowercase();
+            assert!(!lower.contains("gate_receipt") && !lower.contains("rubric"), "unexpected gate archive entry: {entry_name}");
+            if lower.ends_with(".json") {
+                let mut raw = String::new();
+                entry.read_to_string(&mut raw).unwrap();
+                let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("bad json in {entry_name}: {e}"));
+                for forbidden in ["gates", "verdict", "overall", "gateOverall", "gateReceipt", "integrityGateStrip", "manualReviewRequired"] {
+                    assert!(doc.get(forbidden).is_none(), "forbidden key `{forbidden}` in {entry_name}: {raw}");
+                    if let Some(check) = doc.get("check") {
+                        assert!(check.get(forbidden).is_none(), "forbidden key `check.{forbidden}` in {entry_name}: {raw}");
+                    }
+                }
+                for bad_str in ["GATE_HOLD", "GATE_FAIL", "N/A-CARD", "REJECT"] {
+                    assert!(!raw.contains(bad_str), "forbidden string `{bad_str}` in {entry_name}: {raw}");
+                }
+            }
+            names.push(entry_name);
+        }
+        assert!(names.iter().any(|n| n == "freecam.json") && names.iter().any(|n| n == "run_summary.json"));
+        assert!(!names.iter().any(|n| n == "DIAGNOSTIC-ONLY.txt"), "completed valid run must not be diagnostic-only");
+
+        let verified = crate::verify::zip(&zip).unwrap();
+        let files_check = verified["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["check"] == "Files")
+            .expect("files checksum check present");
+        assert_eq!(files_check["status"], "PASS", "{verified}");
+        assert_ne!(verified["overall"], "FAIL", "{verified}");
     }
 
     #[test]

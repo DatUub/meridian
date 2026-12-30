@@ -444,7 +444,7 @@ pub fn classify_crash(log: &str, exit_code: Option<i64>) -> Option<Crash> {
 /// fails to build the whole set is None and every gate holds, so a broken
 /// pattern can never turn into a silent pass.
 struct Res {
-    harmless: [Regex; 4],
+    harmless: [Regex; 5],
     other_counters: [Regex; 4],
     video_texture: Regex,
     series_s_size: [Regex; 4],
@@ -529,6 +529,8 @@ impl Res {
                 re(r"(?i)crash marker left out of this run")?,
                 // What the card can do, not what the shaders use. The console has these operations too.
                 re(r"(?i)host device:[^\n]*?(native 16-bit)[^\n]*?(?:asked=false|native_16=(?:true|false))")?,
+                // Vendor-policy bitmask printed alongside float_bits=0 (16-bit float lowering off).
+                re(r"(?i)\b(shader_opt=\d+)\s+float_bits=0\b")?,
             ],
             // QFV counts other things under the names of lost draws and refused ray tracing builds: GPU barriers that a
             // later one replaced, moves within the ray tracing memory, replaced textures that nothing uses any more, and
@@ -3446,5 +3448,31 @@ host device: native 16-bit asked=false\n"
         assert_eq!(lowers_shader_math("profile=series-s shader_math_lowered=true\n"), Some(true));
         assert_eq!(lowers_shader_math("SHADER_OPT=3 for the main pass\n"), Some(true));
         assert_eq!(lowers_shader_math("no shader math receipt\n"), None);
+    }
+
+    #[test]
+    fn vendor_policy_shader_opt_with_float_bits_zero_is_not_flagged() {
+        let vendor_line = "vendor policy: kills_go_on=\"off\" shader_opt=32767 float_bits=0\n";
+        assert_eq!(lowers_shader_math(vendor_line), None);
+        let cuts = parse_cuts(&serde_json::from_str::<Value>(CUTS_JSON).unwrap());
+        let measured = format!("{MEASURED_OK}{vendor_line}");
+        let mut input = base(COLD_OK, &measured);
+        input.cuts = &cuts;
+        let out = audit(&input);
+        assert!(
+            !out.findings.iter().any(|f| f.what.contains("shader math lowered")),
+            "expected no shader math finding, got {:?}",
+            out.findings
+        );
+
+        // Actual 16-bit / fast-math lowering and explicit overrides must still be flagged.
+        for bad in [
+            "vendor policy: shader_opt=32767 float_bits=16\n",
+            "vendor policy: shader_opt=32767 float_bits=0 LARP_FP16=1\n",
+            "launch: LARP_SHADER_OPT=3 float_bits=0\n",
+            "launch: LARP_FAST_MATH=1\n",
+        ] {
+            assert_eq!(lowers_shader_math(bad), Some(true), "expected Some(true) for {bad:?}");
+        }
     }
 }

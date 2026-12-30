@@ -95,15 +95,17 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| regex(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]"));
     // Also with forward or doubled slashes, as in JSON. A name with spaces ends at the next slash.
     static HOME: LazyLock<Regex> = LazyLock::new(|| regex(
-        r#"(?i)([\\/](?:Users|Documents and Settings)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
+        r#"(?i)([\\/](?:Users|Documents and Settings|home)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
         (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
+        (regex(r"(?i)https://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+"), "<secret>"),
         (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{16,}"), "<secret>"),
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
         (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*"?'?)[^\s"',;&]+"#), "$1$2<secret>"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*"?'?)[^\s"',;&}]+"#), "$1$2<secret>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
+        (regex(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), "<mac>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
     ]);
     let text = CONTROL.replace_all(text, "");
@@ -112,6 +114,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
             format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
         })
         .into_owned();
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
+    text = PREFIX.replace_all(&text, "<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
@@ -134,9 +139,10 @@ pub(crate) fn clean_copy(text: &str) -> String {
 fn private_names() -> Vec<String> {
     const COMMON: [&str; 8] = ["admin", "administrator", "user", "owner", "default", "public", "guest", "system"];
     let last = |text: &str| text.rsplit(['\\', '/']).next().unwrap_or("").trim().to_string();
-    let mut names: Vec<String> = ["USERNAME", "USERPROFILE", "COMPUTERNAME"]
+    let mut names: Vec<String> = ["USERNAME", "USERPROFILE", "COMPUTERNAME", "USER", "LOGNAME", "HOME", "HOSTNAME"]
         .iter()
         .filter_map(|key| std::env::var(key).ok())
+        .chain(cfg!(target_os = "linux").then(|| std::fs::read_to_string("/etc/hostname").ok()).flatten())
         .chain(crate::session_user::behind_elevation().map(|user| user.account.clone()))
         .map(|value| last(&value))
         .filter(|name| name.chars().count() >= 3 && !COMMON.contains(&name.to_lowercase().as_str()))
@@ -458,4 +464,16 @@ mod tests {
             assert!(!is_issue_page(url), "{url}");
         }
     }
+}
+
+#[test]
+fn linux_identity_and_prefix_are_private() {
+    let text = clean("/home/stranger/file alice myhost /games/compatdata/42/pfx/drive_c/private", &["alice".into(), "myhost".into()]);
+    for secret in ["stranger", "alice", "myhost", "private"] { assert!(!text.contains(secret), "{text}"); }
+    let windows_prefix = clean(r"C:\Users\bob\SteamLibrary\steamapps\compatdata\42\pfx\drive_c\private", &[]);
+    assert!(!windows_prefix.contains("bob") && !windows_prefix.contains("SteamLibrary") && !windows_prefix.contains("compatdata") && !windows_prefix.contains("private"), "{windows_prefix}");
+    let json_prefix = clean(r#"{"path":"C:\\Users\\bob\\SteamLibrary\\steamapps\\compatdata\\42\\pfx\\drive_c\\private"}"#, &[]);
+    assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
+    let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
+    assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
 }

@@ -366,14 +366,14 @@ Build the native Windows UI and companion tools with `cargo build --release --lo
 
 **Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. Meridian makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the Meridian folder, and restarts Meridian.
 
-The signing key is the one of Dora Bench (ID `941DA758C5244BE8`), so installed copies accept Meridian. The private key stays out of the repository and outside release zips. After building a release:
+The updater expects public key ID `941DA758C5244BE8`. Keep signing credentials offline and outside the repository. On a trusted Windows x64 host, prepare the locked tools before making credentials available.
 
 ```powershell
-npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --app-version <version> Meridian-<version>-update-win-x64.zip
-python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
-# For opt-in beta channel releases:
-python tools/package.py manifest --beta Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
+npm ci --prefix tools/signer --ignore-scripts --no-audit
+cargo build --locked -p meridian --example verify_update
 ```
+
+After the final build, run `tools/sign-release.ps1` interactively with `-Version` and `-KeyPath`. Add `-Beta` for the opt-in channel. Enter the password at the signer prompt. The script verifies the update ZIP against the configured public key before creating the manifest.
 
 Attach both zips and the `.sig` to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
 

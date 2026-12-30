@@ -38,8 +38,9 @@ fn endpoints_for_channel(beta: bool) -> Result<Vec<tauri::Url>, String> {
         .map(|raw| tauri::Url::parse(raw).map_err(|err| format!("Invalid updater URL: {}", err)))
         .collect()
 }
-const UPDATE_HELPER: &str = r#"param(
+const UPDATE_HELPER: &str = concat!(r#"param(
     [Parameter(Mandatory=$true)][string]$Zip,
+    [Parameter(Mandatory=$true)][string]$Sha256,
     [Parameter(Mandatory=$true)][string]$Target,
     [Parameter(Mandatory=$true)][string]$Exe,
     [Parameter(Mandatory=$true)][int]$WaitPid,
@@ -47,19 +48,38 @@ const UPDATE_HELPER: &str = r#"param(
     [int]$LockWait = 30
 )
 $ErrorActionPreference = 'Stop'
+"#, include_str!("safe_tree.ps1"), r#"
 function Write-Log([string]$Message) {
     try {
         Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format o), $Message)
     } catch { }
 }
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("meridian-update-" + [Guid]::NewGuid().ToString("N"))
+$payloadDir = Join-Path $stage "payload"
+$archive = Join-Path $stage "update.zip"
 try {
+    Assert-SafeTree $Zip
+    Assert-SafeTree $Target
+    Assert-SafeTree ([IO.Path]::GetDirectoryName($Log)) -ParentsOnly
+    if (Test-Path -LiteralPath $Log) { Assert-SafeTree $Log }
+    Assert-SafeTree ([IO.Path]::GetTempPath()) -ParentsOnly
+    $safeLog = $true
     Write-Log "waiting for process $WaitPid"
     try { Wait-Process -Id $WaitPid -Timeout 90 -ErrorAction Stop } catch { }
     Start-Sleep -Milliseconds 500
+    if ($Sha256 -notmatch '^[0-9a-fA-F]{64}$') { throw "Invalid expected update hash." }
+    if (Test-Path -LiteralPath $stage) { throw "Staging folder already exists." }
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
-    Expand-Archive -LiteralPath $Zip -DestinationPath $stage -Force
-    $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $stage $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
+    Assert-SafeTree $stage
+    Copy-Item -LiteralPath $Zip -Destination $archive -Force
+    Assert-SafeTree $archive
+    $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    if ($actual -ne $Sha256) { throw "Update archive changed after verification." }
+    New-Item -ItemType Directory -Force -Path $payloadDir | Out-Null
+    Assert-SafeTree $payloadDir
+    Expand-Archive -LiteralPath $archive -DestinationPath $payloadDir -Force
+    Assert-SafeTree $payloadDir
+    $payload = @("Meridian", "Dora Bench") | ForEach-Object { Join-Path $payloadDir $_ } | Where-Object { Test-Path (Join-Path $_ "Meridian.exe") } | Select-Object -First 1
     if (-not $payload) { throw "Update archive has no Meridian.exe" }
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
     # A program that is still open cannot be replaced. This is found out before any file changes: an update that
@@ -72,25 +92,33 @@ try {
         if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
         Start-Sleep -Seconds 1
     }
-    & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    Assert-SafeTree $stage
+    Assert-SafeTree $Target
+    & robocopy.exe $payload $Target /E /XJ /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
     # Shortcuts to the old name must not start an old version.
     $old = Join-Path $Target "Dora-Bench.exe"
     if (Test-Path -LiteralPath $old) { Copy-Item -LiteralPath (Join-Path $Target "Meridian.exe") -Destination $old -Force }
     $Exe = Join-Path $Target "Meridian.exe"
+    Assert-SafeTree $Exe
     Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath $Zip -Force -ErrorAction SilentlyContinue
     Write-Log "updated $Target; starting $Exe"
     Start-Process -FilePath $Exe -WorkingDirectory $Target
 } catch {
+    if (-not $safeLog) { exit 1 }
+    Assert-SafeTree $Target
     Write-Log ("FAILED: " + $_.Exception.Message)
-    try { Start-Process -FilePath $Exe -WorkingDirectory $Target } catch { }
+    try {
+        if (Test-Path -LiteralPath $Exe) { Assert-SafeTree $Exe } else { Assert-SafeTree ([IO.Path]::GetDirectoryName($Exe)) -ParentsOnly }
+        Start-Process -FilePath $Exe -WorkingDirectory $Target
+    } catch { }
     exit 1
 } finally {
-    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $stage) { Assert-SafeTree $stage; Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
 }
-"#;
+"#);
 
 /// The signed update archive is a Windows program.
 fn only_on_windows() -> Result<(), String> {
@@ -120,8 +148,15 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
         let raw = file.name().replace('\\', "/");
-        if raw.ends_with('/') { continue; }
-        let (folder, rel) = raw.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
+        let is_dir = raw.ends_with('/');
+        let trimmed = raw.trim_end_matches('/');
+        if is_dir && RELEASE_ROOTS.contains(&trimmed) {
+            if root.get_or_insert_with(|| trimmed.to_string()) != trimmed {
+                return Err(format!("Unexpected file in the update package: {}", raw));
+            }
+            continue;
+        }
+        let (folder, rel) = trimmed.split_once('/').filter(|(folder, _)| RELEASE_ROOTS.contains(folder))
             .ok_or_else(|| format!("Unexpected file in the update package: {}", raw))?;
         if root.get_or_insert_with(|| folder.to_string()) != folder {
             return Err(format!("Unexpected file in the update package: {}", raw));
@@ -133,6 +168,7 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
         {
             return Err(format!("Unsafe path in the update package: {}", raw));
         }
+        if is_dir { continue; }
         if rel == RELEASE_EXE { has_exe = true; }
     }
     if !has_exe {
@@ -177,13 +213,33 @@ fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Pa
     }
 }
 
+#[cfg(windows)]
+fn system_powershell() -> PathBuf {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+    }
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len > 0 && len < buf.len() {
+        let candidate = PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+            .join(r"WindowsPowerShell\v1.0\powershell.exe");
+        if candidate.is_file() { return candidate; }
+    }
+    PathBuf::from("powershell.exe")
+}
+
+#[cfg(not(windows))]
+fn system_powershell() -> PathBuf { PathBuf::from("powershell.exe") }
+
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
-fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
-    let mut command = Command::new("powershell.exe");
+fn helper_command(script: &Path, zip: &Path, sha256: &str, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
+    let mut command = Command::new(system_powershell());
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
         .arg(script)
         .arg("-Zip").arg(zip)
+        .arg("-Sha256").arg(sha256)
         .arg("-Target").arg(target)
         .arg("-Exe").arg(exe)
         .arg("-WaitPid").arg(wait_pid.to_string())
@@ -265,6 +321,9 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
         .map_err(|err| error_text(err))?
         .ok_or("Meridian is already up to date.")?;
 
+    if update.download_url.scheme() != "https" {
+        return Err("Refusing non-HTTPS update download URL.".into());
+    }
     let bytes = update
         .download(|_chunk, _total| {}, || {})
         .await
@@ -280,10 +339,12 @@ pub(crate) async fn install_app_update(app: AppHandle) -> Result<Value, String> 
     let script_path = updates.join("apply-update.ps1");
     let log_path = updates.join("apply-update.log");
     fs::write(&zip_path, &bytes).map_err(|err| format!("Could not save the update: {}", err))?;
+    let zip_sha256 = crate::receipt::sha256_file(&zip_path)
+        .map_err(|err| format!("Could not hash the update: {}", err))?;
     fs::write(&script_path, UPDATE_HELPER).map_err(|err| format!("Could not save the updater: {}", err))?;
     let _ = fs::write(&log_path, "");
 
-    let mut command = helper_command(&script_path, &zip_path, &target, &exe, std::process::id(), &log_path);
+    let mut command = helper_command(&script_path, &zip_path, &zip_sha256, &target, &exe, std::process::id(), &log_path);
     let child = command.spawn().map_err(|err| format!("Could not start the updater: {}", err))?;
     drop(child);
 
@@ -329,8 +390,12 @@ mod tests {
         assert!(refused(&[("Other/Meridian.exe", "MZ")]).contains("Unexpected file"));
         assert!(refused(&[("Meridian/Meridian.exe", "MZ"), ("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Unexpected file"), "one folder only");
         assert!(refused(&[("Meridian/../evil.txt", "x"), ("Meridian/Meridian.exe", "MZ")]).contains("Unsafe path"));
+        assert!(refused(&[("Meridian/../escape/", ""), ("Meridian/Meridian.exe", "MZ")]).contains("Unsafe path"));
         assert!(refused(&[("Meridian/activity-kit/Start-Bench.ps1", "# kit")]).contains("Meridian.exe"));
         assert!(refused(&[("Dora Bench/Dora-Bench.exe", "MZ")]).contains("Meridian.exe"), "a release from before the new name");
+        assert!(validate_portable_release_zip(&release_zip(&[
+            ("Meridian/", ""), ("Meridian/activity-kit/", ""), ("Meridian/Meridian.exe", "MZ"),
+        ])).is_ok(), "safe directory entries stay accepted");
         assert!(validate_portable_release_zip(b"not a zip").is_err());
     }
 
@@ -385,6 +450,7 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         for (name, body) in installed { fs::write(target.join(name), body).unwrap(); }
         fs::write(dir.0.join("update.zip"), release_zip(archive)).unwrap();
+        let digest = crate::receipt::sha256_file(&dir.0.join("update.zip")).unwrap();
         let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
         assert_eq!(UPDATE_HELPER.matches("Start-Process").count(), UPDATE_HELPER.matches(start).count());
         // The test does not wait half a minute for a program that stays open.
@@ -393,7 +459,7 @@ mod tests {
         fs::write(dir.0.join("apply.ps1"), UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"").replace(wait, "[int]$LockWait = 1")).unwrap();
         let _open = in_use.map(|name| fs::OpenOptions::new().read(true).share_mode(0).open(target.join(name)).unwrap());
         // No process has this id.
-        let status = helper_command(&dir.0.join("apply.ps1"), &dir.0.join("update.zip"), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
+        let status = helper_command(&dir.0.join("apply.ps1"), &dir.0.join("update.zip"), &digest, &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
             .status().unwrap();
         (dir, status)
     }
@@ -418,6 +484,27 @@ mod tests {
         let (dir, status) = run_update(&archive, &installed, None);
         assert!(status.success(), "{status}");
         assert_eq!(fs::read_to_string(dir.0.join("Dora Bench").join("runner").join("meridian-runner.exe")).unwrap(), "new");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_changed_update_archive_is_rejected_before_extracting() {
+        let dir = crate::build_repairs::ScratchFolder::new("update-hash").unwrap();
+        let target = dir.0.join("Dora Bench");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("Meridian.exe"), "old").unwrap();
+        let zip = dir.0.join("update.zip");
+        fs::write(&zip, release_zip(&[("Dora Bench/Meridian.exe", "new")])).unwrap();
+        let script = dir.0.join("apply.ps1");
+        let start = "Start-Process -FilePath $Exe -WorkingDirectory $Target";
+        let wait = "[int]$LockWait = 30";
+        fs::write(&script, UPDATE_HELPER.replace(start, "Write-Log \"started $Exe\"").replace(wait, "[int]$LockWait = 1")).unwrap();
+        let status = helper_command(&script, &zip, &"0".repeat(64), &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"))
+            .status().unwrap();
+        assert_eq!(status.code(), Some(1));
+        assert_eq!(fs::read_to_string(target.join("Meridian.exe")).unwrap(), "old");
+        let log = fs::read_to_string(dir.0.join("log.txt")).unwrap();
+        assert!(log.contains("Update archive changed after verification"), "{log}");
     }
 
     #[cfg(windows)]

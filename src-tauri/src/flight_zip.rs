@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 use zip::write::SimpleFileOptions;
 
 const CLEANED: [&str; 6] = ["json", "jsonl", "log", "txt", "ini", "toml"];
-/// Numbers only, and long: copied as they are.
+/// Parse CSV as records so quoted fields remain intact.
 const COPIED: [&str; 1] = ["csv"];
 /// The game's own data folder of a run.
 const GAME_DATA: &str = "data";
@@ -423,6 +423,14 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
         let mut zip = zip::ZipWriter::new(File::create(&part)?);
         let mut sums = Vec::new();
         let mut add = |name: &str, body: &[u8]| -> io::Result<()> {
+            if name.contains([':', '\\']) || name.split('/').any(|c| matches!(c, "" | "." | "..")) {
+                return Err(io::Error::other("Unsafe archive path"));
+            }
+            let csv;
+            let body = if name.ends_with(".csv") {
+                csv = private_csv(body)?;
+                csv.as_slice()
+            } else { body };
             sums.push((name.to_string(), crate::verify::sha256(body)));
             zip.start_file(name, SimpleFileOptions::default())?;
             zip.write_all(body)
@@ -432,6 +440,10 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
                 .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
             let body = crate::issue_report::clean_copy(&body);
             add(name, body.as_bytes())?;
+        }
+        if summary["complete"] != true || summary["status"] != "complete" || !crate::receipt::read_gate_receipt(&flight.join("gate_receipt.json"))
+            .is_some_and(|receipt| receipt.overall == Some(crate::receipt::Verdict::Pass)) {
+            add("DIAGNOSTIC-ONLY.txt", b"Not publishable: failed, incomplete or unverified flight.\n")?;
         }
         // A log of the game is in the ZIP twice: under the name of its first zone, as the kit has it, and where the
         // runner wrote it. Cleaning goes over all of a log many times, so the second copy takes the text of the first.
@@ -446,6 +458,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
         let mut measured_game_stdout: Option<String> = None;
         for file in files(flight, &mut unread) {
             let name = file.strip_prefix(flight).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+            if !allowed_file(&name) { continue; }
             if name.eq_ignore_ascii_case("build-info.json") || name.eq_ignore_ascii_case("pc-info.json") || points.iter().any(|(point, _)| name.eq_ignore_ascii_case(point)) {
                 continue;
             }
@@ -471,7 +484,7 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
             }
         }
         if let (false, Some(stdout)) = (has_measured_victory_log, &measured_game_stdout) {
-            add("measured/run/victory.log", log_for_bots(stdout, &metadata.pc_info).as_bytes())?;
+            add("measured/run/victory.log", crate::issue_report::clean_copy(&log_for_bots(stdout, &metadata.pc_info)).as_bytes())?;
         }
         zip.start_file(crate::verify::SUMS, SimpleFileOptions::default())?;
         zip.write_all(crate::verify::sums(&sums).as_bytes())?;
@@ -483,6 +496,74 @@ fn write_with(flight: &Path, metadata: &Metadata) -> Result<(PathBuf, Vec<String
         return Err(failed(err));
     }
     Ok((target, unread))
+}
+
+fn allowed_file(name: &str) -> bool {
+    let parts: Vec<_> = name.split('/').collect();
+    match parts.as_slice() {
+        ["freecam.json" | "gate_receipt.json" | "background.json" | "out-of-memory.json"] => true,
+        ["warmup" | "measured", "load.csv"] => true,
+        ["warmup" | "measured", run, rest @ ..] if *run == "run" || (run.len() == 25 && run.starts_with("20")
+            && run.bytes().all(|b| b.is_ascii_hexdigit() || matches!(b, b'T' | b'Z' | b'-'))) =>
+            matches!(rest, ["result.json" | "run.json" | "frames.csv" | "presents.csv" | "camera.log" | "victory.log"
+                | "game-stdout.txt" | "game-stderr.txt" | "load.jsonl" | "background.jsonl"] | ["metrics", "virage.jsonl"]),
+        _ => false,
+    }
+}
+
+fn private_csv(body: &[u8]) -> io::Result<Vec<u8>> {
+    let mut reader = csv::ReaderBuilder::new().has_headers(false).from_reader(body);
+    let mut writer = csv::Writer::from_writer(Vec::new());
+    let mut private_columns = Vec::new();
+    for (row, record) in reader.records().enumerate() {
+        let record = record?;
+        for (column, field) in record.iter().enumerate() {
+            if row == 0 {
+                let key = field.trim_start_matches('\u{feff}').to_ascii_lowercase().replace([' ', '_', '-'], "");
+                if matches!(key.as_str(), "user" | "username" | "hostname" | "computername" | "home" | "wineprefix"
+                    | "exepath" | "executablepath" | "commandline") {
+                    private_columns.push(column);
+                }
+            }
+            if row > 0 && private_columns.contains(&column) {
+                writer.write_field("<private>")?;
+            } else if field.parse::<f64>().is_ok() || matches!(field, "" | "NA") {
+                writer.write_field(field)?;
+            } else {
+                writer.write_field(crate::issue_report::clean_copy(field))?;
+            }
+        }
+        writer.write_record(None::<&[u8]>)?;
+    }
+    writer.into_inner().map_err(|err| err.into_error())
+}
+
+#[test]
+fn private_csv_and_prefix_exclusion() {
+    assert!(!allowed_file("measured/run/pfx/drive_c/victory.log"));
+    assert!(!allowed_file("measured/run/private.txt"));
+    assert!(allowed_file("warmup/load.csv"));
+    assert!(allowed_file("measured/load.csv"));
+    assert_eq!(private_csv(b"User Name,hostname,time\njoe,pc,1.0\n").unwrap(), b"User Name,hostname,time\n<private>,<private>,1.0\n");
+    let clean = private_csv(b"label,time\n\"/home/stranger/file, test\",1.020\n").unwrap();
+    assert_eq!(String::from_utf8(clean).unwrap(), "label,time\n\"/home/<user>/file, test\",1.020\n");
+}
+
+#[test]
+fn load_csv_is_included_in_the_exported_zip() {
+    use std::io::Read as _;
+    let dir = crate::build_repairs::ScratchFolder::new("flightzipload").unwrap();
+    let flight = dir.0.join("20261226T010203Z-demo-series-s");
+    fs::create_dir_all(flight.join("measured")).unwrap();
+    fs::write(flight.join("freecam.json"), r#"{"status":"complete","complete":true}"#).unwrap();
+    let body = format!("{}\n1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16\n", crate::flight_load::HEADER);
+    fs::write(flight.join("measured").join(crate::flight_load::FILE), &body).unwrap();
+    let metadata = Metadata { build_info: json!({"name": "demo"}), pc_info: json!({}) };
+    let (zip, _) = write_with(&flight, &metadata).unwrap();
+    let mut archive = zip::ZipArchive::new(File::open(&zip).unwrap()).unwrap();
+    let mut text = String::new();
+    archive.by_name("measured/load.csv").unwrap().read_to_string(&mut text).unwrap();
+    assert_eq!(text, body);
 }
 
 fn has_extension(file: &Path, list: &[&str]) -> bool {
@@ -498,7 +579,12 @@ fn files(dir: &Path, unread: &mut Vec<String>) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in entries.flatten() {
         let (path, Ok(kind)) = (entry.path(), entry.file_type()) else { continue };
-        if kind.is_dir() && !entry.file_name().eq_ignore_ascii_case(GAME_DATA) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if fs::symlink_metadata(&path).map_or(true, |m| m.file_attributes() & 0x400 != 0) { continue; }
+        }
+        if kind.is_dir() && !matches!(entry.file_name().to_str(), Some("pfx" | "prefix" | "drive_c" | "compatdata" | ".wine")) && !entry.file_name().eq_ignore_ascii_case(GAME_DATA) {
             found.extend(files(&path, unread));
         } else if entry.file_name().eq_ignore_ascii_case(crate::background::NAMES_FILE) {
             // The names of the programs on this PC are nobody else's business.
@@ -556,7 +642,8 @@ mod tests {
             format!("{part}/metrics/virage.jsonl")] {
             assert!(names.contains(&name), "{name} in {names:?}");
         }
-        assert_eq!(names.len(), 9, "{names:?}");
+        assert!(names.iter().any(|n| n == "DIAGNOSTIC-ONLY.txt"));
+        assert_eq!(names.len(), 10, "{names:?}");
         let mut review = String::new();
         archive.by_name("REVIEW.txt").unwrap().read_to_string(&mut review).unwrap();
         assert!(review.starts_with("Notes for reviewers\n") && review.contains("Fidelity: not counted"), "{review}");

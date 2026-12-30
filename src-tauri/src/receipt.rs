@@ -308,7 +308,21 @@ mod tests {
     }
 
     #[test]
-    fn write_and_verify_ready_marker_uses_measurement_validity() {
+    fn sha256_known_bytes() {
+        let dir = std::env::temp_dir().join(format!("meridian-sha256-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("abc.txt");
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_and_verify_ready_marker_uses_measurement_validity_and_detects_tamper() {
         let dir = std::env::temp_dir().join(format!("meridian-receipt-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -324,6 +338,9 @@ mod tests {
         let marker = write_ready_marker(&zip, "alpha", Some("abc"), Some("series-x"), "COMPLETED", true, Some(&receipt)).unwrap();
         assert!(marker.publishable);
         assert!(verify_ready_marker(&zip.with_extension("ready")).unwrap());
+        // Tampering with the ZIP must invalidate marker verification.
+        fs::write(&zip, b"PK\x03\x04tampered").unwrap();
+        assert!(!verify_ready_marker(&zip.with_extension("ready")).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

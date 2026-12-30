@@ -661,6 +661,14 @@ mod tests {
     }
 
     #[test]
+    fn parse_expect_trims_comments_and_bom() {
+        let map = parse_expect("\u{feff}# comment\n; semi\n  frame_rate = 60 \n\nsync_interval=1\n");
+        assert_eq!(map.get("frame_rate").map(String::as_str), Some("60"));
+        assert_eq!(map.get("sync_interval").map(String::as_str), Some("1"));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
     fn parse_kv_receipt_reads_console_and_shader_flags() {
         let line = "profile=series-s output=1920x1080 internal=1280x720 upscaler=title_taau scale_override=false shader_math_lowered=false native_f16=true";
         let r = parse_kv_receipt(line).unwrap();

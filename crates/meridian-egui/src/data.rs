@@ -182,17 +182,11 @@ pub fn badge_tone(raw: &str) -> Tone {
         .split(|c: char| c.is_whitespace() || c == '(')
         .next()
         .unwrap_or("");
-    if matches!(base, "PASS" | "PASS-C") {
+    if matches!(base, "PASS" | "VALID") {
         return Tone::Green;
     }
-    if base == "HOLD" {
-        return Tone::Amber;
-    }
-    if matches!(base, "FAIL" | "REJECT") {
+    if matches!(base, "FAIL" | "INVALID") {
         return Tone::Red;
-    }
-    if matches!(base, "N/A-CARD" | "OPEN") {
-        return Tone::Neutral;
     }
     if matches!(v.as_str(), "TRUE" | "COMPLETED" | "COMPLETE" | "DONE" | "YES" | "OK" | "RECORDED" | "READY" | "ALLOWED") {
         Tone::Green

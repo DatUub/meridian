@@ -67,11 +67,11 @@ The runner starts the build (if its program starts the game as a second process,
 
 Flights up to v0.3 were flown by another program, a port of VIrage. Meridian v0.4.0 no longer has its code or its tracks. Saved flights of it stay readable, but they are never compared with new ones.
 
-## Integrity & Parity Verification
+## Measurement & Receipt Verification
 
-The v3 gate rubric (G0-G6, updated 2026-12-28) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
+Meridian validates pure measurement integrity (run completion, `frames.csv` / PresentMon checks, raw vs. generated frame separation) and records objective environment & receipt metadata (hashes, GPU adapter, console profile, resolution, upscaler, FG state, and single-line `key=value` receipts). External human-review rubrics ([docs/INTEGRITY.md](docs/INTEGRITY.md)) are not enforced or displayed in Meridian.
 
-`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable summary on stderr. Exit codes: 0 VALID, 1 INVALID/INCOMPLETE, 4 wrong arguments.
 
 ```powershell
 # meridian-runner receipt set
@@ -94,9 +94,9 @@ to override the defaults. Reset to defaults for Freecam Series S and the Activit
 The separate Freecam page and CLI keep their own selections. The startup checklist checks local tools and files.
 A successful first pass is still needed to verify frame capture.
 
-`--frames` defaults to a sibling `frames.csv` when omitted. For a flight up to v0.3, its own `frames.csv` and a PresentMon capture both work. From its own file, G5 calculates every frame time again and compares the averages with `run.json`; G3 is `HOLD`, because the file records no process, GPU time or fence waits. G1, G2 and G4 are reported as `HOLD` (`not checked by offline receipt verifier`); the verifier never treats unchecked gates as `PASS`. G6 is also `HOLD` when the resolution, upscaler, frame generation or rendering GPU is not recorded.
+`--frames` defaults to a sibling `frames.csv` when omitted. Both PresentMon captures and flight-runner `frames.csv` files are validated for frame count and mean FPS consistency against `run.json` / `result.json`.
 
-An Activity Kit run is judged by the parity rules of the app: `PASS`, `HOLD` or `REJECT`, whatever `overall` its receipt holds. `--frames` does not go with it.
+Activity Kit runs (`--receipt` + `--fair`) parse legacy `gate_receipt.json` files tolerantly for completion and objective metadata without enforcing rubric verdicts. `--frames` does not go with it.
 
 ## The uniform rules
 
@@ -138,7 +138,7 @@ Some builds compile all their shaders before the game starts, which can take ove
 
 Every flight also gets a results ZIP in `freecam\zips` in your build destination, whether it finished, failed or was cancelled. Its name starts with the build and the console, for example `larp-6a9850-ss-freecam-<time>.zip` (`sx` is Series X). At the root it has the same files as Activity Kit results, with one pass for each zone: `<zone>.json`, `<zone>.csv`, `<zone>.frames.csv`, `<zone>.mem.csv`, `<zone>.vram.csv` and `<zone>.gpu.csv`, the same with `-warm` for the warm-up, the game's log of a round as `<first zone>.game.log`, and `run_summary.json`, `run-info.json`, `fair.json`, `site.json`, `gate_receipt.json`, `build-info.json` and `pc-info.json`. `freecam.json` and the runner's own files (`result.json`, `frames.csv` and the logs in `warmup` and `measured`) are in it too. `measured/run/victory.log` is a copy of the measured round's game log with one added line that names the graphics card. `REVIEW.txt` tells reviewers in words which checks failed and what that cost (see below). `report.html` shows the flight with its frame time graphs in any browser, without a network. `SHA256SUMS` lists every other file.
 
-A failed check does not stop a flight and does not leave it out of the comparison. It takes fidelity points off 100, and the measured frame rates stay as they are. The amounts are those that [activity.wtf](https://activity.wtf/method) publishes for a fair run: 5 for each console setting the build does not hold, 10 for each shortcut that was still on, 1 to 10 for draws left out while pipelines are made, 2 for replacement shaders, 3 for a failed G1 or G2 and 2 for a failed G3 or G4. A check without an answer (HOLD) costs nothing and is listed as not checked. The list is in `REVIEW.txt`, in `fair.json` as `fidelity`, and on the Results page. It is Meridian's own count and covers the flight only, not what a build does on its own default settings.
+A failed check does not stop a flight and does not leave it out of the comparison. It takes fidelity points off 100, and the measured frame rates stay as they are: 5 for each console setting the build does not hold, 10 for each shortcut that was still on, 1 to 10 for draws left out while pipelines are made, and 2 for replacement shaders. The list is in `REVIEW.txt`, in `fair.json` as `fidelity`, and on the Results page. It is Meridian's own count and covers the flight only, not what a build does on its own default settings.
 
 A flight also records its 0.1% low, P99.9, the frames over 50, 100 and 250 ms, the three slowest frames with their zone and second, the share of time in stutters (frames that took more than twice the median of the 60 around them) and the most RAM and video memory. Meridian compares the frames that the build showed with the engine's own frame counter: one for each means that no generated frames are in the result. Frames that a graphics driver adds by itself afterwards are not seen by this check.
 
@@ -230,27 +230,26 @@ The last five only show what Meridian has: `info` the active kit, the chosen tra
 | `progress` | number or null | 0 to 1. Starts again with the measured flight. Null for a kit run |
 | `live_fps` | number or null | |
 | `result` | object or null | For a flight that ended, only with `--run-id`: `outcome` (`code`, `label`, `reason`), `complete`, `comparable`, `track`, `zones`, `track_sha256`, `fps`, `low_1pct_fps`, `frames`, `has_parity_report` |
-| `result` of a kit run | object or null | `outcome`, `status`, `gate` (`PASS`, `HOLD`, `REJECT`), `console_values_held`, `fps`, `low_1pct_fps`, `low_01pct_fps`, `zip` (its file name), `has_parity_report` |
+| `result` of a kit run | object or null | `outcome`, `status`, `console_values_held`, `fps`, `low_1pct_fps`, `low_01pct_fps`, `zip` (its file name), `has_parity_report` |
 
 Compare two flights only when both are `comparable` and have the same `track_sha256`.
 
 Flights from before v0.3.0-beta have no record, so some of these fields are missing. Kit runs from v0.3.0 and before have no `result`.
 
-**`parity`** is the `gate_receipt.json` of the flight or kit run, with local paths replaced by `<path>`:
-
-A receipt of the kit can have more or fewer of these fields.
+**`parity`** returns the saved objective receipt and environment metadata of the flight or kit run (with local paths replaced by `<path>` and legacy rubric verdict fields stripped):
 
 | Field | Value |
 | --- | --- |
-| `schema`, `schemaVersion` | `activity/gate-receipt`, `1` |
-| `overall` | `PASS`, `HOLD` or `REJECT` |
+| `schema` | `meridian/measurement-receipt` (legacy receipts are also parsed tolerantly) |
+| `valid`, `completed` | Measurement completion and frame-capture validity booleans |
 | `runStatus` | `COMPLETED` or `FAILED` |
-| `gates` | `G1`, `G2`, `G3`, `G4`, `Item5`, each with `status` (`PASS`, `HOLD`, `FAIL`), `detail` and `counts` |
-| `parity` | `status` and `detail` |
-| `findings` | List of `what` and `evidence` |
-| `closest_values` | Settings the build refused: `key`, `want`, `used` |
-| `cut_logs` | A sentence for each log of the game that was longer than the 16 MB that the check reads, so that only its end was checked. Empty when all of it was read |
-| `comparable`, `rules`, `runDir`, `generatedUtc`, `protocol`, `manualReviewRequired`, `readbackCount` | As saved with the flight |
+| `console`, `hardware`, `settings` | Declared console profile, GPU/system adapter info, and readback settings |
+| `frames` | `presented`, `sdk_presented`, `generated`, `frame_generation_active` |
+| `kv_receipt` | Parsed single-line `key=value` receipt (`profile`, `output`, `internal`, `upscaler`, `scale_override`, `shader_math_lowered`, `native_f16`) |
+| `notes`, `findings` | Objective run notes and log observations |
+| `closest_values` | Settings the build substituted: `key`, `want`, `used` |
+| `cut_logs` | Note for any game log truncated past the 16 MB tail limit |
+| `comparable`, `rules`, `runDir`, `generatedUtc` | As saved with the flight |
 
 **Errors** have the form `{"schema":1,"error":{"code":"...","message":"..."}}`. Codes: `invalid_input`, `settings_unreadable`, `busy` (with `active`), `unknown_build` and `ambiguous_build` (with `available`), `mcp_disabled`, `elevation_cancelled`, `preflight_failed`, `start_failed`, `unknown_run`, `not_finished`, `no_report`, `wrong_kind`.
 

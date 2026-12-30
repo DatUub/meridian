@@ -3,7 +3,7 @@
 //! The module owns its schema, manifest block, CSV layout, OpenXR runtime
 //! detection, synthetic stereo fallback and VR-only validation. It does not
 //! read or write flat-screen run schemas, `frames.csv`, Freecam/Save-Game
-//! tracks or Gate Rubric v3 receipts.
+//! tracks or desktop measurement receipts.
 //!
 //! Runtime detection follows the OpenXR active runtime manifest: the
 //! `XR_RUNTIME_JSON` environment variable first, then the Windows

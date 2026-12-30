@@ -119,7 +119,7 @@ impl MeridianApp {
                     ),
                 )
                 .on_hover_text(
-                    "Separate from G0-G6: flags motion smoothing/reprojection enabled or an actual per-eye resolution that does not match the selected preset.",
+                    "Flags motion smoothing/reprojection enabled or an actual per-eye resolution that does not match the selected preset.",
                 );
                 widgets::muted(
                     ui,

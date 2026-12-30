@@ -1,6 +1,6 @@
 # Integrity and parity gates (v3)
 
-Updated 2026-12-28 (Gate Rubric v3). This rubric applies to port audits and to offline receipt verification by `meridian-audit` and the Meridian UI.
+Updated 2026-12-30 (external reference only). Gate Rubric v3 (G0–G6) is used exclusively for manual human review in `MASTER_MATRIX.md` and is not enforced or displayed in Meridian or `meridian-audit`.
 
 Every gate asks whether a build preserves the console's logical GPU workload, waits and frame accounting. Host-only optimizations that keep the exact work, order and dependencies are allowed.
 

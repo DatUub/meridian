@@ -1,11 +1,11 @@
 {
-  "version": "0.4.4",
-  "notes": "Ships the native egui interface, Live Console and queue improvements, Build Browser tag pinning, and v3 integrity reporting.",
-  "pub_date": "2026-12-28T13:40:35Z",
+  "version": "0.4.5",
+  "notes": "Meridian 0.4.5",
+  "pub_date": "2026-12-30T07:38:58Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbENrN0w4MFVuRkd1ZzNEZ29xT2JYZzYvSkw3c1BHYkdKTU1MUG1oU2g5ZDVDTzdrZ2NPTEpnMTEwTUNVdlczQVBaM2R4VkxHNVVLZ2FZeEhkOTI3VFE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NDY1MDA4CWZpbGU6TWVyaWRpYW4tMC40LjQtdXBkYXRlLXdpbi14NjQuemlwCXZlcnNpb246MC40LjQKTnJML0pHckhHZDI0cmVLNVc0clVpMmo1WkxBbVN2bFdSaThJU2dPMUt5Z2xCWTVHT0tiWEs2RmF2aWl3QTF3N20xcVBVM0gxektUcm5CYVA0ZGNERGc9PQo=",
-      "url": "https://github.com/ERROR890/meridian/releases/download/v0.4.4/Meridian-0.4.4-update-win-x64.zip"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUb1N5VEZXS2NkbERzTnpMSmhZOCtid2pLL2x0YXpUYXp4NEJiNW5hQjZSYmdYeXRBZTMvUlB1ME1CQnp4WFJoVndoSUUrUDZRcWNPMFJqVXhiYVM2NGY2VVlPQUFhMXdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjE2MzM2CWZpbGU6TWVyaWRpYW4tMC40LjUtdXBkYXRlLXdpbi14NjQuemlwCXZlcnNpb246MC40LjUKdFNQbUlVSEUxUVZmT2V6dEo1dWUvelJJMkRQcUJSN2lvUzR1MFZJN09qUENqRi9qTEtyS051WWlWZmtqVnRiUk93YmRydFF3T0ROZGozQndsRzJPQ1E9PQo=",
+      "url": "https://github.com/ERROR890/meridian/releases/download/v0.4.5/Meridian-0.4.5-update-win-x64.zip"
     }
   }
 }

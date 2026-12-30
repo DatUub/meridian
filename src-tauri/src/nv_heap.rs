@@ -23,6 +23,37 @@ pub fn status(exe: &Path, wanted_mb: u32) -> Value {
     report(&read(exe), wanted_mb, crate::session_user::is_admin(), None)
 }
 
+/// Reads back the heap right after a write attempt (direct or elevated) and classifies a mismatch as `failed`.
+pub fn status_after_write(exe: &Path, wanted_mb: u32, error: Option<String>) -> Value {
+    let reason = error.unwrap_or_else(|| "the driver kept the old value".to_string());
+    report(&read(exe), wanted_mb, crate::session_user::is_admin(), Some(reason))
+}
+
+/// Canonical application key used by both `CreateApplication` and `FindApplicationByName`.
+/// Uses the lowercased full path with forward slashes so per-build executables stay distinct
+/// and post-write readback matches the created application entry.
+pub(crate) fn application_key(exe: &str) -> Result<String, String> {
+    let trimmed = exe.trim().trim_matches('"');
+    let file = Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if file.is_empty() {
+        return Err("the build has no exe".to_string());
+    }
+    Ok(trimmed.replace('\\', "/").to_lowercase())
+}
+
+/// Basename fallback key for reading legacy or driver-predefined profiles.
+fn application_basename(exe: &str) -> Option<String> {
+    let trimmed = exe.trim().trim_matches('"');
+    let file = Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    (!file.is_empty()).then_some(file)
+}
+
 /// Writes the wanted heap into the driver profile of `exe`. Needs administrator rights on Windows.
 pub fn write_now(exe: &Path, wanted_mb: u32) -> Result<(), String> {
     win::write(&super::display_path(exe), wanted_mb)
@@ -157,19 +188,34 @@ mod win {
             if found.is_null() { Err(format!("the NVIDIA driver has no {}", name)) } else { Ok(found) }
         }
 
-        /// The profile the driver takes for this exe.
-        fn profile_of(&self, exe: &str) -> Result<Option<Handle>, String> {
+        /// Looks up a single application key in the driver database.
+        fn find_application(&self, key: &str) -> Result<Option<Handle>, String> {
             unsafe {
                 let find: unsafe extern "C" fn(Handle, *const u16, *mut Handle, *mut App) -> i32 =
                     transmute(self.function(0xEEE5_66B2, "FindApplicationByName")?);
                 let mut app: Box<App> = Box::new(zeroed());
                 app.version = size_of::<App>() as u32 | 1 << 16;
                 let mut profile = null_mut();
-                match find(self.handle, wide(exe)?.as_ptr(), &mut profile, &mut *app) {
+                match find(self.handle, wide(key)?.as_ptr(), &mut profile, &mut *app) {
                     EXECUTABLE_NOT_FOUND => Ok(None),
                     status => check(status, "FindApplicationByName").map(|_| Some(profile)),
                 }
             }
+        }
+
+        /// The profile the driver takes for this exe. Checks the canonical full-path key first
+        /// (matching `add_profile`), then falls back to the basename for predefined/legacy profiles.
+        fn profile_of(&self, exe: &str) -> Result<Option<Handle>, String> {
+            let key = super::application_key(exe)?;
+            if let Some(profile) = self.find_application(&key)? {
+                return Ok(Some(profile));
+            }
+            if let Some(base) = super::application_basename(exe) {
+                if base != key {
+                    return self.find_application(&base);
+                }
+            }
+            Ok(None)
         }
 
         fn heap_in(&self, profile: Handle) -> Result<Option<Heap>, String> {
@@ -191,8 +237,8 @@ mod win {
 
         /// Puts an exe that no profile has into one of its own.
         fn add_profile(&self, exe: &str) -> Result<Handle, String> {
-            let file = std::path::Path::new(exe).file_name().map(|name| name.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if file.is_empty() { return Err("the build has no exe".to_string()); }
+            let app_key = super::application_key(exe)?;
+            let file = super::application_basename(exe).ok_or_else(|| "the build has no exe".to_string())?;
             let name = wide(&format!("Meridian {}", file))?;
             unsafe {
                 let find: unsafe extern "C" fn(Handle, *const u16, *mut Handle) -> i32 = transmute(self.function(0x7E4A_9A0B, "FindProfileByName")?);
@@ -210,7 +256,7 @@ mod win {
                 let add: unsafe extern "C" fn(Handle, Handle, *mut App) -> i32 = transmute(self.function(0x4347_A9DE, "CreateApplication")?);
                 let mut app: Box<App> = Box::new(zeroed());
                 app.version = size_of::<App>() as u32 | 1 << 16;
-                app.name = *wide(&file)?;
+                app.name = *wide(&app_key)?;
                 check(add(self.handle, profile, &mut *app), "CreateApplication")?;
                 Ok(profile)
             }
@@ -272,6 +318,26 @@ mod tests {
         assert_eq!(seen(&Err("no NVIDIA driver found".into()), 2048, true, None).0, "unknown");
         let line = log_line(&report(&own, 2048, false, None));
         assert!(line.contains("driver profile \"rafx\"") && line.contains("Run as administrator"), "{line}");
+    }
+
+    #[test]
+    fn application_key_matches_between_create_and_lookup() {
+        let win_path = r"D:\Builds\RecompDev\UnleashedRecomp.exe";
+        let slash_path = "d:/builds/recompdev/unleashedrecomp.exe";
+        assert_eq!(application_key(win_path).unwrap(), slash_path);
+        assert_eq!(application_key(slash_path).unwrap(), slash_path);
+        assert_eq!(application_basename(win_path).as_deref(), Some("unleashedrecomp.exe"));
+        assert!(application_key("").is_err());
+    }
+
+    #[test]
+    fn readback_mismatch_after_write_is_classified_as_failed() {
+        let stuck = Ok(Heap { mb: 512, profile: None });
+        let non_admin_after = report(&stuck, 2048, false, Some("the driver kept the old value".into()));
+        assert_eq!(non_admin_after["state"], "failed");
+        assert!(non_admin_after["text"].as_str().unwrap().contains("2048 MB could not be set"));
+        let admin_after = report(&stuck, 2048, true, Some("the driver kept the old value".into()));
+        assert_eq!(admin_after["state"], "failed");
     }
 
     /// Reads the real driver where there is one. Never writes.

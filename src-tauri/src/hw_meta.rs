@@ -2,7 +2,6 @@
 //! Every probe is best effort and never panics or stalls past the command timeout.
 
 use std::env;
-use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -42,39 +41,34 @@ pub struct HwMeta {
     pub memory_timings: Option<String>,
 }
 
-fn search_path_for(dir_var: &OsStr) -> Option<PathBuf> {
-    for dir in env::split_paths(dir_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join("nvidia-smi.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 #[cfg(windows)]
 fn system_directory() -> Option<PathBuf> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
-    let mut buf = [0u16; 260];
+    let mut buf = vec![0u16; 260];
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if len == 0 || len >= buf.len() { return None; }
+    if len == 0 {
+        return env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"));
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return env::var_os("SystemRoot").map(|root| PathBuf::from(root).join("System32"));
+        }
+        return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len2])));
+    }
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
 /// Resolves a Windows System32 binary via `GetSystemDirectoryW` to avoid portable-dir / PATH hijacking.
+/// Never falls back to a bare relative command name on Windows.
 #[cfg(windows)]
 pub(crate) fn system_binary(rel: &str) -> PathBuf {
-    if let Some(sys) = system_directory() {
-        let candidate = sys.join(rel);
-        if candidate.is_file() { return candidate; }
-    }
-    PathBuf::from(rel)
+    let sys = system_directory().unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32"));
+    sys.join(rel)
 }
 
 #[cfg(not(windows))]
@@ -82,23 +76,38 @@ pub(crate) fn system_binary(rel: &str) -> PathBuf {
     PathBuf::from(rel)
 }
 
-/// System32 `nvidia-smi.exe` first (to avoid PATH hijacking), else first copy found on PATH.
+/// System32 `nvidia-smi.exe` first (to avoid PATH hijacking), then trusted NVIDIA Program Files location.
+/// Never scans arbitrary user-writable `PATH` directories.
 pub fn nvidia_smi_path() -> Option<PathBuf> {
     #[cfg(windows)]
-    if let Some(sys) = system_directory() {
-        let candidate = sys.join("nvidia-smi.exe");
-        if candidate.is_file() { return Some(candidate); }
-    }
-    let fallback = Path::new(r"C:\Windows\System32\nvidia-smi.exe");
-    if fallback.is_file() {
-        return Some(fallback.to_path_buf());
-    }
-    if let Some(path_var) = env::var_os("PATH") {
-        if let Some(found) = search_path_for(&path_var) {
-            return Some(found);
+    {
+        if let Some(sys) = system_directory() {
+            let candidate = sys.join("nvidia-smi.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
         }
+        if let Some(pf) = env::var_os("ProgramFiles") {
+            let candidate = PathBuf::from(pf)
+                .join("NVIDIA Corporation")
+                .join("NVSMI")
+                .join("nvidia-smi.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        return None;
     }
-    None
+    #[cfg(not(windows))]
+    {
+        for dir in ["/usr/bin", "/usr/local/bin"] {
+            let candidate = Path::new(dir).join("nvidia-smi");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
 }
 
 fn clean_name_field(raw: &str) -> Option<String> {
@@ -669,5 +678,13 @@ mod tests {
                 .map(|name| name.eq_ignore_ascii_case("nvidia-smi.exe"))
                 .unwrap_or(false));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_binary_never_returns_bare_relative_name() {
+        let missing = system_binary("missing-xyz-not-real.exe");
+        assert!(missing.is_absolute(), "expected absolute System32 path, got {}", missing.display());
+        assert!(missing.to_string_lossy().to_ascii_lowercase().contains("system32"), "{}", missing.display());
     }
 }

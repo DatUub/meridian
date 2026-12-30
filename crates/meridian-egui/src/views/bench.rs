@@ -290,7 +290,7 @@ impl MeridianApp {
 
         // Queue card.
         let mut queue_selected = self.queue_selected.clone();
-        let mut open_errors = self.open_errors.clone();
+        let mut open_error = self.open_error.clone();
         let selected_ids: Vec<String> = queue
             .iter()
             .filter(|row| queue_selected.contains(s(row, "id")))
@@ -387,8 +387,8 @@ impl MeridianApp {
                             let id_key = queue_row_key(row, index);
                             let selected = queue_selected.contains(&id_key);
                             let dragging = queue_drag.as_ref().is_some_and(|drag| drag.id == id_key);
-                            let last_result = s(row, "lastResult").trim().to_string();
-                            let show_open = open_errors.contains(&id_key);
+                            let detail_text = queue_row_detail(row);
+                            let show_open = open_error.as_deref() == Some(id_key.as_str());
                             let active = queue_row_active(row);
                             let mut child_clicked = false;
                             let (response, handle) = widgets::table_row(ui, &p, ("queue_row", index), 42.0, selected, |ui| {
@@ -410,7 +410,7 @@ impl MeridianApp {
                                 cell(ui, status_w, 42.0, |ui| {
                                     let (label, tone) = queue_label(row);
                                     let badge = widgets::status_badge(ui, &p, &label, tone, true);
-                                    if !last_result.is_empty() {
+                                    if !detail_text.is_empty() {
                                         let badge_click = ui
                                             .interact(badge.rect, ui.make_persistent_id(("queue_status_click", &id_key)), egui::Sense::click())
                                             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -420,7 +420,7 @@ impl MeridianApp {
                                             .clicked();
                                         if badge_click.clicked() || link_click {
                                             child_clicked = true;
-                                            if show_open { open_errors.remove(&id_key); } else { open_errors.insert(id_key.clone()); }
+                                            toggle_open_error(&mut open_error, &id_key);
                                         }
                                     }
                                 });
@@ -487,7 +487,7 @@ impl MeridianApp {
                             });
                         }
                     });
-                if let Some(open_id) = open_errors.iter().next().cloned() {
+                if let Some(open_id) = open_error.clone() {
                     if let Some((_, anchor)) = row_rects.iter().find(|(id, _)| *id == open_id) {
                         if let Some(row) = queue_for_ui
                             .iter()
@@ -496,7 +496,7 @@ impl MeridianApp {
                             .map(|(_, row)| row)
                         {
                             if draw_queue_error_popover(ui.ctx(), &p, &open_id, row, *anchor) {
-                                open_errors.remove(&open_id);
+                                open_error = None;
                             }
                         }
                     }
@@ -580,7 +580,7 @@ impl MeridianApp {
         });
         self.queue_drag = queue_drag;
         self.queue_selected = queue_selected;
-        self.open_errors = open_errors;
+        self.open_error = open_error;
         self.bench_ui.queue_expanded = queue_expanded;
         self.bench_ui.was_running = running;
         if start_follow {
@@ -595,11 +595,18 @@ impl MeridianApp {
             if ids.is_empty() {
                 self.set_notice("Select a queue row first.", Tone::Amber);
             } else {
+                let before_len = arr(&self.snapshot, "queue").len();
                 match bridge::queue_action(action, &ids) {
                     Ok(snapshot) => {
+                        let after_len = arr(&snapshot, "queue").len();
+                        let reported_count = if action == "remove" {
+                            before_len.saturating_sub(after_len)
+                        } else {
+                            ids.len()
+                        };
                         self.snapshot = snapshot;
                         self.sync_defaults();
-                        self.set_notice(queue_done_message(action, ids.len()), Tone::Green);
+                        self.set_notice(queue_done_message(action, reported_count), Tone::Green);
                     }
                     Err(err) => self.set_notice(err, Tone::Red),
                 }
@@ -630,9 +637,39 @@ fn queue_row_key(row: &Value, index: usize) -> String {
     }
 }
 
-/// Only the row that is running or being built may not be removed from the queue.
+/// Toggles the single active queue error popover ID.
+fn toggle_open_error(slot: &mut Option<String>, id_key: &str) {
+    if slot.as_deref() == Some(id_key) {
+        *slot = None;
+    } else {
+        *slot = Some(id_key.to_string());
+    }
+}
+
+/// Rows that are running, preparing, waiting on elevation, or building may not be removed from the queue.
 fn queue_row_active(row: &Value) -> bool {
-    matches!(s(row, "status").trim().to_ascii_lowercase().as_str(), "running" | "active" | "building")
+    matches!(
+        s(row, "status").trim().to_ascii_lowercase().as_str(),
+        "running" | "active" | "building" | "preparing" | "waiting"
+    )
+}
+
+/// Combines a row's lastResult and persistent compileNote for display in the row popover.
+fn queue_row_detail(row: &Value) -> String {
+    let last = s(row, "lastResult").trim();
+    let note = s(row, "compileNote").trim();
+    match (last.is_empty(), note.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => last.to_string(),
+        (true, false) => note.to_string(),
+        (false, false) => {
+            if last.contains(note) {
+                last.to_string()
+            } else {
+                format!("{last}\n\n{note}")
+            }
+        }
+    }
 }
 
 /// Compact anchored popover for a queue row's full error/result text. Returns true to close it.
@@ -643,7 +680,7 @@ fn draw_queue_error_popover(
     row: &Value,
     anchor: egui::Rect,
 ) -> bool {
-    let last_result = s(row, "lastResult").trim();
+    let last_result = queue_row_detail(row);
     if last_result.is_empty() {
         return false;
     }
@@ -1058,5 +1095,23 @@ mod queue_tests {
         assert_eq!(queue_rows_height(false, 860.0), 216.0);
         assert!(queue_rows_height(true, 860.0) >= queue_rows_height(false, 860.0));
         assert!(queue_rows_height(true, 5000.0) <= 520.0);
+    }
+
+    #[test]
+    fn only_one_queue_error_popover_stays_open_and_active_statuses_are_protected() {
+        let mut open: Option<String> = None;
+        super::toggle_open_error(&mut open, "row-a");
+        assert_eq!(open.as_deref(), Some("row-a"));
+        super::toggle_open_error(&mut open, "row-b");
+        assert_eq!(open.as_deref(), Some("row-b"));
+        super::toggle_open_error(&mut open, "row-b");
+        assert_eq!(open, None);
+
+        for active_status in ["Running", "Active", "Building", "Preparing", "Waiting"] {
+            assert!(super::queue_row_active(&json!({"status": active_status})), "{active_status}");
+        }
+        for removable in ["Queued", "Paused", "Error", "Done", "Cancelled"] {
+            assert!(!super::queue_row_active(&json!({"status": removable})), "{removable}");
+        }
     }
 }

@@ -383,12 +383,12 @@ tbody tr.selected td { background: var(--accent-soft); }
 .modal textarea:focus { border-color: var(--accent); }
 .modal-actions { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 12px; }
 .modal-actions #cancelModal { margin-left: auto; }
-#confirmBackdrop { z-index: 78; }
+#confirmBackdrop { z-index: 82; }
 .confirm-modal { width: min(480px, calc(100vw - 48px)); }
 .confirm-modal .modal-actions { justify-content: flex-end; }
 .confirm-message { margin: 0; white-space: pre-line; color: var(--text); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
 .toast-stack {
-  position: fixed; right: 20px; bottom: 20px; z-index: 80;
+  position: fixed; right: 20px; bottom: 20px; z-index: 75;
   display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
   max-width: min(420px, calc(100vw - 40px));
   pointer-events: none;

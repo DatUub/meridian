@@ -108,6 +108,10 @@
           if (liveState) liveState.textContent = "ELEVATED_HANDOFF";
           toast(payload.message || "Elevated window opened; waiting for the elevated run.");
         }
+        if (payload.state === "COMPILE_TIMEOUT_RETRY" || payload.event === "COMPILE_TIMEOUT_RETRY") {
+          toast(payload.note || "Slow compile timed out; retrying with a scaled timeout budget.", { duration: 7000 });
+          setTimeout(() => refreshState(), 250);
+        }
         if (payload.state === "FINISHED") noteRunEnd(payload);
         if (["FINISHED", "ELEVATED_HANDOFF", "BUILD_FINISHED"].includes(payload.state)) {
           setTimeout(() => refreshState(), 250);
@@ -384,9 +388,7 @@
           res = await tauriInvoke("pause_resume_queue", { ids });
         } else if (action === "remove") {
           if (!ids.length) return { ok: false, message: "Select a queued item first." };
-          let last = null;
-          for (const id of ids) last = await tauriInvoke("remove_queue_item", { id });
-          res = last && last.ok !== false ? last : { ok: true, message: "Queue item removed" };
+          res = await tauriInvoke("remove_queue_items", { ids });
         } else if (action === "run_selected") {
           const item = (state?.queue || []).find((q) => ids.includes(q.id));
           if (!item) return { ok: false, message: "Select a queued item first." };
@@ -582,14 +584,23 @@
 
   function queueRowIsActive(row) {
     const status = String((row && row.status) || "").trim().toLowerCase();
-    return status === "running" || status === "active" || status === "building";
+    return status === "running" || status === "active" || status === "building" || status === "preparing" || status === "waiting";
   }
 
-  function openQueueErrorPopover(id, trigger) {
+  function queueRowDetailText(row) {
+    const parts = [];
+    const last = String((row && row.lastResult) || "").trim();
+    const note = String((row && row.compileNote) || "").trim();
+    if (last) parts.push(last);
+    if (note && (!last || !last.includes(note))) parts.push(note);
+    return parts.join("\n\n");
+  }
+
+  function openQueueErrorPopover(id, trigger, { preserveFocus = false } = {}) {
     const row = queueErrorRow(id);
     const pop = $("#queueErrorPopover");
     if (!row || !pop) return;
-    const detail = String(row.lastResult || "").trim();
+    const detail = queueRowDetailText(row);
     if (!detail) return;
     const isError = /error|fail|cancel/i.test(String(row.status || ""));
     const tag = $("#queueErrorTag");
@@ -610,7 +621,7 @@
       el.setAttribute("aria-expanded", el.dataset.queueErrorOpen === queueErrorId ? "true" : "false");
     });
     positionQueueErrorPopover(trigger || pop);
-    pop.focus({ preventScroll: true });
+    if (!preserveFocus) pop.focus({ preventScroll: true });
   }
 
   function positionQueueErrorPopover(anchor) {
@@ -1960,6 +1971,9 @@
     let cls = "ready";
     if (row && row.paused) { label = "Paused"; cls = "paused"; }
     else if (lower === "running" || lower === "active") { label = "Running"; cls = "running"; }
+    else if (lower === "building") { label = "Building"; cls = "running"; }
+    else if (lower === "preparing") { label = "Preparing"; cls = "running"; }
+    else if (lower === "waiting") { label = "Waiting"; cls = "running"; }
     else if (lower === "error" || lower === "failed") { label = "Error"; cls = "error"; }
     else if (lower === "cancelled" || lower === "canceled") { label = "Cancelled"; cls = "cancelled"; }
     else if (lower === "completed" || lower === "complete" || lower === "done") { label = "Done"; cls = "done"; }
@@ -1984,12 +1998,12 @@
       return key !== "freecam";
     });
     const body = rows.length ? rows.map((row) => {
-      const err = String(row.lastResult || "").trim();
+      const err = queueRowDetailText(row);
       const selected = selectedQueue.has(row.id);
       const active = queueRowIsActive(row);
       const isError = /error|fail|cancel/i.test(String(row.status || ""));
       const badge = queueStatusBadge(row, err ? { id: row.id, isError } : null);
-      const showFull = err ? `<button class="link-btn queue-error-link" type="button" data-queue-error-open="${esc(row.id)}" aria-haspopup="dialog" aria-expanded="${queueErrorId === String(row.id) ? "true" : "false"}" title="Show full ${isError ? "error" : "result"}">Show full</button>` : "";
+      const showFull = err ? `<button class="link-btn queue-error-link" type="button" data-queue-error-open="${esc(row.id)}" aria-haspopup="dialog" aria-expanded="${queueErrorId === String(row.id) ? "true" : "false"}" title="Show full ${isError ? "error" : "result"}">${isError ? "Show full" : "Note"}</button>` : "";
       const remove = `<button class="btn btn-sm btn-danger queue-row-remove" type="button" data-queue-remove="${esc(row.id)}" ${active
         ? 'disabled aria-disabled="true" title="This build is running. Stop it before removing it from the queue."'
         : 'title="Remove from the run queue. Build files stay on disk."'}>Remove</button>`;
@@ -4413,7 +4427,8 @@
   function renderView() {
     const root = $("#viewRoot");
     if (!root || !state) return;
-    closeQueueErrorPopover(false);
+    const keptPopoverId = current === "benchmarks" ? queueErrorId : null;
+    if (!keptPopoverId) closeQueueErrorPopover(false);
     // Nearly every action, and news from a run, draws the view again. While the view stays the same, so do the
     // place the person scrolled to and the field they type in. Before, every view but Results and Freecam jumped
     // to the top, and a search box lost the focus in the middle of a word.
@@ -4445,6 +4460,15 @@
     const rankWrap = rankLeft ? $(".rank-wrap", root) : null;
     if (rankWrap) rankWrap.scrollLeft = rankLeft;
     if (typed) keepTyping(root, typed);
+    if (keptPopoverId) {
+      const row = queueErrorRow(keptPopoverId);
+      const trigger = $$("[data-queue-error-open]", root).find((el) => el.dataset.queueErrorOpen === String(keptPopoverId)) || null;
+      if (row && queueRowDetailText(row) && trigger) {
+        openQueueErrorPopover(keptPopoverId, trigger, { preserveFocus: true });
+      } else {
+        closeQueueErrorPopover(false);
+      }
+    }
     renderedView = current;
     updateLiveStrip(state.live || {});
   }
@@ -4526,7 +4550,12 @@
       closeQueueErrorPopover(false);
     });
     window.addEventListener("resize", () => { if (queueErrorId) closeQueueErrorPopover(false); });
-    window.addEventListener("scroll", () => { if (queueErrorId) closeQueueErrorPopover(false); }, true);
+    window.addEventListener("scroll", (e) => {
+      if (!queueErrorId) return;
+      const pop = $("#queueErrorPopover");
+      if (pop && e.target && (e.target === pop || (e.target.nodeType === 1 && pop.contains(e.target)))) return;
+      closeQueueErrorPopover(false);
+    }, true);
     const submit = $("#submitUrls");
     if (submit) submit.onclick = async () => {
       const text = $("#buildUrls").value.trim();
@@ -4550,6 +4579,27 @@
     const cardZip = $("#runCardZip"); if (cardZip) cardZip.onclick = () => openResultZip(completedZip, false);
     const cardView = $("#runCardView"); if (cardView) cardView.onclick = viewCompletedRun;
     document.addEventListener("keydown", (e) => {
+      if (e.key === "Tab" && confirmIsOpen()) {
+        const backdrop = $("#confirmBackdrop");
+        const focusables = backdrop
+          ? $$("button:not([hidden]):not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex='-1'])", backdrop)
+            .filter((el) => el.offsetParent !== null)
+          : [];
+        if (focusables.length) {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          if (e.shiftKey) {
+            if (document.activeElement === first || !backdrop.contains(document.activeElement)) {
+              e.preventDefault();
+              last.focus();
+            }
+          } else if (document.activeElement === last || !backdrop.contains(document.activeElement)) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
+        return;
+      }
       if (e.key !== "Escape") return;
       if (confirmIsOpen()) { finishConfirm(false); return; }
       if (queueErrorId) { closeQueueErrorPopover(true); return; }

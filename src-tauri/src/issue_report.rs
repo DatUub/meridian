@@ -109,10 +109,15 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
         (regex(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b"), "<mac>"),
-        (regex(r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[2-9]\d|1[0-9])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b"), "<ip>"),
         (regex(r"(?i)\b(?:[0-9a-f]{1,4}:){2,7}[0-9a-f]{0,4}::[0-9a-f:]{0,39}\b|\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b|\b(?:fe80|fc[0-9a-f]{2}|fd[0-9a-f]{2}|2[0-9a-f]{3})::[0-9a-f:]{1,39}\b"), "<ip>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
     ]);
+    static POSIX_PRIVATE: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(^|[\s"'(=:,\[])(/(?:root|mnt|run/media|media|tmp|var|opt)/[^\s"'<>|\r\n,;)]*)"#));
+    static IPV4: LazyLock<Regex> = LazyLock::new(|| regex(
+        r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[2-9]\d|1[0-9])\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d))\b"));
+    static VERSION_PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
+        r"(?i)(?:\b(?:version|ver|build|driver|windows|meridian|os|kernel|sdk|runtime|release)\s*[:=(]?\s*|\bv)$"));
     let text = CONTROL.replace_all(text, "");
     let mut text = HOME
         .replace_all(&text, |found: &Captures| {
@@ -122,9 +127,22 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
     static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
         r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
     text = PREFIX.replace_all(&text, "<prefix>").into_owned();
+    text = POSIX_PRIVATE.replace_all(&text, "$1<path>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
+    let snapshot = text.clone();
+    text = IPV4
+        .replace_all(&snapshot, |found: &Captures| {
+            let m = found.get(0).unwrap();
+            let prefix = &snapshot[..m.start()];
+            if VERSION_PREFIX.is_match(prefix) {
+                m.as_str().to_string()
+            } else {
+                "<ip>".to_string()
+            }
+        })
+        .into_owned();
     for word in words {
         // Twice, because two names next to each other share the character between them.
         for _ in 0..2 { text = word.replace_all(&text, "$1<user>$2").into_owned(); }
@@ -295,7 +313,7 @@ fn system() -> System {
     }
 }
 
-/// Fail-closed check ensuring no high-risk secret or unredacted home path survives scrubbing.
+/// Fail-closed check ensuring no high-risk secret or unredacted home/POSIX path survives scrubbing.
 pub(crate) fn verify_scrubbed(text: &str) -> Result<(), &'static str> {
     static LEFTOVERS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| vec![
         ("private key", regex(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
@@ -304,6 +322,10 @@ pub(crate) fn verify_scrubbed(text: &str) -> Result<(), &'static str> {
         ("api token", regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA|ASIA|AIza)[A-Za-z0-9_-]{16,}")),
     ]);
     static HOME_RAW: LazyLock<Regex> = LazyLock::new(|| regex(r"(?i)/home/([^\s/]+)"));
+    static WIN_HOME_RAW: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)[\\/](?:Users|Documents and Settings)[\\/]+([^\\/\s:*?"'<>|,;)]+)"#));
+    static POSIX_RAW: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(?:^|[\s"'(=:,\[])/(?:root|mnt|run/media|media|tmp|var|opt)/[^\s"'<>|\r\n,;)]+"#));
     for (kind, re) in LEFTOVERS.iter() {
         if re.is_match(text) {
             return Err(kind);
@@ -311,6 +333,23 @@ pub(crate) fn verify_scrubbed(text: &str) -> Result<(), &'static str> {
     }
     if HOME_RAW.captures_iter(text).any(|c| !c[1].eq_ignore_ascii_case("<user>")) {
         return Err("home path");
+    }
+    if WIN_HOME_RAW.captures_iter(text).any(|c| !c[1].eq_ignore_ascii_case("<user>")) {
+        return Err("user path");
+    }
+    if POSIX_RAW.is_match(text) {
+        return Err("posix path");
+    }
+    Ok(())
+}
+
+fn verify_issue(issue: &Issue) -> Result<(), &'static str> {
+    verify_scrubbed(&issue.log)?;
+    verify_scrubbed(&issue.url)?;
+    if let Ok(parsed) = Url::parse(&issue.url) {
+        for (_, value) in parsed.query_pairs() {
+            verify_scrubbed(&value)?;
+        }
     }
     Ok(())
 }
@@ -320,7 +359,7 @@ pub(crate) fn verify_scrubbed(text: &str) -> Result<(), &'static str> {
 pub(crate) async fn prepare_issue_report(report: Report) -> Result<Value, String> {
     tokio::task::spawn_blocking(move || {
         let issue = build_issue(report, &system(), &private_names());
-        verify_scrubbed(&issue.log).map_err(|kind| format!("Refusing to share report: unredacted {kind} remained."))?;
+        verify_issue(&issue).map_err(|kind| format!("Refusing to share report: unredacted {kind} remained."))?;
         Ok(json!({"url": issue.url, "log": issue.log, "shortened": issue.shortened}))
     }).await.map_err(|err| err.to_string())?
 }
@@ -516,7 +555,28 @@ fn linux_identity_and_prefix_are_private() {
     assert!(net_and_tokens.contains("build=1.0.2.1"), "normal version preserved: {net_and_tokens}");
     assert!(net_and_tokens.contains("driver=32.0.16.2140"), "driver version preserved: {net_and_tokens}");
     assert!(net_and_tokens.contains("time=12:34:56"), "timestamp preserved: {net_and_tokens}");
+    let versions = clean("Windows 10.0.19045.1 version=10.0.190.1 build=10.0.226.1 v10.0.1.2 host=10.0.0.5", &[]);
+    assert!(versions.contains("10.0.19045.1"), "{versions}");
+    assert!(versions.contains("version=10.0.190.1"), "{versions}");
+    assert!(versions.contains("build=10.0.226.1"), "{versions}");
+    assert!(versions.contains("v10.0.1.2"), "{versions}");
+    assert!(!versions.contains("10.0.0.5"), "{versions}");
+    let posix = clean("/root/.ssh/id /mnt/alice/game /media/bob/disk /run/media/bob/drive /tmp/a.log /var/log/x /opt/app", &[]);
+    for leaked in ["/root/", "/mnt/", "/media/", "/run/media/", "/tmp/", "/var/", "/opt/", "alice", "bob"] {
+        assert!(!posix.contains(leaked), "leaked {leaked} in {posix}");
+    }
+    assert!(verify_scrubbed(&posix).is_ok());
     assert!(verify_scrubbed(&net_and_tokens).is_ok());
     assert!(verify_scrubbed("raw /home/alice/file").is_err());
+    assert!(verify_scrubbed("raw /mnt/alice/game").is_err());
+    assert!(verify_scrubbed("raw /root/secret").is_err());
+    assert!(verify_scrubbed("raw /tmp/run.log").is_err());
+    assert!(verify_scrubbed(r"raw C:\Users\alice\file").is_err());
     assert!(verify_scrubbed("-----BEGIN PRIVATE KEY-----").is_err());
+    let unredacted_issue = Issue {
+        url: Url::parse_with_params(NEW_ISSUE, [("title", "failed in /mnt/alice/game"), ("body", "ok")]).unwrap().into(),
+        log: "clean log".into(),
+        shortened: false,
+    };
+    assert!(verify_issue(&unredacted_issue).is_err());
 }

@@ -66,7 +66,7 @@ enum Request {
     Parity { run_id: String },
     Verify { zip: PathBuf },
     CleanCache { scope: Scope, dry_run: bool },
-    HeapSet { exe: String, mb: u32 },
+    HeapSet { exe: String, mb: u32, reply_file: Option<PathBuf> },
     Show { what: Show, json: bool },
 }
 
@@ -105,14 +105,18 @@ fn parse(args: &[String]) -> Result<Request, String> {
             ("flight", "--track") => &mut track,
             ("flight", "--backend") => &mut backend,
             ("flight", "--repeat") => &mut repeat,
-            ("kit", "--reply-file") => &mut reply_file,
+            ("kit" | "heap", "--reply-file") => &mut reply_file,
             ("status" | "parity", "--run-id") => &mut run_id,
             ("verify", "--zip") => &mut zip,
             ("heap", "--exe") => &mut exe,
             ("heap", "--mb") => &mut mb,
             _ => return Err(format!("Unknown option: {option}")),
         };
-        let value = options.next().map(|value| value.trim()).filter(|value| !value.is_empty()).ok_or(format!("{option} needs a value."))?;
+        let value = options
+            .next()
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty() && !matches!(*value, "--help" | "-h"))
+            .ok_or(format!("{option} needs a value."))?;
         if slot.replace(value.to_string()).is_some() { return Err(format!("{option} is there twice.")); }
     }
     match command {
@@ -160,16 +164,51 @@ fn parse(args: &[String]) -> Result<Request, String> {
             let exe = exe.ok_or("--exe is missing.")?;
             let mb = mb.ok_or("--mb is missing.")?.parse::<u32>().map_err(|_| "--mb must be a number.")?;
             if !(256..=65536).contains(&mb) { return Err("--mb is out of range.".into()); }
-            Ok(Request::HeapSet { exe, mb })
+            Ok(Request::HeapSet { exe, mb, reply_file: reply_file.map(PathBuf::from) })
         }
         _ => Ok(Request::Parity { run_id: run_id.ok_or("--run-id is missing.")? }),
     }
 }
 
-/// `--help`, `-h` or `help` prints the usage and exits 0 instead of being a wrong argument.
+/// `--help`, `-h` or `help` prints the usage and exits 0 only at top-level or in an option position
+/// of a recognized command (never for unknown commands or as an option value like `--build --help`).
 fn wants_help(args: &[String]) -> bool {
-    matches!(args.first().map(String::as_str), Some("--help" | "-h" | "help"))
-        || args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (command, options) = match words.as_slice() {
+        ["--help" | "-h" | "help"] => return true,
+        ["help", "flight" | "kit" | "status" | "parity" | "verify" | "cache" | "heap" | "info" | "builds" | "queue" | "tracks" | "runs", ..] => return true,
+        ["flight" | "kit" | "cache" | "heap", "--help" | "-h"] => return true,
+        [kind @ ("flight" | "kit"), "run", rest @ ..] => (*kind, rest),
+        ["status", rest @ ..] => ("status", rest),
+        ["parity", rest @ ..] => ("parity", rest),
+        ["verify", rest @ ..] => ("verify", rest),
+        ["cache", "clean", rest @ ..] => ("cache", rest),
+        ["heap", "set", rest @ ..] => ("heap", rest),
+        [what @ ("info" | "builds" | "queue" | "tracks" | "runs"), rest @ ..] => (*what, rest),
+        _ => return false,
+    };
+    let mut iter = options.iter();
+    while let Some(&tok) = iter.next() {
+        if matches!(tok, "--help" | "-h") {
+            return true;
+        }
+        let takes_value = matches!(
+            (command, tok),
+            ("flight" | "kit" | "cache" | "runs", "--build")
+                | ("runs", "--limit")
+                | ("flight" | "kit", "--console")
+                | ("flight", "--track" | "--backend" | "--repeat")
+                | ("kit" | "heap", "--reply-file")
+                | ("status" | "parity", "--run-id")
+                | ("verify", "--zip")
+                | ("heap", "--exe" | "--mb")
+        );
+        if takes_value {
+            // Consume the value token without treating it as a help flag.
+            let _ = iter.next();
+        }
+    }
+    false
 }
 
 /// What the command line does with `args`. Returns the exit code.
@@ -187,7 +226,7 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         }
     };
     let reply_file = match &request {
-        Request::Kit { reply_file, .. } => reply_file.as_deref(),
+        Request::Kit { reply_file, .. } | Request::HeapSet { reply_file, .. } => reply_file.as_deref(),
         _ => None,
     };
     let state = read_state();
@@ -219,18 +258,27 @@ pub fn cli_main(args: Vec<String>) -> i32 {
             result => answer(result),
         },
         Request::CleanCache { scope, dry_run } => answer(clean_cache(run_record::runs(), &state, scope, dry_run)),
-        Request::HeapSet { exe, mb } => answer(heap_set(&exe, mb)),
+        Request::HeapSet { exe, mb, reply_file } => answer_to(reply_file.as_deref(), heap_set(&exe, mb)),
     }
 }
 
-/// Writes one NVIDIA shader heap value for an executable. Used by the elevated helper the app starts after UAC.
+/// Writes one NVIDIA shader heap value for an executable and verifies readback.
+/// Used by the elevated helper the app starts after UAC.
 fn heap_set(exe: &str, mb: u32) -> Result<Value, Refusal> {
     let path = PathBuf::from(exe.trim());
     if !path.is_file() {
         return Err(refusal(REFUSED, "preflight_failed", "The build's executable was not found."));
     }
     crate::nv_heap::write_now(&path, mb).map_err(|message| refusal(REFUSED, "start_failed", &message))?;
-    Ok(json!({"ok": true, "heap": crate::nv_heap::status(&path, mb)}))
+    let after = crate::nv_heap::status_after_write(&path, mb, None);
+    if after.get("state").and_then(Value::as_str) != Some("active") {
+        let detail = after
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("The driver did not keep the new NVIDIA shader heap value.");
+        return Err(refusal(REFUSED, "readback_mismatch", detail));
+    }
+    Ok(json!({"ok": true, "heap": after}))
 }
 
 /// Prints the one line. A reader that is gone must not end a flight.
@@ -794,10 +842,12 @@ mod tests {
 
     #[test]
     fn help_exits_zero_and_unknown_commands_still_exit_two() {
-        for help in ["--help", "-h", "help", "flight run --help"] {
+        for help in ["--help", "-h", "help", "help flight", "flight --help", "flight run --help", "status -h"] {
             assert_eq!(cli_main(args(help)), 0, "{help}");
         }
-        assert_eq!(cli_main(args("not-a-command")), USAGE_ERROR);
+        for wrong in ["not-a-command", "bogus --help", "bogus -h", "flight run --build --help", "flight run --build -h"] {
+            assert_eq!(cli_main(args(wrong)), USAGE_ERROR, "{wrong}");
+        }
     }
 
     #[test]

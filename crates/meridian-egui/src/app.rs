@@ -196,7 +196,7 @@ pub struct MeridianApp {
     pub(crate) heap: HeapReading,
     pub(crate) queue_drag: Option<QueueDrag>,
     pub(crate) queue_selected: HashSet<String>,
-    pub(crate) open_errors: HashSet<String>,
+    pub(crate) open_error: Option<String>,
     pub(crate) bench_ui: crate::views::bench::BenchUi,
     pub(crate) console_open: bool,
     pub(crate) add_kit_open: bool,
@@ -239,7 +239,7 @@ impl MeridianApp {
             heap: HeapReading::default(),
             queue_drag: None,
             queue_selected: HashSet::new(),
-            open_errors: HashSet::new(),
+            open_error: None,
             bench_ui: Default::default(),
             console_open: true,
             add_kit_open: false,
@@ -337,7 +337,9 @@ impl MeridianApp {
         }
         let queue_ids: HashSet<String> = arr(&self.snapshot, "queue").iter().map(|row| s(row, "id").to_string()).collect();
         self.queue_selected.retain(|id| queue_ids.contains(id));
-        self.open_errors.retain(|id| queue_ids.contains(id));
+        if self.open_error.as_ref().is_some_and(|id| !queue_ids.contains(id)) {
+            self.open_error = None;
+        }
 
         let flights = arr(obj(&self.snapshot, "freecam"), "history");
         let flight_ids: HashSet<String> = flights.iter().map(flight_id).collect();

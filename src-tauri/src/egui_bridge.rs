@@ -153,9 +153,7 @@ pub fn queue_action(action: &str, ids: &[String]) -> Result<Value, String> {
         "pause" => set_queue_paused(ids, true)?,
         "resume" => set_queue_paused(ids, false)?,
         "remove" => {
-            for id in ids {
-                remove_queue_item(id.clone())?;
-            }
+            remove_queue_items(ids.to_vec())?;
         }
         other => return Err(format!("Unknown queue action: {other}")),
     }

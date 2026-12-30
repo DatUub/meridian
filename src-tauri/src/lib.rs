@@ -695,9 +695,29 @@ async fn nvidia_heap_state(slug: String) -> Value {
 }
 
 #[cfg(windows)]
-fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<(), String> {
-    let arg_line = format!("heap set --exe {} --mb {}", crate::cli::quote_windows_arg(exe), mb);
-    let script = "try { $p = Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS -PassThru -Wait -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }";
+fn parse_heap_helper_reply(text: &str) -> Option<(i32, Value)> {
+    let mut lines = text.lines();
+    let exit_code = lines.next()?.trim().parse::<i32>().ok()?;
+    let payload: Value = serde_json::from_str(lines.next()?.trim()).ok()?;
+    Some((exit_code, payload))
+}
+
+#[cfg(windows)]
+fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<Option<Value>, String> {
+    let reply_path = std::env::temp_dir().join(format!(
+        "meridian-heap-reply-{}-{}.txt",
+        std::process::id(),
+        next_id()
+    ));
+    let _ = fs::remove_file(&reply_path);
+    let reply_text = display_path(&reply_path);
+    let arg_line = format!(
+        "heap set --exe {} --mb {} --reply-file {}",
+        crate::cli::quote_windows_arg(exe),
+        mb,
+        crate::cli::quote_windows_arg(&reply_text)
+    );
+    let script = "try { $p = Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS -PassThru -Wait -ErrorAction Stop; exit $p.ExitCode } catch { Write-Error $_; exit 1223 }";
     let mut launcher = Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
     no_window(&mut launcher)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
@@ -705,15 +725,43 @@ fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<(), String
         .env("MERIDIAN_ELEVATE_ARGS", &arg_line)
         .env_remove("PSModulePath")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let output = launcher.output().map_err(|err| format!("Could not start the UAC prompt: {}", err))?;
-    if output.status.success() { return Ok(()); }
-    if output.status.code() == Some(1223) {
+    let reply_raw = fs::read_to_string(&reply_path).ok();
+    let _ = fs::remove_file(&reply_path);
+    if let Some(raw) = reply_raw.as_deref() {
+        if let Some((code, payload)) = parse_heap_helper_reply(raw) {
+            if code == 0 && payload.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(payload.get("heap").cloned());
+            }
+            if let Some(msg) = payload
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                return Err(msg.to_string());
+            }
+        }
+    }
+    if output.status.success() {
+        return Ok(None);
+    }
+    if output.status.code() == Some(1223) && reply_raw.is_none() {
         return Err("The Windows prompt was not accepted, so nothing was changed.".into());
     }
-    let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    Err(if detail.is_empty() { "The elevated helper could not change the NVIDIA heap profile.".to_string() } else { detail })
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    Err(if detail.is_empty() {
+        format!(
+            "The elevated helper exited with code {} and could not change the NVIDIA heap profile.",
+            output.status.code().unwrap_or(-1)
+        )
+    } else {
+        detail
+    })
 }
 
 fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
@@ -727,11 +775,11 @@ fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
     if session_user::is_admin() {
         return match nv_heap::write_now(&exe, mb) {
             Ok(()) => {
-                let after = nv_heap::status(&exe, mb);
+                let after = nv_heap::status_after_write(&exe, mb, None);
                 let ok = after.get("state").and_then(Value::as_str) == Some("active");
                 Ok(json!({"ok": ok, "heap": after, "message": if ok { format!("NVIDIA shader heap set to {} MB.", mb) } else { format!("The driver kept the old value. {}", after.get("text").and_then(Value::as_str).unwrap_or("")) }}))
             }
-            Err(message) => Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": format!("Could not set the NVIDIA shader heap: {}", message)})),
+            Err(message) => Ok(json!({"ok": false, "heap": nv_heap::status_after_write(&exe, mb, Some(message.clone())), "message": format!("Could not set the NVIDIA shader heap: {}", message)})),
         };
     }
     #[cfg(not(windows))]
@@ -746,11 +794,12 @@ fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
             .filter(|path| path.is_file())
             .ok_or_else(|| "meridian-cli.exe was not found beside Meridian.exe, so the UAC prompt cannot be opened.".to_string())?;
         if let Err(message) = run_elevated_heap_helper(&cli, &exe_text, mb) {
-            return Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": message}));
+            let after = nv_heap::status_after_write(&exe, mb, Some(message.clone()));
+            return Ok(json!({"ok": false, "heap": after, "message": message}));
         }
-        let after = nv_heap::status(&exe, mb);
+        let after = nv_heap::status_after_write(&exe, mb, None);
         let ok = after.get("state").and_then(Value::as_str) == Some("active");
-        Ok(json!({"ok": ok, "heap": after, "message": if ok { format!("NVIDIA shader heap set to {} MB.", mb) } else { "The elevation finished, but the driver did not keep the new heap value.".to_string() }}))
+        Ok(json!({"ok": ok, "heap": after, "message": if ok { format!("NVIDIA shader heap set to {} MB.", mb) } else { format!("The elevation finished, but the driver did not keep the new heap value. {}", after.get("text").and_then(Value::as_str).unwrap_or("")) }}))
     }
 }
 
@@ -1156,27 +1205,32 @@ fn embedded_assets_root() -> Option<PathBuf> {
     }).clone()
 }
 
-/// Removes `path` recursively only if neither `path` nor any descendant is a symlink/reparse point.
+fn is_symlink_or_reparse(p: &Path) -> std::io::Result<bool> {
+    let meta = fs::symlink_metadata(p)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Removes `path` recursively only if neither `path`, its immediate parent, nor any descendant is a symlink/reparse point.
 fn safe_remove_dir_all(path: &Path) -> std::io::Result<()> {
     fn check_no_links(p: &Path) -> std::io::Result<()> {
-        let meta = fs::symlink_metadata(p)?;
-        if meta.file_type().is_symlink() {
+        if is_symlink_or_reparse(p)? {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                format!("refusing to remove symlink {}", p.display()),
+                format!("refusing to remove symlink or reparse point {}", p.display()),
             ));
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("refusing to remove reparse point {}", p.display()),
-                ));
-            }
-        }
+        let meta = fs::symlink_metadata(p)?;
         if meta.is_dir() {
             for entry in fs::read_dir(p)? {
                 check_no_links(&entry?.path())?;
@@ -1184,8 +1238,52 @@ fn safe_remove_dir_all(path: &Path) -> std::io::Result<()> {
         }
         Ok(())
     }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && parent.exists() && is_symlink_or_reparse(parent)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to remove under symlink or reparse point {}", parent.display()),
+            ));
+        }
+    }
     check_no_links(path)?;
     fs::remove_dir_all(path)
+}
+
+/// Removes `target` recursively only if `base`, every ancestor from `base` to `target`, and every
+/// descendant of `target` is free of symlinks/reparse points and `target` canonicalizes under `base`.
+fn safe_remove_dir_all_under(base: &Path, target: &Path) -> std::io::Result<()> {
+    let rel = target.strip_prefix(base).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to remove {} outside {}", target.display(), base.display()),
+        )
+    })?;
+    if is_symlink_or_reparse(base)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to remove under symlink or reparse point {}", base.display()),
+        ));
+    }
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        if is_symlink_or_reparse(&cur)? {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to traverse symlink or reparse point {}", cur.display()),
+            ));
+        }
+    }
+    let canon_base = fs::canonicalize(base)?;
+    let canon_target = fs::canonicalize(target)?;
+    if !canon_target.starts_with(&canon_base) || canon_target == canon_base {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to remove {} outside {}", target.display(), base.display()),
+        ));
+    }
+    safe_remove_dir_all(target)
 }
 
 fn unpack_embedded_assets(base: &Path, kit_zip: &[u8]) -> Result<PathBuf, String> {
@@ -1198,10 +1296,7 @@ fn unpack_embedded_assets(base: &Path, kit_zip: &[u8]) -> Result<PathBuf, String
         return Ok(root);
     }
     if root.exists() {
-        if !root.starts_with(base) {
-            return Err(format!("refusing to clear {} outside {}", root.display(), base.display()));
-        }
-        safe_remove_dir_all(&root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
+        safe_remove_dir_all_under(base, &root).map_err(|e| format!("clear {}: {}", root.display(), e))?;
     }
     fs::create_dir_all(&root).map_err(|e| format!("create {}: {}", root.display(), e))?;
     fs::write(root.join(KIT_ZIP), kit_zip).map_err(|e| e.to_string())?;
@@ -1558,10 +1653,7 @@ fn sync_kit_saves(src: &Path, dst: &Path) -> Result<(), String> {
         if REPLACED_SAVE_DIRS.contains(&name.to_string_lossy().as_ref()) {
             if !tree_matches(&from, &to) {
                 if to.exists() {
-                    if !to.starts_with(dst) {
-                        return Err(format!("Refusing to replace {} outside {}", to.display(), dst.display()));
-                    }
-                    safe_remove_dir_all(&to).map_err(|e| format!("Could not replace {}: {}", to.display(), e))?;
+                    safe_remove_dir_all_under(dst, &to).map_err(|e| format!("Could not replace {}: {}", to.display(), e))?;
                 }
                 copy_tree(&from, &to)?;
             }
@@ -2356,6 +2448,7 @@ fn remember_added_build(project: &mut Value, slug: &str, name: &str, source: &st
 fn queue_rows(project: &Value) -> Vec<Value> {
     project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default()
         .into_iter().map(|item| {
+            let slug = item.get("slug").and_then(|v| v.as_str()).unwrap_or("");
             let kit_raw = item.get("test_kit").and_then(|v| v.as_str()).unwrap_or(KIT_KEY);
             let paused = item.get("paused").and_then(|v| v.as_bool()).unwrap_or(false);
             let status = if paused {
@@ -2368,17 +2461,23 @@ fn queue_rows(project: &Value) -> Vec<Value> {
                     None => "Queued".into(),
                 }
             };
+            let compile = compile_history_for(project, slug);
             json!({
                 "id": item.get("id").and_then(|v| v.as_str()).unwrap_or(""),
-                "slug": item.get("slug").and_then(|v| v.as_str()).unwrap_or(""),
+                "slug": slug,
                 "name": item.get("name").or_else(|| item.get("slug")).and_then(|v| v.as_str()).unwrap_or(""),
                 "revision": item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest"),
                 "testKit": kit_label(kit_raw),
                 "testKitKey": normalize_kit(kit_raw),
                 "status": status,
                 "lastResult": item.get("last_result").and_then(|v| v.as_str()).unwrap_or(""),
+                "compileNote": compile.as_ref().map(|c| c.note.as_str()).unwrap_or(""),
+                "compileReason": compile.as_ref().map(|c| c.reason.as_str()).unwrap_or(""),
+                "compileTimeoutBudgetSecs": compile.as_ref().map(|c| c.last_timeout_budget_secs).unwrap_or(COMPILE_TIMEOUT_BASE_SECS),
+                "compileTimeoutCount": compile.as_ref().map(|c| c.timeout_count).unwrap_or(0),
+                "compileLastDurationSecs": compile.as_ref().map(|c| c.last_duration_secs).unwrap_or(0),
                 "paused": paused,
-                "nvidia_heap_mb": resolve_build_config(project, &item, item.get("slug").and_then(|v| v.as_str()).unwrap_or("")).nvidia_heap_mb,
+                "nvidia_heap_mb": resolve_build_config(project, &item, slug).nvidia_heap_mb,
             })
         }).collect()
 }
@@ -4457,40 +4556,91 @@ fn reorder_queue(ids: Vec<String>, offset: i32) -> Result<Value, String> {
     Ok(json!({"ok": true, "state": full_state(active_project(&st), &st, json!({}), "Queue reordered")}))
 }
 
+/// Returns true when a queue row status represents an active/in-flight lifecycle state that cannot be removed.
+fn queue_status_is_active(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "running" | "active" | "building" | "preparing" | "waiting"
+    )
+}
+
 /// Removes one row from the project's run queue without touching build files, local builds or the registry.
-/// A row that is running or being built stays in the queue until it ends or is stopped.
+/// A row that is running, preparing, waiting on elevation, or being built stays in the queue until it ends or is stopped.
+#[cfg(test)]
 fn remove_queue_entry(project: &mut Value, id: &str) -> Result<Option<String>, String> {
-    let id = id.trim();
-    if id.is_empty() {
+    let removed = remove_queue_entries(project, &[id.to_string()])?;
+    Ok(removed.into_iter().next())
+}
+
+/// Atomically removes all requested queue rows. If any requested row is active/in-flight or an id is empty,
+/// no rows are removed and an error is returned.
+fn remove_queue_entries(project: &mut Value, ids: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for raw in ids {
+        let id = raw.trim();
+        if id.is_empty() {
+            return Err("Select a queued build first.".to_string());
+        }
+        if !normalized.iter().any(|seen: &String| seen == id) {
+            normalized.push(id.to_string());
+        }
+    }
+    if normalized.is_empty() {
         return Err("Select a queued build first.".to_string());
     }
     let Some(queue) = project.get_mut("run_queue").and_then(Value::as_array_mut) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
-    let Some(pos) = queue.iter().position(|it| it.get("id").and_then(Value::as_str) == Some(id)) else {
-        return Ok(None);
-    };
-    let status = queue[pos].get("status").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
-    if matches!(status.as_str(), "running" | "active" | "building") {
-        return Err("This build is running. Stop it before removing it from the run queue.".to_string());
+    // Validate all targets before mutating so batch removal is atomic.
+    for id in &normalized {
+        if let Some(row) = queue.iter().find(|it| it.get("id").and_then(Value::as_str) == Some(id.as_str())) {
+            let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+            if queue_status_is_active(status) {
+                return Err("This build is running or active. Stop it before removing it from the run queue.".to_string());
+            }
+        }
     }
-    let name = queue[pos].get("name").or_else(|| queue[pos].get("slug"))
-        .and_then(Value::as_str).unwrap_or("build").to_string();
-    queue.remove(pos);
-    Ok(Some(name))
+    let mut removed_names = Vec::new();
+    queue.retain(|row| {
+        let matched = row
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| normalized.iter().any(|wanted| wanted == id));
+        if matched {
+            let name = row
+                .get("name")
+                .or_else(|| row.get("slug"))
+                .and_then(Value::as_str)
+                .unwrap_or("build")
+                .to_string();
+            removed_names.push(name);
+        }
+        !matched
+    });
+    Ok(removed_names)
 }
 
 #[tauri::command]
 fn remove_queue_item(id: String) -> Result<Value, String> {
+    remove_queue_items(vec![id])
+}
+
+#[tauri::command]
+fn remove_queue_items(ids: Vec<String>) -> Result<Value, String> {
     let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
-    let removed = remove_queue_entry(&mut st["projects"][idx], &id)?;
-    if let Some(name) = removed {
+    let removed = remove_queue_entries(&mut st["projects"][idx], &ids)?;
+    if !removed.is_empty() {
         write_state(&st)?;
-        return Ok(json!({"ok": true, "message": format!("Removed {} from the run queue.", name)}));
+        let message = if removed.len() == 1 {
+            format!("Removed {} from the run queue.", removed[0])
+        } else {
+            format!("Removed {} builds from the run queue.", removed.len())
+        };
+        return Ok(json!({"ok": true, "removed": removed.len(), "message": message}));
     }
-    Ok(json!({"ok": true, "message": "Queue item removed"}))
+    Ok(json!({"ok": true, "removed": 0, "message": "Queue item already removed."}))
 }
 
 #[tauri::command]
@@ -4901,6 +5051,57 @@ fn set_queue_status(item_id: Option<&str>, status: &str, last_result: &str) {
     if changed {
         let _ = write_state(&st);
     }
+}
+
+/// Atomically verifies a queue row is still present (and unpaused when `require_unpaused`) and sets its status.
+/// Returns `false` if the row was removed or paused concurrently.
+fn claim_queue_status(item_id: &str, status: &str, require_unpaused: bool) -> bool {
+    let _change = changing_state();
+    let mut st = read_state();
+    let idx = queue_item_project(&st, item_id);
+    let Some(queue) = st["projects"][idx]["run_queue"].as_array_mut() else {
+        return false;
+    };
+    let Some(item) = queue.iter_mut().find(|it| it.get("id").and_then(Value::as_str) == Some(item_id)) else {
+        return false;
+    };
+    if require_unpaused && item.get("paused").and_then(Value::as_bool).unwrap_or(false) {
+        return false;
+    }
+    item["status"] = json!(status);
+    write_state(&st).is_ok()
+}
+
+/// Finds the active queue item ID for `slug` (preferring an unpaused row) and updates its status if present.
+fn queue_item_id_for_slug(project: &Value, slug: &str) -> Option<String> {
+    let queue = project.get("run_queue").and_then(Value::as_array)?;
+    queue
+        .iter()
+        .find(|row| {
+            row.get("slug").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(slug))
+                && !row.get("paused").and_then(Value::as_bool).unwrap_or(false)
+        })
+        .or_else(|| {
+            queue
+                .iter()
+                .find(|row| row.get("slug").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(slug)))
+        })
+        .and_then(|row| row.get("id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// Returns true if `slug` is still present and unpaused in `project["run_queue"]`.
+fn slug_is_queued_unpaused(project: &Value, slug: &str) -> bool {
+    project
+        .get("run_queue")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|row| {
+            row.get("slug").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(slug))
+                && !row.get("paused").and_then(Value::as_bool).unwrap_or(false)
+        })
 }
 
 /// For the start of a window. A Meridian that was ended during a run left its row on "running" or "building" until the
@@ -5784,6 +5985,12 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     if target_slug.is_empty() {
         return prepare_fail(item_id.as_deref(), "No queued build selected.".to_string());
     }
+    // Atomically mark the row "preparing" before pre-flight work so concurrent queue removal cannot race launch.
+    if let Some(id) = item_id.as_deref() {
+        if !claim_queue_status(id, "preparing", queue_mode) {
+            return Err("Queued build was removed or paused before launch.".to_string());
+        }
+    }
     let exe_path = resolve_executable_path(&project, &item, &target_slug);
     let kit_raw = item.get("test_kit").and_then(|v| v.as_str())
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or(KIT_KEY);
@@ -5827,7 +6034,9 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     ]);
     let game_names = bench_game_names(&exe_path, &game_exe);
     if let Some(id) = item_id.as_deref() {
-        set_queue_status(Some(id), "running", "");
+        if !claim_queue_status(id, "running", queue_mode) {
+            return Err("Queued build was removed or paused before launch.".to_string());
+        }
     }
     let own_root = project_root(&project);
     let assets_root = find_bundled_assets_root(&project);
@@ -7344,7 +7553,16 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
                     return;
                 }
                 let st_now = read_state();
-                if let Err(msg) = check_queue_storage(active_project(&st_now), unbuilt_slugs.len() - i) {
+                if !slug_is_queued_unpaused(active_project(&st_now), slug) {
+                    let _ = app_bg.emit("run:log", json!({"stream":"stdout","line": format!("Queue pre-build: skipping {} (removed or paused).", slug)}));
+                    continue;
+                }
+                let remaining = unbuilt_slugs[i..]
+                    .iter()
+                    .filter(|s| slug_is_queued_unpaused(active_project(&st_now), s))
+                    .count()
+                    .max(1);
+                if let Err(msg) = check_queue_storage(active_project(&st_now), remaining) {
                     let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build stopped: {}", msg)}));
                     if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
                     return;
@@ -7356,10 +7574,25 @@ async fn run_queue(app: AppHandle, state: State<'_, AppState>) -> Result<Value, 
                 let started = res.as_ref().ok().and_then(|v| v.get("ok")).and_then(|v| v.as_bool()).unwrap_or(false);
                 if !started {
                     let detail = res.ok().and_then(|v| v.get("message").and_then(|m| m.as_str()).map(String::from)).unwrap_or_else(|| "Build failed to start".into());
+                    let item_id = queue_item_id_for_slug(active_project(&read_state()), slug);
+                    set_queue_status(item_id.as_deref(), "error", &detail);
                     let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build: skipping {} ({})", slug, detail)}));
                     continue;
                 }
-                let _ = finished.await;
+                match finished.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(detail)) => {
+                        let item_id = queue_item_id_for_slug(active_project(&read_state()), slug);
+                        set_queue_status(item_id.as_deref(), "error", &detail);
+                        let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": format!("Queue pre-build: {} failed ({})", slug, detail)}));
+                    }
+                    Err(_) => {
+                        let detail = format!("Build worker ended unexpectedly for {}.", slug);
+                        let item_id = queue_item_id_for_slug(active_project(&read_state()), slug);
+                        set_queue_status(item_id.as_deref(), "error", &detail);
+                        let _ = app_bg.emit("run:log", json!({"stream":"stderr","line": detail}));
+                    }
+                }
             }
             if st_handle.abort_flag.lock().map(|a| *a).unwrap_or(false) {
                 if let Ok(mut q) = st_handle.queue_running.lock() { *q = false; }
@@ -7582,7 +7815,116 @@ fn setup_build_command(script_path: &Path, cwd: &Path, work_dir: &Path, slug: &s
     cmd
 }
 
-async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child: tokio::process::Child) -> (i32, String) {
+const COMPILE_TIMEOUT_BASE_SECS: u64 = 1800; // 30 min default
+const COMPILE_TIMEOUT_CEILING_SECS: u64 = 5400; // 90 min safe ceiling
+const COMPILE_SLOW_THRESHOLD_PCT: u64 = 80;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct CompileHistoryEntry {
+    #[serde(default)]
+    last_duration_secs: u64,
+    #[serde(default)]
+    max_duration_secs: u64,
+    #[serde(default)]
+    timeout_count: u32,
+    #[serde(default)]
+    last_timeout_budget_secs: u64,
+    #[serde(default)]
+    reason: String,
+    #[serde(default)]
+    note: String,
+}
+
+fn format_budget_mins(secs: u64) -> String {
+    let mins = (secs + 59) / 60;
+    format!("{mins}m")
+}
+
+/// Scales a compile timeout budget by 1.5x up to the safe ceiling.
+fn next_compile_timeout_secs(current_budget_secs: u64) -> u64 {
+    let base = current_budget_secs.max(COMPILE_TIMEOUT_BASE_SECS);
+    (base.saturating_mul(3) / 2).min(COMPILE_TIMEOUT_CEILING_SECS)
+}
+
+/// Chooses the initial compile timeout budget for `slug` using persisted compile history.
+fn initial_compile_budget_secs(history: Option<&CompileHistoryEntry>) -> u64 {
+    let Some(entry) = history else {
+        return COMPILE_TIMEOUT_BASE_SECS;
+    };
+    if entry.last_timeout_budget_secs > COMPILE_TIMEOUT_BASE_SECS {
+        return entry.last_timeout_budget_secs.clamp(COMPILE_TIMEOUT_BASE_SECS, COMPILE_TIMEOUT_CEILING_SECS);
+    }
+    let slow_threshold = COMPILE_TIMEOUT_BASE_SECS * COMPILE_SLOW_THRESHOLD_PCT / 100;
+    if entry.timeout_count > 0 || entry.max_duration_secs >= slow_threshold {
+        return next_compile_timeout_secs(COMPILE_TIMEOUT_BASE_SECS);
+    }
+    COMPILE_TIMEOUT_BASE_SECS
+}
+
+/// Updates `project["compile_history"]` for `slug` (survives queue removal and Refresh).
+fn update_compile_history(
+    project: &mut Value,
+    slug: &str,
+    duration_secs: u64,
+    timed_out: bool,
+    effective_budget_secs: u64,
+    reason: &str,
+    note: &str,
+) -> CompileHistoryEntry {
+    let key = slug.trim().to_ascii_lowercase();
+    if project.get("compile_history").and_then(Value::as_object).is_none() {
+        project["compile_history"] = json!({});
+    }
+    let mut entry = compile_history_for(project, &key).unwrap_or_default();
+    entry.last_duration_secs = duration_secs;
+    entry.max_duration_secs = entry.max_duration_secs.max(duration_secs);
+    if timed_out {
+        entry.timeout_count = entry.timeout_count.saturating_add(1);
+    }
+    entry.last_timeout_budget_secs = effective_budget_secs.clamp(COMPILE_TIMEOUT_BASE_SECS, COMPILE_TIMEOUT_CEILING_SECS);
+    entry.reason = reason.to_string();
+    entry.note = note.to_string();
+    if let Some(map) = project.get_mut("compile_history").and_then(Value::as_object_mut) {
+        map.insert(key, serde_json::to_value(&entry).unwrap_or_else(|_| json!({})));
+    }
+    entry
+}
+
+fn compile_history_for(project: &Value, slug: &str) -> Option<CompileHistoryEntry> {
+    let key = slug.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return None;
+    }
+    project
+        .get("compile_history")
+        .and_then(|m| m.get(&key))
+        .and_then(|v| serde_json::from_value::<CompileHistoryEntry>(v.clone()).ok())
+}
+
+fn persist_compile_history(
+    slug: &str,
+    duration_secs: u64,
+    timed_out: bool,
+    effective_budget_secs: u64,
+    reason: &str,
+    note: &str,
+) {
+    let _change = changing_state();
+    let mut st = read_state();
+    let idx = active_index(&st);
+    update_compile_history(
+        &mut st["projects"][idx],
+        slug,
+        duration_secs,
+        timed_out,
+        effective_budget_secs,
+        reason,
+        note,
+    );
+    let _ = write_state(&st);
+}
+
+async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child: tokio::process::Child, timeout: Duration) -> (i32, String, bool) {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let log = Arc::new(Mutex::new(String::new()));
@@ -7609,13 +7951,28 @@ async fn monitor_setup_child(app: Arc<dyn flight_backend::EventSink>, mut child:
             }
         }));
     }
-    let status = child.wait().await;
-    let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+    let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(status) => (status.ok().and_then(|s| s.code()).unwrap_or(-1), false),
+        Err(_) => {
+            #[cfg(windows)]
+            if let Some(pid) = child.id() {
+                let _ = no_window(&mut Command::new(hw_meta::system_binary("taskkill.exe")))
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+            let _ = child.kill().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+            (-1, true)
+        }
+    };
     if !join_readers(tasks, READERS_GRACE).await {
         app.send("run:log", json!({"stream":"stderr","line": "A program that the build started is still open and holds its output. Meridian reads no more of it."}));
     }
     let text = log.lock().ok().map(|mut log| std::mem::take(&mut *log)).unwrap_or_default();
-    (code, text)
+    (code, text, timed_out)
 }
 
 #[tauri::command]
@@ -7646,6 +8003,7 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
     let idx = active_index(&st);
     let project = st["projects"][idx].clone();
     let queue = project.get("run_queue").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let item_id = queue_item_id_for_slug(&project, &slug);
     let item = queue.iter().find(|q| q.get("slug").and_then(|v| v.as_str()) == Some(slug.as_str())).cloned()
         .unwrap_or_else(|| json!({"slug": slug}));
     let cards = project_builds(&project);
@@ -7796,6 +8154,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
             return Ok(json!({"ok": false, "message": message}));
         }
     };
+    if let Some(id) = item_id.as_deref() {
+        set_queue_status(Some(id), "building", "");
+    }
     let build_pid = state.build_pid.clone();
     let abort_flag = state.abort_flag.clone();
     let job_status = state.job_status.clone();
@@ -7821,12 +8182,93 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
     let queue_path_task = queue_path.clone();
     let ref_task = ref_text.clone();
     let stage_task = stage_cleanup.clone();
+    let item_id_task = item_id.clone();
+    let initial_budget_secs = initial_compile_budget_secs(compile_history_for(&project, &slug).as_ref());
+    if initial_budget_secs > COMPILE_TIMEOUT_BASE_SECS {
+        app.send("run:log", json!({
+            "stream": "stdout",
+            "line": format!(
+                "Adaptive compile timeout: using {} budget for {} based on prior slow compiles.",
+                format_budget_mins(initial_budget_secs),
+                name
+            )
+        }));
+    }
     let record = begin_record("build", &slug, &name, None);
     tokio::spawn(async move {
         let _lock = lock;
         let aborted = || abort_flag.lock().map(|flag| *flag).unwrap_or(false);
-        let (mut code, log_text) = monitor_setup_child(app_task.clone(), child).await;
-        if !cfg!(target_os = "linux") && code != 0 && !aborted() {
+        let mut effective_budget_secs = initial_budget_secs;
+        let mut compile_note = String::new();
+        let mut compile_reason = String::new();
+        let attempt_start = Instant::now();
+        let (mut code, log_text, mut timed_out) = monitor_setup_child(
+            app_task.clone(),
+            child,
+            Duration::from_secs(effective_budget_secs),
+        ).await;
+        let mut total_elapsed_secs = attempt_start.elapsed().as_secs();
+        if timed_out && !aborted() {
+            let scaled_budget = next_compile_timeout_secs(effective_budget_secs);
+            if !cfg!(target_os = "linux") && scaled_budget > effective_budget_secs {
+                let prev_label = format_budget_mins(effective_budget_secs);
+                let next_label = format_budget_mins(scaled_budget);
+                compile_reason = "compile_timeout_scaled".to_string();
+                compile_note = format!(
+                    "Slow compile detected for {} (hit {} timeout). Retrying with scaled {} budget.",
+                    name_task, prev_label, next_label
+                );
+                persist_compile_history(
+                    &slug_task,
+                    total_elapsed_secs,
+                    true,
+                    scaled_budget,
+                    &compile_reason,
+                    &compile_note,
+                );
+                if let Some(id) = item_id_task.as_deref() {
+                    set_queue_status(Some(id), "building", &compile_note);
+                }
+                app_task.send("run:log", json!({"stream":"stderr","line":&compile_note}));
+                app_task.send("run:status", json!({
+                    "state": "COMPILE_TIMEOUT_RETRY",
+                    "event": "COMPILE_TIMEOUT_RETRY",
+                    "slug": slug_task,
+                    "name": name_task,
+                    "reason": compile_reason,
+                    "note": compile_note,
+                    "budget_secs": scaled_budget
+                }));
+                effective_budget_secs = scaled_budget;
+                let _ = fs::remove_file(&queue_path_task);
+                let mut retry_cmd = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, None);
+                let retry_start = Instant::now();
+                match spawn_unless_aborted(&abort_flag, &build_pid, &mut retry_cmd) {
+                    Ok(Some(retry_child)) => {
+                        let (retry_code, _retry_log, retry_timed_out) = monitor_setup_child(
+                            app_task.clone(),
+                            retry_child,
+                            Duration::from_secs(effective_budget_secs),
+                        ).await;
+                        code = retry_code;
+                        timed_out = retry_timed_out;
+                        total_elapsed_secs = retry_start.elapsed().as_secs();
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        app_task.send("run:log", json!({"stream":"stderr","line":format!("Could not start the scaled-timeout retry: {err}")}));
+                    }
+                }
+            } else {
+                compile_reason = "compile_timeout_ceiling".to_string();
+                compile_note = format!(
+                    "Compile timed out for {} after {} (at {} ceiling).",
+                    name_task,
+                    format_budget_mins(effective_budget_secs),
+                    format_budget_mins(COMPILE_TIMEOUT_CEILING_SECS)
+                );
+            }
+        } else if !cfg!(target_os = "linux") && code != 0 && !aborted() {
             let build = build_files::BuildFiles::open(&work_task, &slug_task);
             // Two failures have a known fix. The build gets one more try with it.
             let c_code = Some(("CARGO_FEATURE_PREFER_INTRINSICS", "1"));
@@ -7840,7 +8282,15 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 let _ = fs::remove_file(&queue_path_task);
                 let mut again = setup_build_command(&script_path_task, &cwd_task, &work_task, &slug_task, &ref_task, &queue_path_task, variable);
                 match spawn_unless_aborted(&abort_flag, &build_pid, &mut again) {
-                    Ok(Some(child)) => code = monitor_setup_child(app_task.clone(), child).await.0,
+                    Ok(Some(child)) => {
+                        let (retry_code, _, retry_timed_out) = monitor_setup_child(
+                            app_task.clone(),
+                            child,
+                            Duration::from_secs(effective_budget_secs),
+                        ).await;
+                        code = retry_code;
+                        timed_out = retry_timed_out;
+                    }
                     Ok(None) => {}
                     Err(err) => {
                         app_task.send("run:log", json!({"stream":"stderr","line":format!("Could not start the second try: {err}")}));
@@ -7892,16 +8342,66 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         if let Some(stage) = stage_task { let _ = fs::remove_dir_all(stage); }
         let ok = code == 0 && merged;
         let cancelled = !ok && aborted();
+        if !cancelled {
+            let slow_threshold = effective_budget_secs * COMPILE_SLOW_THRESHOLD_PCT / 100;
+            if timed_out {
+                let next_budget = next_compile_timeout_secs(effective_budget_secs);
+                let at_ceiling = next_budget == effective_budget_secs;
+                compile_reason = if at_ceiling { "compile_timeout_ceiling" } else { "compile_timeout_scaled" }.to_string();
+                compile_note = if at_ceiling {
+                    format!(
+                        "Slow compile timed out for {} after {} (reached {} ceiling).",
+                        name_task,
+                        format_budget_mins(effective_budget_secs),
+                        format_budget_mins(COMPILE_TIMEOUT_CEILING_SECS)
+                    )
+                } else {
+                    format!(
+                        "Slow compile timed out for {} after {}; next build budget scaled to {}.",
+                        name_task,
+                        format_budget_mins(effective_budget_secs),
+                        format_budget_mins(next_budget)
+                    )
+                };
+                persist_compile_history(&slug_task, total_elapsed_secs, true, next_budget, &compile_reason, &compile_note);
+            } else if ok && total_elapsed_secs >= slow_threshold {
+                let next_budget = next_compile_timeout_secs(effective_budget_secs);
+                compile_reason = "slow_compile_detected".to_string();
+                compile_note = format!(
+                    "Slow compile detected for {} ({}m {}s); next build budget scaled to {}.",
+                    name_task,
+                    total_elapsed_secs / 60,
+                    total_elapsed_secs % 60,
+                    format_budget_mins(next_budget)
+                );
+                persist_compile_history(&slug_task, total_elapsed_secs, false, next_budget, &compile_reason, &compile_note);
+            } else if ok {
+                persist_compile_history(&slug_task, total_elapsed_secs, false, effective_budget_secs, &compile_reason, &compile_note);
+            }
+        }
         let message = if ok {
-            format!("Build completed: {}", name_task)
+            if compile_note.is_empty() {
+                format!("Build completed: {}", name_task)
+            } else {
+                format!("Build completed: {} ({})", name_task, compile_note)
+            }
         } else if cancelled {
             format!("Build cancelled: {}", name_task)
+        } else if timed_out {
+            compile_note.clone()
         } else if code == 0 {
             format!("Build finished, but setup did not produce a queue entry for {}.", slug_task)
         } else {
             format!("Build failed (exit {}): {}", code, name_task)
         };
         record.finish(if ok { "completed" } else if cancelled { "cancelled" } else { "failed" }, if ok { "" } else { &message });
+        if let Some(id) = item_id_task.as_deref() {
+            if ok {
+                set_queue_status(Some(id), "queued", &compile_note);
+            } else {
+                set_queue_status(Some(id), if cancelled { "cancelled" } else { "error" }, &message);
+            }
+        }
         app_task.send("run:log", json!({"stream": if ok { "stdout" } else { "stderr" }, "line": message}));
         app_task.send("run:status", json!({
             "state":"BUILD_FINISHED","event":"BUILD_FINISHED","slug":slug_task,"name":name_task,
@@ -8225,6 +8725,7 @@ pub fn run() {
             get_queue,
             reorder_queue,
             remove_queue_item,
+            remove_queue_items,
             delete_build,
             pause_resume_queue,
             run_queue,
@@ -11523,5 +12024,109 @@ exit 0
         assert!(browser_build_entry("https://example.test/one,https://example.test/two", "v1").is_err());
         assert_eq!(normalize_build_entry(url), (url.to_string(), String::new()));
         assert_eq!(normalize_build_entry(&format!("{url}@v1")), (url.to_string(), "v1".to_string()));
+    }
+
+    #[test]
+    fn queue_removal_blocks_active_lifecycle_states_and_batch_removal_is_atomic() {
+        let mut project = json!({
+            "run_queue": [
+                {"id": "q-1", "slug": "alpha", "name": "Alpha", "status": "queued"},
+                {"id": "q-2", "slug": "beta", "name": "Beta", "status": "building"},
+                {"id": "q-3", "slug": "gamma", "name": "Gamma", "status": "preparing"},
+                {"id": "q-4", "slug": "delta", "name": "Delta", "status": "waiting"},
+                {"id": "q-5", "slug": "eps", "name": "Eps", "status": "error"}
+            ]
+        });
+        // Rejects building, preparing, and waiting rows individually.
+        for active_id in ["q-2", "q-3", "q-4"] {
+            assert!(remove_queue_entry(&mut project, active_id).is_err(), "{active_id} must be protected");
+        }
+        // Atomic batch removal: mixing removable q-1 with active q-4 must leave q-1 untouched.
+        let before = project["run_queue"].clone();
+        assert!(remove_queue_entries(&mut project, &["q-1".into(), "q-4".into()]).is_err());
+        assert_eq!(project["run_queue"], before, "failed batch removal must not partially mutate queue");
+        // Valid batch removal removes all removable rows in one shot.
+        let removed = remove_queue_entries(&mut project, &["q-1".into(), "q-5".into()]).unwrap();
+        assert_eq!(removed, vec!["Alpha".to_string(), "Eps".to_string()]);
+        assert!(!slug_is_queued_unpaused(&project, "alpha"));
+        assert!(slug_is_queued_unpaused(&project, "beta"));
+    }
+
+    #[test]
+    fn adaptive_compile_timeout_scales_with_ceiling_and_persists_across_queue_removal() {
+        let tmp = TestDir::new("adaptive-compile-timeout");
+        let path = tmp.path().join("state.json");
+        let mut state = json!({
+            "active": 0,
+            "projects": [{
+                "run_queue": [
+                    {"id": "q-tequila", "slug": "recompdev--tequila", "name": "Tequila", "status": "queued"}
+                ]
+            }]
+        });
+        assert_eq!(initial_compile_budget_secs(None), COMPILE_TIMEOUT_BASE_SECS);
+        // Simulate recompdev--tequila hitting the initial 30m timeout.
+        let scaled1 = next_compile_timeout_secs(COMPILE_TIMEOUT_BASE_SECS);
+        assert_eq!(scaled1, 2700);
+        update_compile_history(
+            &mut state["projects"][0],
+            "recompdev--tequila",
+            1800,
+            true,
+            scaled1,
+            "compile_timeout_scaled",
+            "Slow compile detected for Tequila (hit 30m timeout). Retrying with scaled 45m budget.",
+        );
+        // Scale again and verify safe ceiling.
+        let scaled2 = next_compile_timeout_secs(scaled1);
+        assert_eq!(scaled2, 4050);
+        let scaled3 = next_compile_timeout_secs(scaled2);
+        assert_eq!(scaled3, COMPILE_TIMEOUT_CEILING_SECS);
+        assert_eq!(next_compile_timeout_secs(scaled3), COMPILE_TIMEOUT_CEILING_SECS);
+
+        // Remove from queue, persist, reload, and re-check compile history survival.
+        assert_eq!(
+            remove_queue_entry(&mut state["projects"][0], "q-tequila").unwrap().as_deref(),
+            Some("Tequila")
+        );
+        write_state_to(&path, &state).unwrap();
+        let reloaded = read_state_from(&path);
+        let hist = compile_history_for(&reloaded["projects"][0], "recompdev--tequila").expect("history persists");
+        assert_eq!(hist.timeout_count, 1);
+        assert_eq!(hist.last_duration_secs, 1800);
+        assert_eq!(hist.last_timeout_budget_secs, 2700);
+        assert_eq!(hist.reason, "compile_timeout_scaled");
+        assert_eq!(initial_compile_budget_secs(Some(&hist)), 2700);
+
+        // Re-adding to queue surfaces the persisted compile note on the row.
+        let mut with_row = reloaded["projects"][0].clone();
+        with_row["run_queue"] = json!([{"id": "q-tequila-2", "slug": "recompdev--tequila", "name": "Tequila", "status": "queued"}]);
+        let rows = queue_rows(&with_row);
+        assert_eq!(rows[0]["compileReason"], "compile_timeout_scaled");
+        assert!(rows[0]["compileNote"].as_str().unwrap().contains("45m budget"));
+        assert_eq!(rows[0]["compileTimeoutBudgetSecs"], 2700);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_remove_dir_all_under_refuses_junction_ancestor() {
+        let tmp = TestDir::new("safe-remove-ancestor");
+        let outside = tmp.path().join("outside");
+        let victim = outside.join("child");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), "important").unwrap();
+        let link_base = tmp.path().join("junction-base");
+        let status = no_window(&mut Command::new(hw_meta::system_binary("cmd.exe")))
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&link_base)
+            .arg(&outside)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J should succeed");
+        let target_via_link = link_base.join("child");
+        let err = safe_remove_dir_all_under(&link_base, &target_via_link).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(victim.join("keep.txt").is_file(), "victim outside junction must remain intact");
+        let _ = fs::remove_dir(&link_base);
     }
 }

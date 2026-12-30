@@ -849,9 +849,20 @@ def clear_earlier_results(run_dir: Path, timeout: float = 5.0) -> list:
     """Removes what an earlier run wrote into this results folder: every file, and the folders with the pictures
     and the MangoHud logs of a pass. The copies of the saves (data_*) stay: each pass mirrors its own before it
     starts. Returns the names of what could not be removed."""
+    if run_dir.is_symlink():
+        raise ValueError(f"Refusing symlink results folder: {run_dir}")
+    root_real = run_dir.resolve()
     left = []
     for path in sorted(run_dir.iterdir()):
+        if path.is_symlink():
+            left.append(path.name)
+            continue
         if path.is_dir() and not path.name.startswith(("shots_", "mangohud_")):
+            continue
+        try:
+            path.resolve().relative_to(root_real)
+        except ValueError:
+            left.append(path.name)
             continue
         try:
             remove_path_retry(path, timeout)

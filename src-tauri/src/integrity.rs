@@ -645,7 +645,7 @@ fn locate_frames(paths: &ReceiptPaths, primary: Option<&Path>, secondary: Option
 fn ancestor_dirs(path: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut current = if path.is_dir() { Some(path) } else { path.parent() };
-    for _ in 0..4 {
+    for _ in 0..3 {
         let Some(dir) = current else { break };
         if !out.contains(&dir.to_path_buf()) { out.push(dir.to_path_buf()); }
         current = dir.parent();

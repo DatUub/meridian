@@ -22,6 +22,9 @@ param(
 # The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own
 # results folder is write-denied (os error 5), so the run can start without a UAC prompt.
 $resultsRoot = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $Kit 'results' }
+if ($Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $Name -in '.','..') {
+    throw "Refusing invalid run name '$Name'."
+}
 $out = Join-Path $resultsRoot $Name
 $b = Join-Path $PSScriptRoot 'bench.ps1'
 $build = $Name -replace '-s[sx](-[^-]+)?$', ''   # a re-run's suffix too (vodka-ss-055, shadder-ss-2)
@@ -57,11 +60,21 @@ function Reset-BenchAttemptState {
     # earlier try wrote must not stand in for this run. A pass that is not reached this time kept its old result
     # (and an old "ran out of memory" its marker), and site.json and the ZIP carried it as this run's.
     # The save copies (data_*) stay: each pass mirrors its own before it starts.
+    if ((Test-Path -LiteralPath $out) -and ([IO.File]::GetAttributes($out) -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Refusing reparse point results folder: $out"
+    }
     $earlier = {
         Get-ChildItem -LiteralPath $out -Force -ErrorAction SilentlyContinue |
-            Where-Object { -not $_.PSIsContainer -or $_.Name -like 'shots_*' }
+            Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and (-not $_.PSIsContainer -or $_.Name -like 'shots_*') }
     }
-    & $earlier | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($item in @(& $earlier)) {
+        if ($item.PSIsContainer) {
+            $hasLink = @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue |
+                Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -gt 0
+            if ($hasLink) { continue }
+        }
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+    }
     # What cannot be removed stays and is packed, such as the log of a game that an earlier try left running.
     $left = @(& $earlier | ForEach-Object { $_.Name })
     if ($left.Count -gt 0) {

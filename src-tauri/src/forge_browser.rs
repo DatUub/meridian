@@ -16,8 +16,8 @@ const FORGE_TIMEOUT: &str = "30";
 /// What one repo row answers: fetched once, until the list is loaded again. An answer with a failed request is not in it.
 static DETAILS_CACHE: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn curl_program() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
+fn curl_program() -> PathBuf {
+    if cfg!(windows) { crate::hw_meta::system_binary("curl.exe") } else { PathBuf::from("curl") }
 }
 
 fn curl_bytes(url: &str, extra: &[&str]) -> Result<Vec<u8>, String> {

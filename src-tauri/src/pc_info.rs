@@ -2,7 +2,6 @@
 //! writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
 //! laptop, PresentMon and kit date. No user name, PC name or serial numbers.
 
-use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -185,7 +184,8 @@ fn real_gpus_first(gpus: Vec<GpuInfo>, nvidia_smi: Option<&str>) -> Vec<GpuInfo>
 }
 
 fn probe_wmi() -> Option<Base> {
-    let mut command = hidden_command(Path::new("powershell.exe"));
+    let ps = crate::hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe");
+    let mut command = hidden_command(&ps);
     command
         .arg("-NoProfile")
         .arg("-NonInteractive")

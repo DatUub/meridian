@@ -67,6 +67,21 @@ fn system_directory() -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
+/// Resolves a Windows System32 binary via `GetSystemDirectoryW` to avoid portable-dir / PATH hijacking.
+#[cfg(windows)]
+pub(crate) fn system_binary(rel: &str) -> PathBuf {
+    if let Some(sys) = system_directory() {
+        let candidate = sys.join(rel);
+        if candidate.is_file() { return candidate; }
+    }
+    PathBuf::from(rel)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn system_binary(rel: &str) -> PathBuf {
+    PathBuf::from(rel)
+}
+
 /// System32 `nvidia-smi.exe` first (to avoid PATH hijacking), else first copy found on PATH.
 pub fn nvidia_smi_path() -> Option<PathBuf> {
     #[cfg(windows)]

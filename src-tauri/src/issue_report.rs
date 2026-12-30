@@ -287,11 +287,11 @@ fn rights(groups: &str) -> &'static str {
 fn system() -> System {
     let gb = |mb: u64| mb as f64 / 1024.0;
     System {
-        windows: windows_name(&quiet_output("cmd", &["/d", "/c", "ver"])),
+        windows: windows_name(&quiet_output(&crate::hw_meta::system_binary("cmd.exe").to_string_lossy(), &["/d", "/c", "ver"])),
         memory: crate::memguard::ram_mb().map_or_else(|| "unknown".to_string(), |(total, free)| {
             format!("{:.1} GB, {:.1} GB free when reported", gb(total), gb(free))
         }),
-        rights: rights(&quiet_output("whoami", &["/groups", "/fo", "csv", "/nh"])).to_string(),
+        rights: rights(&quiet_output(&crate::hw_meta::system_binary("whoami.exe").to_string_lossy(), &["/groups", "/fo", "csv", "/nh"])).to_string(),
     }
 }
 

@@ -35,8 +35,8 @@ pub fn github_repo(url: &str) -> Option<String> {
 }
 
 fn download(url: &str, target: &Path) -> Result<(), String> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = no_window(&mut Command::new(curl))
+    let curl = if cfg!(windows) { crate::hw_meta::system_binary("curl.exe") } else { PathBuf::from("curl") };
+    let output = no_window(&mut Command::new(&curl))
         .args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https"])
         .args(["--retry", "3", "--connect-timeout", "20", "--output"])
         .arg(target)

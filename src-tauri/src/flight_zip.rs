@@ -277,9 +277,17 @@ fn release_of(exe: &Path, flown: Option<&str>) -> Option<serde_json::Map<String,
     Some(found)
 }
 
+fn safe_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug != "."
+        && slug != ".."
+        && !slug.starts_with('-')
+        && slug.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 fn known_build_info(project: &Value, slug: &str, build_name: &str) -> Value {
     let work = crate::work_dir(project);
-    if !slug.is_empty() && !work.as_os_str().is_empty() {
+    if safe_slug(slug) && !work.as_os_str().is_empty() {
         let path = work.join("build-info").join(format!("{}.json", slug));
         if let Some(info) = read_json(&path) { return info; }
     }

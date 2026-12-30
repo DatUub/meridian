@@ -156,6 +156,9 @@ impl Runs {
 
     /// Asks whoever flies this run to stop.
     pub(crate) fn request_cancel(&self, id: &str) -> std::io::Result<()> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid run id"));
+        }
         fs::write(self.dir.join(format!("{id}.cancel")), "")
     }
 }
@@ -200,13 +203,21 @@ pub(crate) fn unix_now() -> u64 {
 
 /// Replaces the file in one step, so a reader never sees half of it. Windows refuses that while the file is being read.
 fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, value.to_string())?;
+    use std::io::Write as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{n}", std::process::id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    file.write_all(value.to_string().as_bytes())?;
+    drop(file);
     let mut result = fs::rename(&tmp, path);
     for _ in 0..5 {
         if result.is_ok() { break; }
         std::thread::sleep(Duration::from_millis(20));
         result = fs::rename(&tmp, path);
+    }
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
     result
 }

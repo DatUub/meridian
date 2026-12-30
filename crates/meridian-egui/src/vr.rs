@@ -88,12 +88,18 @@ pub fn cached_runtime_probe() -> RuntimeProbe {
 }
 
 pub fn detect_openxr_runtime() -> RuntimeProbe {
+    use std::io::Read as _;
+    const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
     let Some((path, source)) = active_runtime_manifest() else {
         return RuntimeProbe::synthetic();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(file) = std::fs::File::open(&path) else {
         return RuntimeProbe::synthetic();
     };
+    let mut text = String::new();
+    if file.take(MAX_MANIFEST_BYTES).read_to_string(&mut text).is_err() {
+        return RuntimeProbe::synthetic();
+    }
     parse_runtime_manifest(&text, source).unwrap_or_else(RuntimeProbe::synthetic)
 }
 
@@ -106,22 +112,42 @@ fn active_runtime_manifest() -> Option<(PathBuf, String)> {
     }
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("reg")
-            .args(["query", r"HKLM\SOFTWARE\Khronos\OpenXR\1", "/v", "ActiveRuntime"])
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegGetValueW(
+                key: *mut c_void,
+                subkey: *const u16,
+                value: *const u16,
+                flags: u32,
+                kind: *mut u32,
+                data: *mut c_void,
+                bytes: *mut u32,
+            ) -> i32;
         }
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            if let Some((name, value)) = line.split_once("REG_SZ") {
-                if name.contains("ActiveRuntime") {
-                    let value = value.trim();
-                    if !value.is_empty() {
-                        return Some((PathBuf::from(value), "Windows registry".to_string()));
-                    }
-                }
+        const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002_u32 as i32 as isize as *mut c_void;
+        const RRF_RT_REG_SZ: u32 = 2;
+        let subkey: Vec<u16> = r"SOFTWARE\Khronos\OpenXR\1".encode_utf16().chain([0]).collect();
+        let value_name: Vec<u16> = "ActiveRuntime".encode_utf16().chain([0]).collect();
+        let mut buf = [0u16; 1024];
+        let mut bytes = std::mem::size_of_val(&buf) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                value_name.as_ptr(),
+                RRF_RT_REG_SZ,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        if status == 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let value = String::from_utf16_lossy(&buf[..end]).trim().to_string();
+            if !value.is_empty() {
+                return Some((PathBuf::from(value), "Windows registry".to_string()));
             }
         }
     }

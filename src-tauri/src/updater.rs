@@ -158,18 +158,31 @@ fn error_text(err: impl std::fmt::Display) -> String {
 /// A downloaded release ZIP must be the portable Meridian archive and may not contain paths
 /// that escape its one folder.
 fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 2000;
+    const MAX_UNCOMPRESSED: u64 = 1024 * 1024 * 1024;
     if bytes.len() > MAX_UPDATE_BYTES {
         return Err("The update package is larger than 512 MB.".into());
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|err| format!("The update package is not a valid ZIP: {}", err))?;
+    if archive.len() > MAX_ENTRIES {
+        return Err("The update package has too many files.".into());
+    }
     let mut has_exe = false;
     let mut root = None;
+    let mut total_uncompressed: u64 = 0;
+    let mut seen = std::collections::HashSet::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|err| format!("Could not read the update package: {}", err))?;
         let raw = file.name().map_err(|err| format!("Could not read the update package: {}", err))?.replace('\\', "/");
+        if file.is_symlink() {
+            return Err(format!("Symlink not allowed in update package: {}", raw));
+        }
         let is_dir = raw.ends_with('/');
         let trimmed = raw.trim_end_matches('/');
+        if !seen.insert(trimmed.to_ascii_lowercase()) {
+            return Err(format!("Duplicate entry in the update package: {}", raw));
+        }
         if is_dir && RELEASE_ROOTS.contains(&trimmed) {
             if root.get_or_insert_with(|| trimmed.to_string()) != trimmed {
                 return Err(format!("Unexpected file in the update package: {}", raw));
@@ -184,11 +197,15 @@ fn validate_portable_release_zip(bytes: &[u8]) -> Result<(), String> {
         if rel.is_empty()
             || rel.starts_with('/')
             || rel.contains(':')
-            || rel.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+            || rel.split('/').any(|part| part.is_empty() || part == "." || part == ".." || part.ends_with('.') || part.ends_with(' '))
         {
             return Err(format!("Unsafe path in the update package: {}", raw));
         }
         if is_dir { continue; }
+        total_uncompressed = total_uncompressed.saturating_add(file.size());
+        if total_uncompressed > MAX_UNCOMPRESSED {
+            return Err("The update package expands past 1 GB.".into());
+        }
         if rel == RELEASE_EXE { has_exe = true; }
     }
     if !has_exe {

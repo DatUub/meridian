@@ -27,8 +27,11 @@ pub fn github_repo(url: &str) -> Option<String> {
     let (scheme, address) = url.trim().split_once("://")?;
     let mut parts = address.split('/').filter(|part| !part.is_empty());
     let on_github = matches!(scheme, "https" | "http") && parts.next()?.eq_ignore_ascii_case("github.com");
-    let (owner, name) = (parts.next()?, parts.next()?);
-    on_github.then(|| format!("{owner}/{}", name.strip_suffix(".git").unwrap_or(name)))
+    let (owner, raw_name) = (parts.next()?, parts.next()?);
+    let name = raw_name.strip_suffix(".git").unwrap_or(raw_name);
+    let safe_seg = |s: &str| !s.is_empty() && s != "." && s != ".."
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    (on_github && safe_seg(owner) && safe_seg(name)).then(|| format!("{owner}/{name}"))
 }
 
 fn download(url: &str, target: &Path) -> Result<(), String> {
@@ -114,11 +117,16 @@ fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf
 }
 
 /// Copies the files of a folder over another one. Leaves a `.git` at its top alone.
+/// Refuses symlinks and reparse points on both source and destination.
 fn copy_files(from: &Path, to: &Path) -> Result<(), String> {
-    for entry in walkdir::WalkDir::new(from) {
+    for entry in walkdir::WalkDir::new(from).follow_links(false) {
         let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_symlink() { continue; }
         let relative = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
         if entry.file_type().is_file() && !relative.starts_with(".git") {
+            if !safe_destination(to, relative) {
+                return Err("Unsafe destination path while copying build files".into());
+            }
             write_file(&to.join(relative), &fs::read(entry.path()).map_err(|e| e.to_string())?)?;
         }
     }

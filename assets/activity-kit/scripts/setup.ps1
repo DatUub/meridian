@@ -674,6 +674,10 @@ foreach ($b in $chosen) {
             }
         }
         if ($isAuto) {
+            if ($b.Name -cnotmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $b.Name -in '.','..') {
+                throw "Invalid build name '$($b.Name)'."
+            }
+            $safeDisplay = ($b.Display -replace '[\r\n\x00]', ' ').Trim()
             $prep = if ($pk.Family -eq 'larp') { @(@('preload', 'precompile', 'prepare-shaders') | Where-Object { $_ -in $cmds } | Select-Object -First 1) }
                     else { @(@('shaders', 'warm') | Where-Object { $_ -in $cmds }) }
             $rt = Find-Rt $src $pk.Family $pk.Prefix
@@ -681,7 +685,7 @@ foreach ($b in $chosen) {
             $dataEnv = 'BENCH_DATA_DIR'
             $bd = Join-Path $Kit "builds\$($b.Name)"
             New-Item -ItemType Directory -Force $bd | Out-Null
-            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $($b.Display) runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
+            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $safeDisplay runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
             Set-Content (Join-Path $bd 'prep.ps1') "# Made by Setup: the build's own shader preparation, through the kit's generic $($pk.Family)-family script.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-prep.ps1')" -Encoding ascii
             $launcherDir = "builds\$($b.Name)"
         } else {

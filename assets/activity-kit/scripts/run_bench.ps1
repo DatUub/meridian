@@ -141,8 +141,6 @@ function Find-NvidiaProfileInspector {
         $found = Get-ChildItem -LiteralPath $toolsDir -Recurse -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($found) { return $found.FullName }
     }
-    $cmd = Get-Command 'nvidiaProfileInspector.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
     return $null
 }
 function Invoke-NvidiaProfileImport {

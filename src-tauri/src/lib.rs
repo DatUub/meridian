@@ -199,17 +199,23 @@ fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
         return String::new();
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:") || lower.starts_with("https://") || lower.starts_with("http://") {
+    if lower.starts_with("data:image/") {
         return trimmed.to_string();
     }
-    let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        return file_to_data_url(candidate).unwrap_or_default();
-    }
-    if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if lower.starts_with("https://") || lower.starts_with("http://") || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
         return String::new();
     }
-    file_to_data_url(&theme_dir.join(candidate)).unwrap_or_default()
+    let candidate = Path::new(trimmed);
+    if candidate.is_absolute() || candidate.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_))) {
+        return String::new();
+    }
+    let joined = theme_dir.join(candidate);
+    let Ok(canon_root) = fs::canonicalize(theme_dir) else { return String::new(); };
+    let Ok(canon_file) = fs::canonicalize(&joined) else { return String::new(); };
+    if !canon_file.starts_with(&canon_root) {
+        return String::new();
+    }
+    file_to_data_url(&canon_file).unwrap_or_default()
 }
 
 fn default_extra_vars(id: &str) -> Option<Vec<(&'static str, &'static str)>> {
@@ -3683,10 +3689,14 @@ fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
     let background_image = project.get("background_image").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let background_image_data = if background_image.is_empty() {
         String::new()
-    } else if background_image.starts_with("data:") || background_image.starts_with("https://") || background_image.starts_with("http://") {
+    } else if background_image.starts_with("data:image/") {
         background_image.clone()
     } else {
-        file_to_data_url(Path::new(&background_image)).unwrap_or_default()
+        let allowed_dir = app_data_dir().join("backgrounds");
+        match (fs::canonicalize(&allowed_dir), fs::canonicalize(Path::new(&background_image))) {
+            (Ok(root), Ok(file)) if file.starts_with(&root) => file_to_data_url(&file).unwrap_or_default(),
+            _ => String::new(),
+        }
     };
     let background_dim = project.get("background_dim").and_then(|v| v.as_f64()).unwrap_or(0.90);
     let background_blur = project.get("background_blur").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -4038,8 +4048,10 @@ fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
                 // Of the PC, so for all projects.
                 "memory_timings" => st["memory_timings"] = json!(value.as_str().and_then(hw_meta::clean_timings).unwrap_or_default()),
                 "build_dir" | "game" | "source" | "ref" | "presentmon" | "zip_output"
-                | "code" | "only" | "freecam_runner" | "freecam_route" | "freecam_routes_dir"
-                | "background_image" => {
+                | "code" | "only" | "freecam_runner" | "freecam_route" | "freecam_routes_dir" => {
+                    if let Some(s) = value.as_str() {
+                        if s.trim().starts_with(r"\\") || s.trim().starts_with("//") { continue; }
+                    }
                     st["projects"][idx][key.as_str()] = value.clone();
                 }
                 _ => {}
@@ -7879,10 +7891,15 @@ fn export_results_png(path: Option<String>) -> Value {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some("results_screen.png") {
                 continue;
             }
-            if let Ok(mut entry) = archive.by_name(&name) {
+            if let Ok(entry) = archive.by_name(&name) {
+                const MAX_PNG_BYTES: u64 = 32 * 1024 * 1024;
                 let mut buf = Vec::new();
-                if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
-                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results").to_string();
+                if std::io::Read::read_to_end(&mut std::io::Read::take(entry, MAX_PNG_BYTES + 1), &mut buf).is_ok()
+                    && (buf.len() as u64) <= MAX_PNG_BYTES
+                {
+                    let raw_stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results");
+                    let stem: String = raw_stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+                    let stem = if stem.is_empty() || stem == "." || stem == ".." { "results".to_string() } else { stem };
                     found = Some((stem, buf));
                     break;
                 }

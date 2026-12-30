@@ -136,11 +136,17 @@ unsafe fn start_inner(params: *const StartParams) -> Result<(), u32> {
         let samples = unsafe { std::slice::from_raw_parts(samples_ptr, count) };
         let cc_ptr = unsafe { samples_ptr.add(count).cast::<ClockChangeParam>() };
         let cc = unsafe { std::slice::from_raw_parts(cc_ptr, cc_count) };
+        if cc.iter().any(|c| !c.t.is_finite() || c.t < 0.0 || c.hour > 23 || c.minute > 59) {
+            return Err(10);
+        }
         (Some(Path::new(samples.to_vec()).map_err(|_| 10u32)?), cc.to_vec())
     } else {
         (None, vec![])
     };
     let base = p.title_base as usize;
+    if base == 0 || !base.is_multiple_of(8) {
+        return Err(4);
+    }
     // SAFETY: the starter found the image at `base` from outside; its header
     // is checked before anything else of it is used.
     unsafe {

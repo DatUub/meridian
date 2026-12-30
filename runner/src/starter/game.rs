@@ -3,13 +3,16 @@
 //! remote threads that load the DLL and call it (CreateRemoteThread with
 //! LoadLibraryW, as Microsoft documents both).
 
-use std::ffi::c_void;
+use std::collections::BTreeMap;
+use std::ffi::{OsString, c_void};
+use std::fs::{File, OpenOptions};
 use std::mem::{size_of, transmute, zeroed};
 use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering::SeqCst;
@@ -17,7 +20,14 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GetLastError,
-    HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_OBJECT_0,
+    HANDLE, HANDLE_FLAG_INHERIT, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, SetHandleInformation,
+    WAIT_OBJECT_0,
+};
+use windows_sys::Win32::Security::{
+    CreateRestrictedToken, CreateWellKnownSid, GetLengthSid, GetTokenInformation, LUA_TOKEN,
+    SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+    TokenElevation, TokenIntegrityLevel, WinMediumLabelSid,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -32,10 +42,14 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess,
-    GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
-    PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
+    CreateRemoteThread, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetCurrentProcess, GetExitCodeProcess, GetExitCodeThread, GetProcessTimes,
+    InitializeProcThreadAttributeList, IsWow64Process, OpenProcess, OpenProcessToken,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_CREATE_THREAD, PROCESS_DUP_HANDLE,
+    PROCESS_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -161,9 +175,19 @@ impl Deref for Game {
 
 impl Game {
     /// Starts the build in the folder `out`, with its output going there too.
+    ///
+    /// When the runner itself is elevated, the build is spawned with a
+    /// restricted Medium-integrity LUA token so untrusted community builds
+    /// do not inherit administrator rights.
     pub fn start(target: &Target, out: &Path) -> Result<Game, String> {
         let file =
-            |name: &str| std::fs::File::create(out.join(name)).map_err(|e| format!("{name}: {e}"));
+            |name: &str| File::create(out.join(name)).map_err(|e| format!("{name}: {e}"));
+        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
+        let stdout = file(STDOUT)?;
+        let stderr = file(STDERR)?;
+        if is_process_elevated().unwrap_or(false) {
+            return spawn_de_elevated(target, out, stdout, stderr).map_err(failed);
+        }
         let mut c = std::process::Command::new(&target.exe);
         c.args(&target.args).current_dir(out);
         for (name, value) in &target.env {
@@ -173,11 +197,10 @@ impl Game {
             };
         }
         c.stdin(std::process::Stdio::null());
-        c.stdout(file(STDOUT)?).stderr(file(STDERR)?);
+        c.stdout(stdout).stderr(stderr);
         // Its own hidden console: a Ctrl+C for the runner is not one for it.
         // It runs only once it is in the job, so that no child is missed.
         c.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
         let mut child = c.spawn().map_err(|e| failed(e.to_string()))?;
         let started = Tree::of(&child).and_then(|tree| {
             let handle = child.as_handle().try_clone_to_owned().map_err(|e| e.to_string())?;
@@ -763,6 +786,294 @@ pub fn verify_dll_hash_against(dll: &Path, expected_hex: &str) -> Result<(), Str
     Ok(())
 }
 
+const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
+
+/// Returns whether the current process token is elevated.
+fn is_process_elevated() -> Result<bool, String> {
+    // SAFETY: valid process pseudo-handle; token handle is wrapped immediately in OwnedHandle.
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(last_error("reading process token"));
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let mut elevation: TOKEN_ELEVATION = zeroed();
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token.as_raw_handle(),
+            TokenElevation,
+            (&raw mut elevation).cast(),
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        if ok == 0 {
+            return Err(last_error("querying token elevation"));
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+}
+
+/// Builds a restricted primary token derived from the caller's token with
+/// `LUA_TOKEN` filtering and an explicit Medium mandatory integrity label.
+fn create_medium_lua_token() -> Result<OwnedHandle, String> {
+    // SAFETY: token handles are owned and closed on drop; SID buffer is max-sized and aligned.
+    unsafe {
+        let mut current: HANDLE = null_mut();
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+        if OpenProcessToken(GetCurrentProcess(), access, &mut current) == 0 {
+            return Err(last_error("opening process token"));
+        }
+        let current = OwnedHandle::from_raw_handle(current);
+        let mut restricted: HANDLE = null_mut();
+        if CreateRestrictedToken(
+            current.as_raw_handle(),
+            LUA_TOKEN,
+            0,
+            null(),
+            0,
+            null(),
+            0,
+            null(),
+            &mut restricted,
+        ) == 0
+        {
+            return Err(last_error("creating restricted token"));
+        }
+        let restricted = OwnedHandle::from_raw_handle(restricted);
+        let mut sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+        let mut sid_len = SECURITY_MAX_SID_SIZE;
+        if CreateWellKnownSid(WinMediumLabelSid, null_mut(), sid.as_mut_ptr().cast(), &mut sid_len) == 0 {
+            return Err(last_error("creating medium integrity SID"));
+        }
+        let tml = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid.as_mut_ptr().cast(),
+                Attributes: SE_GROUP_INTEGRITY,
+            },
+        };
+        let tml_size = size_of::<TOKEN_MANDATORY_LABEL>() as u32 + GetLengthSid(sid.as_mut_ptr().cast());
+        if SetTokenInformation(
+            restricted.as_raw_handle(),
+            TokenIntegrityLevel,
+            (&raw const tml).cast(),
+            tml_size,
+        ) == 0
+        {
+            return Err(last_error("lowering token integrity to medium"));
+        }
+        Ok(restricted)
+    }
+}
+
+/// Quotes one argument using Windows `CommandLineToArgvW` / MSVC CRT rules.
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                out.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn build_command_line(exe: &Path, args: &[String]) -> Vec<u16> {
+    let mut line = quote_windows_arg(&exe.to_string_lossy());
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quote_windows_arg(arg));
+    }
+    line.encode_utf16().chain([0]).collect()
+}
+
+/// Merges `base` and `overrides` case-insensitively into a sorted UTF-16
+/// `CreateProcessAsUserW` Unicode environment block (`KEY=VAL\0...\0\0`).
+fn build_environment_block(
+    base: impl IntoIterator<Item = (OsString, OsString)>,
+    overrides: &[(String, Option<String>)],
+) -> Vec<u16> {
+    let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+    for (k, v) in base {
+        let key = k.to_string_lossy().to_ascii_uppercase();
+        vars.insert(key, (k, v));
+    }
+    for (name, value) in overrides {
+        let key = name.to_ascii_uppercase();
+        match value {
+            Some(v) => {
+                vars.insert(key, (OsString::from(name), OsString::from(v)));
+            }
+            None => {
+                vars.remove(&key);
+            }
+        }
+    }
+    let mut block = Vec::new();
+    for (k, v) in vars.into_values() {
+        block.extend(k.encode_wide());
+        block.push(b'=' as u16);
+        block.extend(v.encode_wide());
+        block.push(0);
+    }
+    if block.is_empty() {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+/// Restores `HANDLE_FLAG_INHERIT` to non-inheritable when dropped.
+struct InheritGuard(HANDLE);
+
+impl Drop for InheritGuard {
+    fn drop(&mut self) {
+        // SAFETY: caller ensures `self.0` outlives this guard.
+        unsafe {
+            SetHandleInformation(self.0, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+/// Deletes an initialized `LPPROC_THREAD_ATTRIBUTE_LIST` when dropped.
+struct AttrListGuard(*mut c_void);
+
+impl Drop for AttrListGuard {
+    fn drop(&mut self) {
+        // SAFETY: list was initialized with `InitializeProcThreadAttributeList`.
+        unsafe {
+            DeleteProcThreadAttributeList(self.0.cast());
+        }
+    }
+}
+
+/// Spawns `target` under a restricted Medium-integrity LUA token with only
+/// stdin/stdout/stderr handles inherited, suspended inside a kill-on-close job.
+fn spawn_de_elevated(
+    target: &Target,
+    out: &Path,
+    stdout: File,
+    stderr: File,
+) -> Result<Game, String> {
+    let stdin = OpenOptions::new().read(true).open("NUL").map_err(|e| format!("NUL: {e}"))?;
+    let restricted = create_medium_lua_token()?;
+    let exe_w = wide(target.exe.as_os_str());
+    let mut cmd_w = build_command_line(&target.exe, &target.args);
+    let env_w = build_environment_block(std::env::vars_os(), &target.env);
+    let out_w = wide(out.as_os_str());
+
+    let mut handles: [HANDLE; 3] = [
+        stdin.as_raw_handle(),
+        stdout.as_raw_handle(),
+        stderr.as_raw_handle(),
+    ];
+    let _inherit_guards: Vec<InheritGuard> = handles
+        .iter()
+        .map(|&h| {
+            // SAFETY: handles are owned by `stdin`/`stdout`/`stderr`, which outlive these guards.
+            if unsafe { SetHandleInformation(h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+                return Err(last_error("marking stdio handle inheritable"));
+            }
+            Ok(InheritGuard(h))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // SAFETY: attribute list buffer is properly allocated, sized, and destroyed on drop.
+    unsafe {
+        let mut attr_size = 0usize;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut attr_size);
+        if attr_size == 0 {
+            return Err(last_error("sizing process attribute list"));
+        }
+        let mut attr_buf = vec![0u64; attr_size.div_ceil(size_of::<u64>())];
+        let attr_list = attr_buf.as_mut_ptr().cast();
+        if InitializeProcThreadAttributeList(attr_list, 1, 0, &mut attr_size) == 0 {
+            return Err(last_error("initializing process attribute list"));
+        }
+        let _attr_guard = AttrListGuard(attr_list);
+        if UpdateProcThreadAttribute(
+            attr_list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_mut_ptr().cast(),
+            size_of_val(&handles),
+            null_mut(),
+            null(),
+        ) == 0
+        {
+            return Err(last_error("restricting inherited handles"));
+        }
+
+        let mut si: STARTUPINFOEXW = zeroed();
+        si.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = handles[0];
+        si.StartupInfo.hStdOutput = handles[1];
+        si.StartupInfo.hStdError = handles[2];
+        si.lpAttributeList = attr_list;
+
+        let mut pi: PROCESS_INFORMATION = zeroed();
+        let flags = CREATE_NO_WINDOW
+            | CREATE_SUSPENDED
+            | CREATE_UNICODE_ENVIRONMENT
+            | EXTENDED_STARTUPINFO_PRESENT;
+        let ok = CreateProcessAsUserW(
+            restricted.as_raw_handle(),
+            exe_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            1,
+            flags,
+            env_w.as_ptr().cast(),
+            out_w.as_ptr(),
+            (&raw const si).cast(),
+            &mut pi,
+        );
+        if ok == 0 {
+            return Err(last_error("starting de-elevated build"));
+        }
+        let proc_handle = OwnedHandle::from_raw_handle(pi.hProcess);
+        let thread_handle = OwnedHandle::from_raw_handle(pi.hThread);
+        match Tree::of_process(proc_handle.as_raw_handle(), pi.dwProcessId, Some(thread_handle.as_raw_handle())) {
+            Ok(tree) => {
+                drop(thread_handle);
+                Ok(Game {
+                    tree,
+                    members: vec![Member::new(proc_handle, pi.dwProcessId)],
+                    looked: 0,
+                    game: None,
+                })
+            }
+            Err(e) => {
+                TerminateProcess(proc_handle.as_raw_handle(), 1);
+                Err(e)
+            }
+        }
+    }
+}
+
 /// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`, parsed directly from the
 /// PE32+ export table on disk without loading or executing the DLL in this process.
 pub fn exports_all(dll: &Path) -> Result<[u64; 4], String> {
@@ -1008,5 +1319,105 @@ mod tests {
         let e = failed.unwrap_err();
         assert!(e.starts_with("a test: writing into the game: Windows error "), "{e}");
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn command_line_quotes_spaces_quotes_and_trailing_backslashes() {
+        let line = build_command_line(
+            Path::new(r"C:\My Builds\game.exe"),
+            &[
+                "simple".into(),
+                "".into(),
+                "two words".into(),
+                r#"a "quoted" arg"#.into(),
+                r"C:\dir with space\".into(),
+            ],
+        );
+        let decoded = String::from_utf16_lossy(&line[..line.len() - 1]);
+        assert_eq!(
+            decoded,
+            r#""C:\My Builds\game.exe" simple "" "two words" "a \"quoted\" arg" "C:\dir with space\\""#
+        );
+    }
+
+    #[test]
+    fn environment_block_overrides_and_removes_case_insensitively() {
+        let block = build_environment_block(
+            [
+                (OsString::from("Path"), OsString::from(r"C:\Windows")),
+                (OsString::from("REMOVE_ME"), OsString::from("1")),
+                (OsString::from("KEEP"), OsString::from("yes")),
+            ],
+            &[
+                ("path".into(), Some(r"C:\Custom".into())),
+                ("remove_me".into(), None),
+                ("ADDED".into(), Some("val".into())),
+            ],
+        );
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        let text = String::from_utf16_lossy(&block[..block.len() - 2]);
+        let entries: Vec<&str> = text.split('\0').collect();
+        assert_eq!(entries, ["ADDED=val", "KEEP=yes", r"path=C:\Custom"]);
+    }
+
+    #[test]
+    fn medium_lua_token_drops_admin_membership_and_elevation() {
+        use windows_sys::Win32::Security::{
+            CheckTokenMembership, GetSidSubAuthority, GetSidSubAuthorityCount,
+            WinBuiltinAdministratorsSid,
+        };
+        let token = create_medium_lua_token().expect("create medium LUA token");
+        // SAFETY: `token` is a valid owned primary token handle.
+        unsafe {
+            let mut elevation: TOKEN_ELEVATION = zeroed();
+            let mut returned = 0u32;
+            assert_ne!(
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenElevation,
+                    (&raw mut elevation).cast(),
+                    size_of::<TOKEN_ELEVATION>() as u32,
+                    &mut returned,
+                ),
+                0
+            );
+            assert_eq!(elevation.TokenIsElevated, 0);
+
+            let mut admin_sid = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+            let mut admin_sid_len = SECURITY_MAX_SID_SIZE;
+            assert_ne!(
+                CreateWellKnownSid(
+                    WinBuiltinAdministratorsSid,
+                    null_mut(),
+                    admin_sid.as_mut_ptr().cast(),
+                    &mut admin_sid_len,
+                ),
+                0
+            );
+            let mut is_admin = 1i32;
+            assert_ne!(
+                CheckTokenMembership(token.as_raw_handle(), admin_sid.as_mut_ptr().cast(), &mut is_admin),
+                0
+            );
+            assert_eq!(is_admin, 0);
+
+            let mut il_buf = [0u64; 16];
+            let mut il_len = 0u32;
+            assert_ne!(
+                GetTokenInformation(
+                    token.as_raw_handle(),
+                    TokenIntegrityLevel,
+                    il_buf.as_mut_ptr().cast(),
+                    size_of_val(&il_buf) as u32,
+                    &mut il_len,
+                ),
+                0
+            );
+            let tml = &*(il_buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>());
+            let count = *GetSidSubAuthorityCount(tml.Label.Sid);
+            assert!(count >= 1);
+            let rid = *GetSidSubAuthority(tml.Label.Sid, u32::from(count - 1));
+            assert_eq!(rid, 0x2000);
+        }
     }
 }

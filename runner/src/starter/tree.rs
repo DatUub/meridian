@@ -33,6 +33,13 @@ impl Tree {
     /// Takes in `child`, which was started suspended, and lets it run. From
     /// here on the whole tree ends with the runner, see [`Tree::ends_with_us`].
     pub fn of(child: &Child) -> Result<Tree, String> {
+        Self::of_process(child.as_raw_handle(), child.id(), None)
+    }
+
+    /// Takes in an already-spawned suspended `process`, puts it in a new
+    /// kill-on-close job object, and resumes it (directly via `thread` when
+    /// known, or by scanning the process's threads otherwise).
+    pub fn of_process(process: HANDLE, pid: u32, thread: Option<HANDLE>) -> Result<Tree, String> {
         // SAFETY: a new job without a name, and its handle is not inherited.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
@@ -42,10 +49,18 @@ impl Tree {
         let tree = Tree { job: unsafe { OwnedHandle::from_raw_handle(job) } };
         tree.ends_with_us(true)?;
         // SAFETY: both handles are valid.
-        if unsafe { AssignProcessToJobObject(tree.handle(), child.as_raw_handle()) } == 0 {
+        if unsafe { AssignProcessToJobObject(tree.handle(), process) } == 0 {
             return Err(last_error("putting the build into the job"));
         }
-        resume(child.id())?;
+        match thread {
+            Some(handle) => {
+                // SAFETY: caller owns `handle` for the duration of this call.
+                if unsafe { ResumeThread(handle) } == u32::MAX {
+                    return Err(last_error("resuming the build"));
+                }
+            }
+            None => resume(pid)?,
+        }
         Ok(tree)
     }
 

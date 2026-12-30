@@ -115,8 +115,12 @@ function Clear-OrphanBenchEtwSessions {
 # Dot-sourced (InvocationName '.') only defines the helpers above and does not start a bench; run it to bench.
 if ($MyInvocation.InvocationName -ne '.') {
 
+$isAdmin = (Get-BenchPrivilege).Admin
+if ($isAdmin) { $env:PSModulePath = Join-Path $PSHOME 'Modules' }
 . "$dir\config.ps1"
 . "$dir\scripts\lower_rights.ps1"
+# Until this process ends: a build that runs meanwhile must not change what is started here with administrator rights.
+if ($isAdmin) { Use-WindowsModules; $global:BenchHeldKit = & $HoldKit $dir }
 if ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }
 if ($env:BENCH_BUILD_DIR) { $BuildsDir = $env:BENCH_BUILD_DIR }
 "$(Get-Date -Format HH:mm:ss) bench starts"
@@ -198,10 +202,13 @@ if (-not $priv.Ok) {
         $value = Get-Variable -Name $name -ValueOnly
         if ($value) { $argv += "-$name"; $argv += [string]$value }
     }
-    $payload = @{ exe=$psExe; script=$PSCommandPath; log=$elevLog; done=$donePath; env=$forward; argv=$argv } | ConvertTo-Json -Compress
+    $kitNow = & $HoldKit $dir
+    $payload = @{ kit=$kitNow.Digest; root=$dir; exe=$psExe; script=$PSCommandPath; log=$elevLog; done=$donePath; env=$forward; argv=$argv } | ConvertTo-Json -Compress
     $data = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $wrapper = @"
 `$ErrorActionPreference = 'Stop'
+`$env:PSModulePath = Join-Path `$PSHOME 'Modules'
+`$HoldKit = {$HoldKit}
 `$ProgressPreference = 'SilentlyContinue'
 `$d = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json
 foreach (`$name in @([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -like 'BENCH_*' })) { [Environment]::SetEnvironmentVariable(`$name, `$null) }
@@ -216,6 +223,8 @@ foreach (`$targetPath in @(`$d.log, `$d.done)) {
 `$argv = @(`$d.argv)
 `$rc = 1
 try {
+    `$held = & `$HoldKit `$d.root
+    if (`$held.Digest -ne `$d.kit) { throw 'STOP: the files of the kit changed while Windows asked for administrator rights, so nothing was started.' }
     & `$d.exe -NoProfile -ExecutionPolicy Bypass -File `$d.script @argv *>> `$d.log
     `$rc = `$LASTEXITCODE
     if (`$null -eq `$rc) { `$rc = 0 }
@@ -325,6 +334,25 @@ catch {
     exit 1
 }
 "$(Get-Date -Format HH:mm:ss) PresentMon OK: $pmPath ($($pmv.Reason))"
+if ($isAdmin) {
+    # The tools that run with administrator rights, as copies that no build can change or put a DLL beside.
+    $global:BenchToolsFolder = New-ProtectedFolder
+    $global:BenchPresentMonCopy = Join-Path $global:BenchToolsFolder 'PresentMon.exe'
+    Copy-Item -LiteralPath $pmPath -Destination $global:BenchPresentMonCopy
+    $null = Assert-PresentMon -Path $global:BenchPresentMonCopy
+    $global:BenchNvidiaInspector = ''
+    $npi = foreach ($tools in (Join-Path $dir 'tools'), (Join-Path $dir '..\..\tools')) {
+        if (Test-Path -LiteralPath $tools -PathType Container) { Get-ChildItem -LiteralPath $tools -Recurse -Depth 2 -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue }
+    }
+    $npi = @($npi)[0]
+    if ($npi) {
+        $npiFolder = Join-Path $global:BenchToolsFolder 'inspector'
+        $null = New-Item -ItemType Directory -Path $npiFolder
+        Get-ChildItem -LiteralPath $npi.DirectoryName -File | Where-Object { $_.Name -eq $npi.Name -or $_.Name -eq "$($npi.Name).config" -or $_.Extension -eq '.xml' } |
+            Copy-Item -Destination $npiFolder
+        $global:BenchNvidiaInspector = Join-Path $npiFolder $npi.Name
+    }
+}
 
 # Gate 3: switches.json. Parse and validate the fair set before pass 1; abort on any drift.
 $swPath = if ($SwitchesPath) { $SwitchesPath } else { Join-Path $dir 'fair\switches.json' }
@@ -495,6 +523,7 @@ try {
 } finally {
     Restore-Switches
     Clear-OrphanBenchEtwSessions | Out-Null
+    if ($global:BenchToolsFolder) { Remove-Item -LiteralPath $global:BenchToolsFolder -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path "$dir\memguard.alive") { New-Item -ItemType File -Force "$dir\memguard.quit" | Out-Null }   # the memory watchdog ends
 }
 # The bench came to its end. scripts\run.ps1 reads this number: without it, it would be the exit code of the last

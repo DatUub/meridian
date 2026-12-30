@@ -8,9 +8,9 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_void};
 use std::mem::{size_of, zeroed};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
@@ -23,11 +23,13 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, CreateRestrictedToken, GetSecurityDescriptorDacl, GetTokenInformation, LUA_TOKEN, PSID,
-    SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
+    SECURITY_ATTRIBUTES, SID_AND_ATTRIBUTES, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ASSIGN_PRIMARY,
     TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_MANDATORY_LABEL, TOKEN_OWNER,
     TOKEN_QUERY, TOKEN_USER, TokenDefaultDacl, TokenElevation, TokenIntegrityLevel, TokenOwner,
     TokenUser,
 };
+use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
     GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
@@ -159,6 +161,97 @@ fn reduced_token() -> Result<OwnedHandle, String> {
         set(TokenIntegrityLevel, (&raw const label).cast(), size)?;
         Ok(token)
     }
+}
+
+/// A copy of a tool that runs with administrator rights, in a folder that only administrators can change. The build runs
+/// as the same user as we do and may write where the tool lies: it could replace the tool after the check, or
+/// put a DLL beside it. Both are gone when this is dropped.
+pub struct ProtectedCopy {
+    folder: PathBuf,
+    pub file: PathBuf,
+}
+
+impl ProtectedCopy {
+    /// Copies `file` if it has this SHA-256.
+    pub fn new(file: &Path, sha256: &str) -> Result<ProtectedCopy, String> {
+        use sha2::Digest as _;
+        let said = |e: std::io::Error| format!("{}: {e}", file.display());
+        let bytes = std::fs::read(file).map_err(said)?;
+        let is: String =
+            sha2::Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect();
+        if is != sha256 {
+            return Err(format!("{} was changed after its check", file.display()));
+        }
+        let folder = protected_folder(&windows_temp()?, "O:BA")?;
+        let copy = folder.join(file.file_name().unwrap_or_default());
+        let copy = ProtectedCopy { folder, file: copy };
+        std::fs::write(&copy.file, &bytes)
+            .map_err(|e| format!("{}: {e}", copy.file.display()))?;
+        Ok(copy)
+    }
+}
+
+impl Drop for ProtectedCopy {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.file);
+        let _ = std::fs::remove_dir(&self.folder);
+    }
+}
+
+/// `Temp` of Windows itself. Nobody can move or delete there what is another account's.
+fn windows_temp() -> Result<PathBuf, String> {
+    let mut path = [0u16; 260];
+    // SAFETY: writes at most as many characters as are given.
+    let length = unsafe { GetSystemWindowsDirectoryW(path.as_mut_ptr(), path.len() as u32) };
+    if length == 0 || length as usize >= path.len() {
+        return Err(last_error("finding the folder of Windows"));
+    }
+    Ok(PathBuf::from(OsString::from_wide(&path[..length as usize])).join("Temp"))
+}
+
+/// Makes a new folder in `base` that only administrators can change. `OW` takes from its owner the right to change
+/// the access. The tests give no `owner`: without administrator rights nobody can name one.
+fn protected_folder(base: &Path, owner: &str) -> Result<PathBuf, String> {
+    let access = wide(&format!(
+        "{owner}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;OW)(A;OICI;0x1200a9;;;BU)"
+    ));
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos());
+    let folder = base.join(format!("MeridianRunner-{}-{now}", std::process::id()));
+    let path: Vec<u16> = folder.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: all structures live until the call is over. It fails if the folder is there already.
+    unsafe {
+        let mut described = null_mut();
+        let made = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            access.as_ptr(),
+            SDDL_REVISION_1,
+            &mut described,
+            null_mut(),
+        );
+        if made == 0 {
+            return Err(last_error("making a protected folder"));
+        }
+        let _described = Local(described);
+        let security = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: described,
+            bInheritHandle: 0,
+        };
+        if CreateDirectoryW(path.as_ptr(), &security) == 0 {
+            return Err(last_error("making a protected folder"));
+        }
+    }
+    Ok(folder)
+}
+
+/// Opens a file so that nobody can change, move or replace it as long as the answer lives.
+pub fn hold(file: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(file)
+        .map_err(|e| format!("{}: {e}", file.display()))
 }
 
 /// One argument as `CommandLineToArgvW` reads it back.
@@ -311,6 +404,44 @@ mod tests {
         let said = String::from_utf8_lossy(&std::fs::read(&out).unwrap()).into_owned();
         std::fs::remove_file(&out).unwrap();
         said
+    }
+
+    #[test]
+    fn nobody_without_administrator_rights_changes_a_protected_folder() {
+        let writes = |folder: &Path| {
+            let script = format!("echo x>\"{}\"", folder.join("new.dll").display());
+            run("cmd.exe", &["/d", "/c", &script], &[]);
+            folder.join("new.dll").exists()
+        };
+        let own = std::env::temp_dir().join(format!("runner-open-{}", std::process::id()));
+        std::fs::create_dir_all(&own).unwrap();
+        assert!(!own.join("new.dll").exists());
+        std::fs::write(own.join("tool.exe"), "tool").unwrap();
+        let admin = has_admin().unwrap();
+        let folder = protected_folder(&own, if admin { "O:BA" } else { "" }).unwrap();
+        assert!(!writes(&folder));
+        if !admin {
+            assert!(std::fs::write(folder.join("new.dll"), "x").is_err());
+        }
+        std::fs::remove_dir(&folder).unwrap();
+        let file = own.join("tool.exe");
+        let sha = super::super::capture::sha256(&file).unwrap();
+        assert!(ProtectedCopy::new(&file, "00").is_err());
+        if admin {
+            let copy = ProtectedCopy::new(&file, &sha).unwrap();
+            assert_eq!(std::fs::read(&copy.file).unwrap(), b"tool");
+            assert!(!writes(&copy.folder));
+            let folder = copy.folder.clone();
+            drop(copy);
+            assert!(!folder.exists());
+        }
+        let held = hold(&file).unwrap();
+        assert!(std::fs::write(&file, "other").is_err());
+        assert!(std::fs::rename(&file, own.join("moved.exe")).is_err());
+        assert!(std::fs::rename(&own, own.with_extension("moved")).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"tool");
+        drop(held);
+        std::fs::remove_dir_all(&own).unwrap();
     }
 
     /// Also when the tests run without administrator rights. With them, as on

@@ -195,13 +195,13 @@ pub fn main() -> i32 {
                 task: match &ready.what {
                     What::Fly { route, presentmon, mangohud } => Task::Fly {
                         route,
-                        presentmon,
+                        presentmon: ready.tool.as_ref().map_or(presentmon, |copy| &copy.file),
                         mangohud: mangohud.as_deref(),
                         session: capture::SESSION,
                     },
                     What::Track { track, presentmon, mangohud } => Task::Track {
                         track,
-                        presentmon,
+                        presentmon: ready.tool.as_ref().map_or(presentmon, |copy| &copy.file),
                         mangohud: mangohud.as_deref(),
                         session: capture::SESSION,
                     },
@@ -252,6 +252,11 @@ struct Ready {
     target: Target,
     what: What,
     dll: PathBuf,
+    /// PresentMon, where the build cannot change it. Only with administrator rights: without them it has no more
+    /// rights than the build.
+    tool: Option<rights::ProtectedCopy>,
+    /// Our own files, for the same reason: a recording starts this program once more.
+    _held: Vec<std::fs::File>,
 }
 
 enum What {
@@ -310,6 +315,9 @@ fn prepare(o: &Options, report: &mut Report, note: &dyn Fn(&str)) -> Result<Read
     if !busy.is_empty() {
         return Err(format!("another game, benchmark or build is running: {}", busy.join(", ")));
     }
+    let admin = rights::has_admin()?;
+    let held = if admin { vec![rights::hold(&own)?, rights::hold(&dll)?] } else { vec![] };
+    let mut tool = None;
     let (presentmon, mangohud) = match &what {
         What::Fly { presentmon, mangohud, .. } | What::Track { presentmon, mangohud, .. } => {
             if mangohud.is_some() { (None, mangohud.as_ref()) } else { (Some(presentmon), None) }
@@ -333,6 +341,9 @@ fn prepare(o: &Options, report: &mut Report, note: &dyn Fn(&str)) -> Result<Read
         (report.capture.tool, report.capture.sha256) = (Some(capture::TOOL.into()), Some(sha));
         if !capture::may_capture() {
             return Err(capture::NO_RIGHT.into());
+        }
+        if admin {
+            tool = Some(rights::ProtectedCopy::new(presentmon, capture::SHA256)?);
         }
     }
     report.build.sha256 = Some(capture::sha256(&o.build)?);
@@ -378,7 +389,7 @@ fn prepare(o: &Options, report: &mut Report, note: &dyn Fn(&str)) -> Result<Read
     }
     let lines = matches!(what, What::Record { .. }).then_some(&LINES);
     std::thread::spawn(move || obey(std::io::stdin().lock(), &STOP, lines));
-    Ok(Ready { target, what, dll })
+    Ok(Ready { target, what, dll, tool, _held: held })
 }
 
 fn quoted(s: &str) -> String {

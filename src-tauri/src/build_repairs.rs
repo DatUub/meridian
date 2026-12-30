@@ -309,7 +309,7 @@ fn runtime_sdk(folder: &Path) -> Option<u32> {
 fn find_runtime(base: &Path, sdk: u32) -> Result<PathBuf, String> {
     let runtimes = base.join("runtimes");
     let own = runtimes.join(format!("D3D12-{sdk}-x64"));
-    if let Some(ready) = [runtimes.join("D3D12"), own.clone()].into_iter().find(|dir| runtime_sdk(dir) == Some(sdk)) {
+    if let Some(ready) = [runtimes.join("D3D12"), own.clone()].into_iter().find(|dir| runtime_sdk(dir) == Some(sdk) && from_microsoft(dir)) {
         return Ok(ready);
     }
     let scratch = ScratchFolder::new("directx")?;
@@ -319,17 +319,37 @@ fn find_runtime(base: &Path, sdk: u32) -> Result<PathBuf, String> {
     let package = scratch.0.join("package.zip");
     download(&format!("{RUNTIME_PACKAGE}/{version}/microsoft.direct3d.d3d12.{version}.nupkg"), &package, MOST_DOWNLOAD)?;
     // The package has the same files for three processors.
-    unpack(&package, &own, |name| {
+    let fresh = scratch.0.join("runtime");
+    unpack(&package, &fresh, |name| {
         let mut parts = name.iter().rev().filter_map(|part| part.to_str());
         let (file, folder) = (parts.next()?, parts.next()?);
         let wanted = RUNTIME_FILES.into_iter().find(|wanted| wanted.eq_ignore_ascii_case(file))?;
         folder.eq_ignore_ascii_case("x64").then(|| PathBuf::from(wanted))
     })?;
-    if runtime_sdk(&own) == Some(sdk) {
-        Ok(own)
-    } else {
-        Err(format!("NuGet's DirectX 12 Agility SDK {version} has no 64-bit runtime {sdk}."))
+    if runtime_sdk(&fresh) != Some(sdk) {
+        return Err(format!("NuGet's DirectX 12 Agility SDK {version} has no 64-bit runtime {sdk}."));
     }
+    if !from_microsoft(&fresh) {
+        return Err(format!("NuGet's DirectX 12 Agility SDK {version} is not signed by Microsoft, so it was not used."));
+    }
+    copy_files(&fresh, &own)?;
+    Ok(own)
+}
+
+/// Whether the runtime files in `folder` have a valid signature of Microsoft. Setup knows the SHA-256 of the one
+/// version it uses; the others are only known by this. Other systems than Windows cannot check it.
+fn from_microsoft(folder: &Path) -> bool {
+    if !cfg!(windows) { return true; }
+    let files: Vec<PathBuf> = RUNTIME_FILES.iter().map(|name| folder.join(name)).filter(|file| file.is_file()).collect();
+    !files.is_empty() && files.iter().all(|file| {
+        no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:MERIDIAN_SIGNED_FILE; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }; exit 1"])
+            .env("MERIDIAN_SIGNED_FILE", file)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|done| done.status.success())
+    })
 }
 
 /// The newest `1.<sdk>.x` package. Previews count only when there is no finished one.
@@ -409,6 +429,21 @@ mod tests {
         assert_eq!(newest_package(all.into_iter(), 616), Some("1.616.10"));
         assert_eq!(newest_package(all.into_iter(), 717), Some("1.717.1-preview"));
         assert_eq!(newest_package(all.into_iter(), 700), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_without_the_signature_of_microsoft_is_refused() {
+        let dir = ScratchFolder::new("signed").unwrap();
+        assert!(!from_microsoft(&dir.0), "nothing there");
+        fs::write(dir.0.join(RUNTIME_FILES[0]), "MZ").unwrap();
+        assert!(!from_microsoft(&dir.0));
+        // The kit's PresentMon has a signature too, but of another company.
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/tools/PresentMon.exe");
+        fs::copy(kit, dir.0.join(RUNTIME_FILES[0])).unwrap();
+        assert!(!from_microsoft(&dir.0));
+        // `MERIDIAN_TEST_D3D12` names a folder with the real files, which are not part of this repository.
+        if let Some(real) = std::env::var_os("MERIDIAN_TEST_D3D12") { assert!(from_microsoft(Path::new(&real))); }
     }
 
     #[test]

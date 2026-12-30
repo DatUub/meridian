@@ -32,6 +32,12 @@ function Invoke-HiddenProcess {
         [int]$TimeoutMs = 0
     )
     if ([string]::IsNullOrWhiteSpace($FilePath)) { return $null }
+    # Windows looks for a bare name in the current folder before its own folders, and that can be the kit's.
+    if (-not [IO.Path]::IsPathRooted($FilePath)) {
+        $known = @(Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue)[0]
+        if (-not $known) { return $null }
+        $FilePath = $known.Path
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-HiddenProcessArgument ([string]$_) }) -join ' '

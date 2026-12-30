@@ -3,8 +3,49 @@
 # The build gets a copy of this program's own token in which the Administrators group only counts for refusals,
 # with the privileges and the integrity level of a normal program: the same account, in the same session. All that
 # it starts itself has the same rights. The flight runner does the same (runner/src/starter/rights.rs).
+# This file comes after config.ps1 everywhere: the copy of PresentMon that Start-Bench.ps1 made goes before the kit's.
+if ($global:BenchPresentMonCopy) { $BenchPresentMon = $global:BenchPresentMonCopy }
 function Test-HasAdmin {
     ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+# Windows PowerShell by its full path: a program of this user can say for a bare name what gets started.
+function Get-WindowsPowerShell { Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\powershell.exe' }
+# Commands come from the modules of Windows only, not from the user's own folder, which is the first one otherwise.
+function Use-WindowsModules {
+    $env:PSModulePath = (@("$PSHOME\Modules", (Join-Path ([Environment]::SystemDirectory) 'WindowsPowerShell\v1.0\Modules')) | Select-Object -Unique) -join ';'
+}
+# Opens the scripts and tools of the kit so that nobody can change, move or replace them until this process ends, and
+# tells the SHA-256 of all of them. A build runs as the same user and may write into the kit, and what is started
+# from there after it can have administrator rights. Its text is also in the wrapper of Start-Bench.ps1.
+$HoldKit = {
+    param([string]$Root)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $files = @(); $lines = ''
+    foreach ($part in '.', 'scripts', 'fair', 'tools') {
+        $folder = [IO.Path]::Combine($Root, $part)
+        if (-not [IO.Directory]::Exists($folder)) { continue }
+        $names = @([IO.Directory]::GetFiles($folder) | Where-Object { [IO.Path]::GetExtension($_) -in '.ps1', '.exe' })
+        [Array]::Sort($names, [StringComparer]::OrdinalIgnoreCase)
+        foreach ($name in $names) {
+            $file = $null
+            for ($try = 0; -not $file; $try++) {
+                try { $file = [IO.File]::Open($name, 'Open', 'Read', 'Read') } catch { if ($try -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+            }
+            $files += $file
+            $lines += "$part|$([IO.Path]::GetFileName($name))|$([BitConverter]::ToString($sha.ComputeHash($file)))`n"
+        }
+    }
+    [pscustomobject]@{ Files = $files; Digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($lines))) }
+}
+# A new folder that only administrators can change. Its owner is not the user either, and OW takes from an owner the
+# right to change the access. $Owner and $Base are for the tests, which have no administrator rights.
+function New-ProtectedFolder([string]$Owner = 'O:BA', [string]$Base = '') {
+    if (-not $Base) { $Base = Join-Path ([Environment]::GetFolderPath('Windows')) 'Temp' }
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetSecurityDescriptorSddlForm("$($Owner)D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;OW)(A;OICI;0x1200a9;;;BU)")
+    $folder = New-Object IO.DirectoryInfo (Join-Path $Base "MeridianBench-$([guid]::NewGuid().ToString('N'))")
+    if ($PSVersionTable.PSVersion.Major -ge 6) { [IO.FileSystemAclExtensions]::Create($folder, $acl) } else { $folder.Create($acl) }
+    $folder.FullName
 }
 if (-not ('BenchRights' -as [type])) {
 Add-Type -TypeDefinition @'

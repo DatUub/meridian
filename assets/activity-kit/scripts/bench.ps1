@@ -163,6 +163,12 @@ function Find-Num($node, [string[]]$names) {
     $null
 }
 function Invoke-CaptureWithTimeout([string]$FilePath, [string[]]$Arguments, [int]$TimeoutMs = 2000) {
+    # Windows looks for a bare name in the current folder before its own folders, and that can be the kit's.
+    if (-not [IO.Path]::IsPathRooted($FilePath)) {
+        $known = @(Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue)[0]
+        if (-not $known) { return $null }
+        $FilePath = $known.Path
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-HiddenProcessArgument ([string]$_) }) -join ' '
@@ -335,7 +341,7 @@ $extra = @(foreach ($e in $ExtraEnv) {
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }
 # Without administrator rights, also when the bench has them for PresentMon.
-$launcher = Start-BuildProcess 'powershell.exe' ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $Play + '"') "$Out\$Tag.stdout.log" "$Out\$Tag.stderr.log"
+$launcher = Start-BuildProcess (Get-WindowsPowerShell) ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "' + $Play + '"') "$Out\$Tag.stdout.log" "$Out\$Tag.stderr.log"
 Remove-Item "Env:$DataEnv"
 foreach ($k in $extra) { Remove-Item "Env:$k" -ErrorAction SilentlyContinue }
 $pm = $null; $framesCsv = "$Out\$Tag.frames.csv"; Remove-Item $framesCsv -ErrorAction SilentlyContinue
@@ -378,7 +384,7 @@ function Set-WatchedGame($g) {
     Set-Content (Join-Path $Kit 'memguard.pid') "$($g.Id) $($g.ProcessName)" -Encoding ascii
     if (-not $env:BENCH_RUN_CODE) { return }
     Stop-CodeOverlay
-    $script:ov = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $g.Id -WindowStyle Hidden -PassThru
+    $script:ov = Start-Process (Get-WindowsPowerShell) -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $g.Id -WindowStyle Hidden -PassThru
 }
 Set-WatchedGame $p
 $rows = New-Object Collections.Generic.List[string]; $rows.Add('t,fps,draws')

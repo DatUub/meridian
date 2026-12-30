@@ -232,9 +232,14 @@ fn answer_to(reply_file: Option<&Path>, result: Result<Value, Refusal>) -> i32 {
     let (exit, value) = match result { Ok(value) => (0, value), Err(Refusal(exit, value)) => (exit, value) };
     let line = value.to_string();
     if let Some(path) = reply_file {
-        let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, format!("{exit}\n{line}\n")).is_ok() {
-            let _ = fs::rename(&tmp, path);
+        // This has administrator rights and the folder is the user's: a link there must not choose what is written.
+        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), next_id()));
+        let in_link = path.parent().is_some_and(safe_names::is_link);
+        let file = if in_link { None } else { fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ok() };
+        if let Some(mut file) = file {
+            let written = file.write_all(format!("{exit}\n{line}\n").as_bytes());
+            drop(file);
+            if written.and_then(|()| fs::rename(&tmp, path)).is_err() { let _ = fs::remove_file(&tmp); }
         }
     }
     let mut out = std::io::stdout().lock();
@@ -900,6 +905,13 @@ mod tests {
         assert_eq!(lines.next(), Some("0"));
         let parsed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
+        // A file with the name that was fixed before is not touched.
+        let other = dir.0.join("out.tmp");
+        fs::write(&other, "mine").unwrap();
+        answer_to(Some(&reply), Ok(started("r2", "slug", "Name", "both")));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+        assert!(fs::read_to_string(&reply).unwrap().contains("r2"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "no temporary file is left");
     }
 
     /// From a shell without administrator rights an elevated copy does the kit run. The command that was typed

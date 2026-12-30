@@ -89,7 +89,7 @@ function Pre {
     if ($Preload -and -not $script:oom) {
         Start-MemGuard; Remove-Item $oomFile -ErrorAction SilentlyContinue
         "$(Get-Date -Format HH:mm:ss) preload"
-        $preRes = Invoke-BuildProcess -FilePath 'powershell.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
+        $preRes = Invoke-BuildProcess -FilePath (Get-WindowsPowerShell) -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
         if ($preRes) {
             @(($preRes.StdOut -split "`r?`n"); ($preRes.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Output $_ }
         }
@@ -141,6 +141,8 @@ function Test-NvidiaGpuPresent {
     return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
 }
 function Find-NvidiaProfileInspector {
+    # With administrator rights only the copy that Start-Bench.ps1 made before the first build ran.
+    if ($null -ne $global:BenchNvidiaInspector) { return $(if ($global:BenchNvidiaInspector) { $global:BenchNvidiaInspector } else { $null }) }
     $candidates = @(
         (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
         (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
@@ -294,7 +296,7 @@ $oomFile = Join-Path $Kit 'OOM-KILL'; $hb = Join-Path $Kit 'memguard.alive'
 function Test-MemGuard { (Test-Path $hb) -and ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds -lt 10 }
 function Start-MemGuard {
     if (Test-MemGuard) { return }
-    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memguard.ps1')`"", '-ParentPid', $PID
+    Start-Process (Get-WindowsPowerShell) -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memguard.ps1')`"", '-ParentPid', $PID
     for ($i = 0; $i -lt 40 -and -not (Test-MemGuard); $i++) { Start-Sleep -Milliseconds 500 }
     if (-not (Test-MemGuard)) { throw 'The memory watchdog did not start, so the bench stops here: without it a build can freeze the PC.' }
     "$(Get-Date -Format HH:mm:ss) memory watchdog running"
@@ -568,7 +570,7 @@ foreach ($c in ($writeChecks | Where-Object { -not $_.probe.Ok })) {
 }
 New-Item -ItemType Directory -Force $out | Out-Null
 $script:runStartedUtc = [DateTime]::UtcNow.ToString('o')
-if ($Play -like '*_watch.ps1') { & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
+if ($Play -like '*_watch.ps1') { if (Test-HasAdmin) { throw "'$Play' is not started with administrator rights." }; & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
 function Invoke-BenchAttempt {
 "$(Get-Date -Format HH:mm:ss) START $Name (fair test: $Console console settings at 60 fps, shortcuts off; settings names $($prefixes -join ', '); ray tracing switch $Rt)"
 if ($WipeShaderCache) { "$(Get-Date -Format HH:mm:ss) wiping shader caches (-WipeShaderCache)"; Clear-ShaderCaches }

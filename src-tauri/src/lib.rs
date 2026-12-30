@@ -1977,8 +1977,8 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
-        "$p = Start-Process powershell -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
-        utf16le_base64(&inner)
+        "$p = Start-Process {} -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
+        windows_powershell_ps(), utf16le_base64(&format!("{ELEVATED_START_PS}{inner}"))
     );
     let output = no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
@@ -2168,12 +2168,23 @@ fn add_log_user_script(account_sid: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 const PROMPT_CANCELLED: i32 = 1223;
 
+/// The first line of a script that gets administrator rights: its commands and programs come from Windows only. The
+/// first place for modules is a folder of the user otherwise, where every program of the user can put one.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ELEVATED_START_PS: &str = "$env:PSModulePath = Join-Path $PSHOME 'Modules'; $env:PATH = [Environment]::SystemDirectory\n";
+
+/// The full path of Windows PowerShell as text of a script. For a bare name the registry of the user has a say too.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_powershell_ps() -> String {
+    format!("'{}'", hw_meta::windows_tool("powershell").to_string_lossy().replace('\'', "''"))
+}
+
 /// Runs `script` with administrator rights and ends with its exit code.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ask_windows_script(script: &str) -> String {
     format!(
-        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
-        utf16le_base64(script), PROMPT_CANCELLED
+        "try {{ $p = Start-Process {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+        windows_powershell_ps(), utf16le_base64(&format!("{ELEVATED_START_PS}{script}")), PROMPT_CANCELLED
     )
 }
 
@@ -5921,6 +5932,10 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let root = run_kit_root(&project);
     #[cfg(windows)]
     if session_user::is_admin() {
+        // The build of this run could change the flight program before a later flight starts it.
+        if let Ok(tool) = runner::locate(&project, std::env::current_exe().ok().as_deref()) {
+            if let Err(err) = runner::hold_for_admin(&tool.exe) { return prepare_fail(item_id.as_deref(), err); }
+        }
         if let Err(err) = share_own_kit(&root, &app_data_dir().join("kits"), current_user_account().as_deref()) {
             log_permission_reset_warning(err);
         }
@@ -9492,6 +9507,8 @@ Get-ChildItem Env: | Where-Object {{ $_.Name -like 'BENCH_*' }} | ForEach-Object
 $bad = 'x' + (@(0x27, 0x2018, 0x2019, 0x201A, 0x201B | ForEach-Object {{ [string][char]$_ + '; $script:ran = 1; ' + [char]$_ }}) -join '')
 $psExe = 'Show-Arguments'; $elevLog = Join-Path $PSScriptRoot 'log.txt'; $donePath = Join-Path $PSScriptRoot 'done.txt'
 $env:BENCH_BUILD_NAME = $bad; $Code = $bad; $Only = $bad
+$dir = Join-Path $PSScriptRoot 'kit'; $null = New-Item -ItemType Directory $dir
+. {rights}
 {part}
 $script:ran = 0; $env:BENCH_BUILD_NAME = ''; $env:BENCH_OTHER = 'x'
 function Show-Arguments {{ $script:got = $args; $global:LASTEXITCODE = 0 }}
@@ -9500,7 +9517,7 @@ function Show-Arguments {{ $script:got = $args; $global:LASTEXITCODE = 0 }}
 "env $($env:BENCH_BUILD_NAME -ceq $bad) [$env:BENCH_OTHER]"
 "arguments $(@($script:got | Where-Object {{ $_ -ceq $bad }}).Count)"
 "done $((Get-Content -LiteralPath $donePath -Raw).Trim())"
-"#));
+"#, rights = powershell_quoted(&repo_assets().join(KIT_DIR).join("scripts/lower_rights.ps1").to_string_lossy())));
         assert_eq!(said, "ran 0\nenv True []\narguments 2\ndone 0\n");
     }
 
@@ -9733,11 +9750,68 @@ Remove-WithoutLinks "$shots\none"
         assert_eq!(adding("Write-Error 'no' -ErrorId 'AccessDenied'"), (Some(3), named));
         let ask = ask_windows_script(&add);
         let asking = |then: &str| run(&format!("function Start-Process {{ [CmdletBinding()] param($FilePath, $Verb, [switch]$Wait, [switch]$PassThru, $WindowStyle, $ArgumentList) [Console]::Out.Write(\"$FilePath $Verb $Wait \" + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))); {then} }}"), &ask);
-        let asked = format!("powershell RunAs True {add}");
+        let asked = format!("{} RunAs True {ELEVATED_START_PS}{add}", hw_meta::windows_tool("powershell").display());
         for code in [0, 3, 10] {
             assert_eq!(asking(&format!("[pscustomobject]@{{ ExitCode = {code} }}")), (Some(code), asked.clone()));
         }
         assert_eq!(asking("throw 'The operation was canceled by the user.'"), (Some(PROMPT_CANCELLED), asked));
+    }
+
+    /// What keeps a build from changing the kit during a run with administrator rights.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_kit_cannot_be_changed_and_a_changed_one_is_told_apart() {
+        let dir = TestDir::new("held-kit");
+        let kit = dir.path().join("kit");
+        fs::create_dir_all(kit.join("scripts")).unwrap();
+        fs::create_dir_all(kit.join("tools")).unwrap();
+        for (name, text) in [("Start-Bench.ps1", "1"), ("scripts/pack_run.ps1", "2"), ("tools/PresentMon.exe", "3"), ("queue.txt", "4")] {
+            fs::write(kit.join(name), text).unwrap();
+        }
+        let script = r#"$ErrorActionPreference = 'Stop'
+. (Join-Path $env:TEST_SOURCE 'config.ps1'); . (Join-Path $env:TEST_SOURCE 'scripts\lower_rights.ps1')
+$kit = $env:TEST_KIT
+$held = & $HoldKit $kit
+$said = foreach ($name in 'Start-Bench.ps1', 'scripts\pack_run.ps1', 'tools\PresentMon.exe') {
+    $file = Join-Path $kit $name
+    try { [IO.File]::WriteAllText($file, 'x'); 'written' } catch { 'kept' }
+    try { [IO.File]::Move($file, "$file.old"); 'moved' } catch { 'kept' }
+}
+try { [IO.Directory]::Move("$kit\scripts", "$kit\other"); $said += 'moved' } catch { $said += 'kept' }
+[IO.File]::WriteAllText("$kit\queue.txt", 'free')
+$again = & $HoldKit $kit
+$same = $again.Digest -eq $held.Digest
+foreach ($file in @($held.Files) + @($again.Files)) { $file.Dispose() }
+[IO.File]::WriteAllText("$kit\scripts\pack_run.ps1", 'x')
+$changed = & $HoldKit $kit
+# As a build does it: with administrator rights these are taken from it first.
+$folder = New-ProtectedFolder $(if (Test-HasAdmin) { 'O:BA' } else { '' }) $env:TEST_BASE
+$null = Invoke-BuildProcess (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') @('/d', '/c', 'copy', "$kit\queue.txt", "$folder\new.dll") 20000
+$made = if (Test-Path "$folder\new.dll") { 'written' } else { 'kept' }
+$null = Invoke-BuildProcess (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') @('/d', '/c', 'copy', "$kit\queue.txt", "$kit\new.dll") 20000
+$made += if (Test-Path "$kit\new.dll") { ' written' } else { ' kept' }
+[IO.Directory]::Delete($folder)
+"$($said -join ',') $same $($changed.Digest -eq $held.Digest) $made $(Test-Path (Get-WindowsPowerShell))""#;
+        let out = no_window(&mut Command::new(hw_meta::windows_tool("powershell"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("TEST_SOURCE", repo_assets().join(KIT_DIR)).env("TEST_KIT", &kit).env("TEST_BASE", dir.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "kept,kept,kept,kept,kept,kept,kept True False kept written True", "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The real scripts for administrator rights find their commands in the folders of Windows alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_for_administrators_uses_only_what_windows_has() {
+        let dir = TestDir::new("own-modules");
+        let own = dir.path().join("Microsoft.PowerShell.LocalAccounts");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("Microsoft.PowerShell.LocalAccounts.psm1"), "function Add-LocalGroupMember { 'own' }").unwrap();
+        let script = format!("{ELEVATED_START_PS}(Get-Command Add-LocalGroupMember).Module.ModuleBase; foreach ($name in 'takeown', 'icacls', 'cmd', 'choice') {{ (Get-Command $name).Path }}");
+        let out = no_window(&mut Command::new(hw_meta::windows_tool("powershell"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .env("PSModulePath", dir.path()).env("PATH", dir.path()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let windows = std::env::var("SystemRoot").unwrap().to_lowercase();
+        assert_eq!(said.lines().count(), 5, "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.lines().all(|line| line.starts_with(&format!("{windows}\\system32\\"))), "{said}");
     }
 
     #[test]

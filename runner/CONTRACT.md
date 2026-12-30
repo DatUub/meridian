@@ -288,5 +288,6 @@ Each entry is one person or one vehicle:
 - `crash` moves a vehicle with nobody in it so that it is at `to` after `for_s`, and blows it up there. One that starts more than 10 m above its end comes down through the air; any other keeps to the ground. The wreck stays until the end of the zone.
 - At most 128, and the zone needs a `place`. `gang_a`, `gang_b` and `crash` also need `invincible: true`. Else the track is refused before the game starts (exit code 2).
 - The title has solid ground only around the camera. Somebody more than about 250 m away when made may fall.
+- Whoever the title refuses to make is asked for again four times a second, and the others come meanwhile. A vehicle with `drive` begins once its driver is in it.
 - `camera.log` gets a line `A <actor> <what> <route s> <x> <y> <z>`: the number in the list from 0, and 0 made, 1 begins to act, 2 armed, 3 seen at an activity spot, 4 blown up, 5 taken away by the title.
-- The zone fails if somebody was never made, or if a crash did not come. One that came more than 1 s late is named in the `notes`, as an explosion is. The `notes` say how many were there, armed, at a spot and in place, because the title decides what becomes of them.
+- The zone fails if somebody was never made, or if a crash did not come. One that came more than 1 s late is named in the `notes`, as an explosion is. The `notes` say how many were there, armed, at a spot, driven and in place, because the title decides what becomes of them.

@@ -8,6 +8,7 @@ use egui_plot::{HLine, Line, Plot, PlotPoint, PlotPoints, Polygon, Text, VLine};
 use meridian_lib::egui_bridge as bridge;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Clone, Debug, Default)]
 pub struct Limited {
@@ -93,6 +94,8 @@ fn parse_payload(value: &Value) -> FramePayload {
 pub struct FrameStore {
     entries: HashMap<String, FramePayload>,
     failed: HashMap<String, u64>,
+    /// What each open chart draws, and for which flights. The window is drawn many times a second.
+    models: HashMap<String, (Vec<ChartRequest>, Rc<PlotModel>)>,
 }
 
 impl FrameStore {
@@ -115,9 +118,20 @@ impl FrameStore {
         payload
     }
 
+    /// The model of the chart `key`. All its flights were read (`get`), and what was read stays for the session.
+    fn model(&mut self, key: &str, requests: &[ChartRequest]) -> Result<Rc<PlotModel>, String> {
+        if let Some((_, model)) = self.models.get(key).filter(|(of, _)| of == requests) {
+            return Ok(model.clone());
+        }
+        let payloads: Vec<&FramePayload> = requests.iter().map(|r| &self.entries[&r.dir]).collect();
+        let model = Rc::new(align_model(requests, &payloads)?);
+        self.models.insert(key.to_string(), (requests.to_vec(), model.clone()));
+        Ok(model)
+    }
 }
 
 /// One flight to draw in the chart.
+#[derive(Clone, PartialEq)]
 pub struct ChartRequest {
     pub name: String,
     pub letter: &'static str,
@@ -380,18 +394,20 @@ pub fn frame_chart_panel(
     ui.add_space(2.0);
 
     let pass = ui.ctx().cumulative_pass_nr();
-    let payloads_owned: Vec<FramePayload> = requests.iter().map(|r| store.get(&r.dir, pass).clone()).collect();
-    if let Some(failed) = payloads_owned.iter().enumerate().find(|(_, payload)| !payload.ok) {
-        let prefix = if requests.len() > 1 {
-            format!("{}: ", requests[failed.0].letter)
-        } else {
-            String::new()
-        };
-        muted(ui, p, &format!("{prefix}{}", failed.1.message), 12.5);
+    let mut failed = None;
+    for request in requests {
+        let payload = store.get(&request.dir, pass);
+        if !payload.ok && failed.is_none() {
+            let prefix = if requests.len() > 1 { format!("{}: ", request.letter) } else { String::new() };
+            failed = Some(format!("{prefix}{}", payload.message));
+        }
+    }
+    if let Some(message) = failed {
+        muted(ui, p, &message, 12.5);
         return;
     }
-    let payloads: Vec<&FramePayload> = payloads_owned.iter().collect();
-    let model = match align_model(requests, &payloads) {
+    let Some(gpu_limited_from_pct) = requests.first().map(|r| store.get(&r.dir, pass).gpu_limited_from_pct) else { return };
+    let model = match store.model(key, requests) {
         Ok(model) => model,
         Err(message) => {
             muted(ui, p, &message, 12.5);
@@ -456,7 +472,8 @@ pub fn frame_chart_panel(
     };
     let zoom_key = zoom_zone.unwrap_or(i64::MIN);
     let plot_source = (key.to_string(), "frame_plot", zoom_key);
-    let tooltip_model = &model;
+    let model: &PlotModel = &model;
+    let tooltip_model = model;
     let y_top = model.y_top;
     let mut add_limited = None;
 
@@ -569,13 +586,13 @@ pub fn frame_chart_panel(
                         );
                     }
                 }
-                add_limited = Some(&model);
+                add_limited = Some(model);
             });
     });
 
     if let Some(model) = add_limited {
         ui.add_space(8.0);
-        limited_panel(ui, p, model, payloads[0].gpu_limited_from_pct);
+        limited_panel(ui, p, model, gpu_limited_from_pct);
     }
 }
 
@@ -674,6 +691,21 @@ fn limited_panel(ui: &mut Ui, p: &Palette, model: &PlotModel, gpu_from_pct: f64)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_chart_is_made_once_for_the_same_flights() {
+        let mut store = FrameStore::default();
+        let zones = json!({"ok": true, "zones": [{"index": 0, "seconds": 1.0, "at": [0.0, 0.5], "ms": [500.0, 500.0]}]});
+        for dir in ["a", "b"] {
+            assert!(store.get_with(dir, 1, |_| zones.clone()).ok);
+        }
+        let of = |dir: &str| [ChartRequest { name: dir.into(), letter: "A", dir: dir.into(), passes: vec![] }];
+        let first = store.model("chart", &of("a")).unwrap();
+        assert!(Rc::ptr_eq(&first, &store.model("chart", &of("a")).unwrap()));
+        let other = store.model("chart", &of("b")).unwrap();
+        assert!(!Rc::ptr_eq(&first, &other) && other.runs[0].name == "b");
+        assert!(!Rc::ptr_eq(&first, &store.model("chart", &of("a")).unwrap()));
+    }
 
     #[test]
     fn a_failed_read_is_tried_again_when_the_graph_is_opened_again() {

@@ -492,7 +492,7 @@ impl MeridianApp {
         let heap_row = ("Heap".to_string(), heap_value, heap_tone, Some(heap_tooltip));
         let (vr_label, vr_openxr) = self.vr.probe.readiness();
         let (vr_tone, vr_tooltip) = if vr_openxr {
-            (Tone::Green, format!("OpenXR runtime detected: {}. Synthetic fallback is available when no headset is attached.", self.vr.probe.label()))
+            (Tone::Green, format!("OpenXR runtime detected: {}. The VR preview on the Kit page does not use it yet: its numbers are calculated.", self.vr.probe.label()))
         } else {
             (Tone::Info, "No OpenXR runtime manifest was detected. The vr-openxr-v1 synthetic stereo fallback is active.".to_string())
         };

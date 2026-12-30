@@ -21,6 +21,9 @@ const DRESS_S: f64 = 8.0;
 /// Ground that is not loaded yet is waited for so long, and then the height
 /// from the track is taken. A gang member waits as long for its weapon.
 const WAIT_S: f64 = 3.0;
+/// The title refuses when it has no room. It is asked again after this, and
+/// the others have their turn until then.
+const AGAIN_S: f64 = 0.25;
 /// The ground is looked for from so far above the height from the track, and
 /// taken if it is this near to it.
 const ABOVE_M: f32 = 2.0;
@@ -102,6 +105,10 @@ struct Actor {
     /// Since when it waits to be made.
     asked: Option<i64>,
     seen_at_spot: bool,
+    /// When the title last refused to make it, or its driver.
+    refused: Option<i64>,
+    /// A vehicle that was put into the world.
+    in_world: bool,
     /// Where it was made.
     from: [f32; 3],
     /// The title does not move it by its speed.
@@ -251,6 +258,8 @@ impl Cast {
                 driver: [0; 2],
                 asked: None,
                 seen_at_spot: false,
+                refused: None,
+                in_world: false,
                 from: [0.0; 3],
                 held: false,
             });
@@ -280,7 +289,7 @@ impl Cast {
                     Stage::Waiting if is_due(&a.it, t, DRESS_S) => {
                         let ids = [a.model, a.driver_model].map(|m| self.models[m].id);
                         let ready = s.is_dressed(a, ids[1]);
-                        if ready && !made && is_due(&a.it, t, LEAD_S) {
+                        if ready && !made && !s.is_refused(a) && is_due(&a.it, t, LEAD_S) {
                             made = s.make(index, a, ids[0]);
                         }
                     }
@@ -342,6 +351,10 @@ struct Scene {
 impl Scene {
     fn since(&self, from: i64) -> f64 {
         (self.now - from) as f64 / self.ticks_per_s as f64
+    }
+
+    fn is_refused(&self, a: &Actor) -> bool {
+        a.refused.is_some_and(|at| self.since(at) < AGAIN_S)
     }
 
     fn note(&self, actor: usize, what: u32, pos: [f32; 3]) {
@@ -430,7 +443,7 @@ impl Scene {
             } else {
                 new_vehicle(self.title, model, rows)
             };
-            // The title refuses when it has no room; the next frame asks again.
+            a.refused = (entity == 0).then_some(self.now);
             if entity != 0 {
                 a.me = handle_of(self.title, entity);
                 a.stage = Stage::Made { since: self.now };
@@ -525,32 +538,41 @@ impl Scene {
         }
     }
 
-    /// Puts a new vehicle into the world, and its driver into it.
+    /// Puts a new vehicle into the world, and its driver into it. False while
+    /// one of them is missing.
     unsafe fn start_vehicle(&self, a: &mut Actor, entity: usize, driver: u32) -> bool {
         // SAFETY: as `Cast::new`; the vehicle is there.
         unsafe {
-            // The title attaches its physics some frames after its making.
-            if ((entity + ENTITY_PHYSICS) as *const usize).read_volatile() == 0 {
-                return false;
+            if !a.in_world {
+                // The title attaches its physics some frames after its making.
+                if ((entity + ENTITY_PHYSICS) as *const usize).read_volatile() == 0 {
+                    return false;
+                }
+                let base = self.title.base;
+                let location = self.title.word(making::DEFAULT_LOCATION);
+                game!(self.title, making::WORLD_ADD, (usize, u32, u8, u8) -> u64)(
+                    entity, location, 0, 0,
+                );
+                game!(self.title, making::WAKE, (usize, usize))(entity, base + making::PHYSICS);
+                a.in_world = true;
             }
-            let base = self.title.base;
-            let location = self.title.word(making::DEFAULT_LOCATION);
-            game!(self.title, making::WORLD_ADD, (usize, u32, u8, u8) -> u64)(
-                entity, location, 0, 0,
-            );
-            game!(self.title, making::WAKE, (usize, usize))(entity, base + making::PHYSICS);
             if a.it.does == does::PARK {
                 return true;
             }
             if a.it.does == does::DRIVE {
+                if self.is_refused(a) {
+                    return false;
+                }
                 let at = self.where_is(a.me);
                 let rows = rows(at, a.it.heading_rad, 0.0);
                 let person = new_person(self.title, driver, &mut a.outfit, rows);
-                if person != 0 {
-                    a.driver = handle_of(self.title, person);
-                    let seat = game!(self.title, making::SEAT, (usize, usize, u8, u32));
-                    seat(person, entity, 0, 0);
+                if person == 0 {
+                    a.refused = Some(self.now);
+                    return false;
                 }
+                a.driver = handle_of(self.title, person);
+                let seat = game!(self.title, making::SEAT, (usize, usize, u8, u32));
+                seat(person, entity, 0, 0);
             }
             self.call(ENGINE_ON, &[a.me[0], a.me[1], 1, 1, 0]);
             true
@@ -571,7 +593,7 @@ impl Scene {
                     let any = u64::from(u32::MAX);
                     self.call(FIGHT, &[h0, h1, p0, p1, bits(FIGHT_M), any, 0, 0, 0, 0]);
                 }
-                does::DRIVE if a.driver != [0; 2] => {
+                does::DRIVE => {
                     // It is there in the flow of the traffic, not at a stand.
                     let (s, c) = a.it.heading_rad.sin_cos();
                     self.set_velocity(a.me, [-s * a.it.speed, c * a.it.speed, 0.0]);

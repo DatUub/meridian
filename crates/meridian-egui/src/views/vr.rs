@@ -141,9 +141,9 @@ impl MeridianApp {
                 ui.horizontal(|ui| {
                     widgets::section_label(ui, &p, "SYNTHETIC STEREO PREVIEW");
                     let source = if preview.telemetry.synthetic_fallback {
-                        "Synthetic fallback active"
+                        "Calculated, not measured"
                     } else {
-                        "OpenXR runtime detected"
+                        "Measured in the headset"
                     };
                     let tone = if preview.telemetry.synthetic_fallback { Tone::Info } else { Tone::Green };
                     widgets::status_badge(ui, &p, source, tone, false);
@@ -178,7 +178,7 @@ impl MeridianApp {
                     widgets::muted(
                         ui,
                         &p,
-                        "No physical headset is required: the fallback uses fixed per-eye resolution, scripted head pose, and deterministic frame telemetry.",
+                        "No headset is measured, also when a runtime is found: these numbers come from a fixed per-eye resolution, a scripted head pose and calculated frame times.",
                         11.5,
                     );
                 }
@@ -220,6 +220,7 @@ fn metric(ui: &mut Ui, p: &Palette, label: &str, value: &str) {
 
 fn validation_line(ui: &mut Ui, p: &Palette, preview: &VrRun) {
     let (label, tone) = match preview.validation.status.as_str() {
+        "pass" if preview.telemetry.synthetic_fallback => ("VR check PASS (calculated)".to_string(), Tone::Info),
         "pass" => ("VR check PASS".to_string(), Tone::Green),
         "fail" => ("VR check FAIL".to_string(), Tone::Red),
         _ => ("VR check off (opt-in)".to_string(), Tone::Neutral),

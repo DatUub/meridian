@@ -11,6 +11,8 @@ import io
 import json
 import os
 import pathlib
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -573,6 +575,43 @@ with open(os.path.join(folder, "fake_1.csv"), "w") as log:
         time.sleep(0.02)
         log.write(f"50,20.0,{int((time.monotonic() - began) * 1e9)}\\n"); log.flush()
 '''
+
+
+@unittest.skipUnless(os.name == "nt", "the PowerShell kit is for Windows")
+class PackRun(Folder):
+    def test_a_zip_of_another_build_is_not_replaced(self):
+        kit, builds = self.dir / "kit", self.dir / "builds"
+        (kit / "scripts").mkdir(parents=True)
+        (builds / "build-info").mkdir(parents=True)
+        shutil.copy(KIT / "scripts" / "pack_run.ps1", kit / "scripts")
+        (kit / "config.ps1").write_text(f"$Kit = '{kit}'\n$BuildsDir = '{builds}'\n")
+        env = {name: value for name, value in os.environ.items() if name != "BENCH_RESULTS_DIR"}
+
+        def pack(build, note, version="main"):
+            run = kit / "results" / f"{build}-ss"
+            run.mkdir(parents=True, exist_ok=True)
+            (run / "fair.json").write_text(json.dumps({"note": note}))
+            (builds / "build-info" / f"{build}.json").write_text(json.dumps(
+                {"name": build, "source": "https://github.com/MotherForge/mothercore", "version": version}))
+            done = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                 str(kit / "scripts" / "pack_run.ps1"), "-Name", f"{build}-ss"],
+                capture_output=True, text=True, env=env, timeout=120)
+            named = [line[9:] for line in done.stdout.splitlines() if line.startswith("PACK_ZIP=")]
+            self.assertEqual(len(named), 1, done.stdout + done.stderr)
+            with zipfile.ZipFile(named[0]) as archive:
+                self.assertEqual(json.loads(archive.read("fair.json"))["note"], note)
+                # Without a byte order mark, as every other file of the ZIP.
+                self.assertEqual(json.loads(archive.read("build-info.json").decode("utf-8"))["site_id"], "mothercore")
+            return pathlib.Path(named[0]).name
+
+        self.assertEqual(pack("mothercore-aaaaaa", 1), "mothercore-ss.zip")
+        self.assertEqual(pack("mothercore-bbbbbb", 2), "mothercore-bbbbbb-ss.zip")
+        # A build's own ZIP is replaced, under the name that it has.
+        self.assertEqual(pack("mothercore-aaaaaa", 3), "mothercore-ss.zip")
+        self.assertEqual(pack("mothercore-bbbbbb", 4), "mothercore-bbbbbb-ss.zip")
+        self.assertEqual(pack("mothercore-bbbbbb", 5, "v0.4.2"), "mothercore-v0.4.2-ss.zip")
+        self.assertEqual(len(list((kit / "zips").iterdir())), 3)
 
 
 class PlainRuns(Folder):

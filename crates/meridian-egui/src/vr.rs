@@ -15,6 +15,7 @@
 
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 pub const SCHEMA: &str = "vr-openxr-v1";
@@ -106,7 +107,10 @@ fn active_runtime_manifest() -> Option<(PathBuf, String)> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let output = std::process::Command::new("reg")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["query", r"HKLM\SOFTWARE\Khronos\OpenXR\1", "/v", "ActiveRuntime"])
             .output()
             .ok()?;
@@ -405,7 +409,8 @@ pub fn synthetic_run(preset: &VrPreset, probe: &RuntimeProbe, validation_opt_in:
     let telemetry = VrTelemetry {
         runtime: probe.clone(),
         headset_label: probe.label(),
-        synthetic_fallback: !probe.detected,
+        // Also with a runtime: no headset was measured for these frames.
+        synthetic_fallback: true,
         actual_width: preset.per_eye.width,
         actual_height: preset.per_eye.height,
         render_scale_pct: preset.render_scale_pct,
@@ -545,6 +550,8 @@ pub struct VrState {
     pub resolution_index: usize,
     pub validation_opt_in: bool,
     pub probe: RuntimeProbe,
+    /// The last preview, and what it was made for. The window is drawn many times a second.
+    made: Option<(VrPreset, RuntimeProbe, bool, Rc<VrRun>)>,
 }
 
 impl Default for VrState {
@@ -566,6 +573,7 @@ impl VrState {
             resolution_index,
             validation_opt_in: false,
             probe: cached_runtime_probe(),
+            made: None,
         }
     }
 
@@ -589,8 +597,14 @@ impl VrState {
         }
     }
 
-    pub fn preview(&self) -> VrRun {
-        synthetic_run(&self.preset(), &self.probe, self.validation_opt_in)
+    pub fn preview(&mut self) -> Rc<VrRun> {
+        let (preset, opt_in) = (self.preset(), self.validation_opt_in);
+        if let Some((_, _, _, run)) = self.made.as_ref().filter(|(p, r, o, _)| (p, r, *o) == (&preset, &self.probe, opt_in)) {
+            return run.clone();
+        }
+        let run = Rc::new(synthetic_run(&preset, &self.probe, opt_in));
+        self.made = Some((preset, self.probe.clone(), opt_in, run.clone()));
+        run
     }
 }
 
@@ -722,6 +736,22 @@ mod tests {
         assert_eq!(validation.status, "fail");
         assert!(validation.reasons.iter().any(|reason| reason.contains("reprojection occurred")));
         assert!(run.summary.reprojection_drop_ratio > 0.0);
+    }
+
+    #[test]
+    fn calculated_frames_are_called_synthetic_with_a_runtime_too() {
+        let mut state = VrState::new();
+        state.probe = RuntimeProbe { detected: true, name: "Test".into(), version: "1".into(), headset: "HMD".into(), source: "test".into() };
+        let first = state.preview();
+        let manifest = first.manifest_json();
+        assert_eq!(manifest["vr_openxr"]["synthetic_fallback"], true);
+        assert_eq!(manifest["vr_openxr"]["runtime"]["detected"], true);
+        // The same run until something is chosen.
+        assert!(Rc::ptr_eq(&first, &state.preview()));
+        state.validation_opt_in = true;
+        assert_eq!(state.preview().validation.status, "pass");
+        state.target_refresh_hz = 120;
+        assert_eq!(state.preview().frames.len(), 240);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 # tier drops large non-essential files and truncates the game logs harder. If even that fails, the partial zip is
 # deleted and the pack fails loudly (it never ships a bloated zip).
 param([Parameter(Mandatory)][string]$Name, [int]$LimitMB = 20)
+if ($Name -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { throw "pack: the run's name '$Name' cannot be used for files (letters, digits, '.', '_' and '-' only)." }
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 . (Join-Path $PSScriptRoot '..\config.ps1')
@@ -86,7 +87,7 @@ function Get-ActivitySiteId($Info, [string]$Fallback) {
 }
 $buildKey = $Name -replace '-(ss|sx)(-[^-]+)?$', ''
 $console = if ($Name -match '-sx(-|$)') { 'sx' } else { 'ss' }
-$runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] } else { '' }
+$runTail = if ($Name -match '-(ss|sx)(-.+)$') { $Matches[2] -replace '[^A-Za-z0-9._-]', '_' } else { '' }
 $biFile = Join-Path $BuildsDir "build-info\$buildKey.json"
 $siteId = $buildKey
 $siteVersion = ''
@@ -99,6 +100,9 @@ if (Test-Path -LiteralPath $biFile) {
 $zipStem = if ($siteVersion -and $siteVersion -notmatch '^(latest|main|master|local|head)$' -and $siteVersion -notmatch '^[0-9a-fA-F]{7,}$') {
     if ($siteVersion -eq $siteId -or $siteVersion.StartsWith("$siteId-", [StringComparison]::OrdinalIgnoreCase)) { $siteVersion } else { "$siteId-$siteVersion" }
 } else { $siteId }
+# A version such as release/v2.0 is no part of a file name, and packing failed on it. The app names its ZIPs the same way.
+$zipStem = ($zipStem -replace '[^A-Za-z0-9._-]', '-').Trim('-', '.')
+if (-not $zipStem) { $zipStem = $buildKey }
 $zip = "$zips\$zipStem-$console$runTail.zip"
 # Two builds can come to the same name: two commits of one repository have the same site id and no version. A ZIP
 # there is only replaced by a run of its own build; another build's stays, and this run gets the name of its folder.
@@ -202,7 +206,8 @@ $gameLogs = @(foreach ($d in $logDirs) { if (Test-Path $d) { Get-ChildItem $d -R
 # Build one zip from a given file list; game logs longer than 2x the cap keep their first and last cap.
 # $again: the next size of the same list. Only the pictures differ then, and they are made anew in the folder of the step
 # before. Every step read and cleaned all logs and frame times again, and most runs need a few steps to fit.
-$tmp = "$env:TEMP\pack_$Name"
+# A name that nobody can know before, so that no other folder can be waiting there.
+$tmp = Join-Path $env:TEMP "pack_$([guid]::NewGuid().ToString('N'))"
 function Build([int]$maxW, [long]$quality, $fileList, [long]$logCap, [bool]$again) {
     if (-not $again) { Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force $tmp | Out-Null }
     $jpeg = [Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'

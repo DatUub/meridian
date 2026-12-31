@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_READONLY, PAGE_READWRITE,
-    PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READWRITE, PAGE_GUARD, PAGE_NOACCESS,
+    PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     TLS_OUT_OF_INDEXES, TlsAlloc, TlsGetValue, TlsSetValue,
@@ -115,17 +115,26 @@ unsafe extern "system-unwind" fn hook(
 /// # Safety
 /// `at` is a table entry of the checked image.
 unsafe fn exchange(at: usize, from: usize, to: usize) -> bool {
-    // SAFETY: aligned and mapped; the protection is put back.
+    if at == 0 || at % size_of::<usize>() != 0 {
+        return false;
+    }
+    // SAFETY: aligned and checked via VirtualQuery before dereference; protection is put back.
     unsafe {
         let entry = at as *mut usize;
         let mut page: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        VirtualQuery(entry.cast(), &mut page, size_of::<MEMORY_BASIC_INFORMATION>());
+        if VirtualQuery(entry.cast(), &mut page, size_of::<MEMORY_BASIC_INFORMATION>()) == 0 {
+            return false;
+        }
+        if page.State != MEM_COMMIT || (page.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+            return false;
+        }
+        let base_protect = page.Protect & 0xFF;
         // Data pages only: a page with code would not run for a moment.
-        let data = matches!(page.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY);
+        let data = matches!(base_protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY);
         // But a build that maps the image by hand can leave all of it as code
         // that may be written. Such an entry was refused, and is now changed
         // as it stands: its page keeps the right to run.
-        let writable_code = page.Protect == PAGE_EXECUTE_READWRITE;
+        let writable_code = base_protect == PAGE_EXECUTE_READWRITE;
         if !(data || writable_code) || entry.read_volatile() != from {
             return false;
         }
@@ -215,6 +224,7 @@ mod tests {
 
     #[test]
     fn an_entry_in_code_that_may_be_written_is_changed_as_it_stands() {
+        use windows_sys::Win32::System::Memory::PAGE_EXECUTE;
         // SAFETY: entries of our own.
         unsafe {
             // As in an image that a build has mapped by hand.
@@ -224,6 +234,10 @@ mod tests {
             // It does not hold what it should: nothing is changed.
             assert!(!exchange(at, 1, 3));
             assert_eq!(state(at), (2, PAGE_EXECUTE_READWRITE));
+            // Unaligned and execute-only pages are refused.
+            assert!(!exchange(at + 1, 1, 2));
+            let exec_only = entry(PAGE_EXECUTE);
+            assert!(!exchange(exec_only, 1, 2));
             // Code that may not be written is still refused.
             let at = entry(PAGE_EXECUTE_READ);
             assert!(!exchange(at, 1, 2));

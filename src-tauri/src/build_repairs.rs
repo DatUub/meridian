@@ -28,54 +28,102 @@ pub fn github_repo(url: &str) -> Option<String> {
     let mut parts = address.split('/').filter(|part| !part.is_empty());
     let on_github = matches!(scheme, "https" | "http") && parts.next()?.eq_ignore_ascii_case("github.com");
     let (owner, name) = (parts.next()?, parts.next()?);
-    on_github.then(|| format!("{owner}/{}", name.strip_suffix(".git").unwrap_or(name)))
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    // They get into the address of a request: "..", "?" or "#" would ask for something else.
+    (on_github && safe_names::is_name(owner) && safe_names::is_name(name)).then(|| format!("{owner}/{name}"))
 }
 
-fn download(url: &str, target: &Path) -> Result<(), String> {
-    let curl = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let output = no_window(&mut Command::new(curl))
+/// More than any source, release or package that is asked for here.
+const MOST_DOWNLOAD: u64 = 2 << 30;
+const MOST_JSON: u64 = 32 << 20;
+
+fn download(url: &str, target: &Path, most: u64) -> Result<(), String> {
+    let output = no_window(&mut Command::new(hw_meta::windows_tool("curl")))
         .args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https"])
-        .args(["--retry", "3", "--connect-timeout", "20", "--output"])
+        .args(["--retry", "3", "--connect-timeout", "20", "--max-redirs", "5", "--max-filesize", &most.to_string(), "--output"])
         .arg(target)
         .args(["--url", url])
         .stdin(std::process::Stdio::null())
         .output()
         .map_err(|e| format!("Could not start curl: {e}"))?;
     if output.status.success() {
-        return Ok(());
+        // An older curl checks the size only when the server tells it in advance.
+        return match fs::metadata(target).map(|file| file.len()) {
+            Ok(size) if size > most => Err(format!("{url} is larger than {} MB, so it was not used.", most >> 20)),
+            _ => Ok(()),
+        };
     }
     Err(format!("Could not download {url}: {}", String::from_utf8_lossy(&output.stderr).trim()))
 }
 
 fn download_json(url: &str, scratch: &ScratchFolder) -> Result<Value, String> {
     let file = scratch.0.join("answer.json");
-    download(url, &file)?;
+    download(url, &file, MOST_JSON)?;
     read_json(&file).ok_or_else(|| format!("{url} did not answer with JSON."))
 }
 
+/// How much a ZIP may unpack to. A small one can be made to fill the memory or the disk.
+struct ZipLimits { files: usize, one: u64, all: u64 }
+
+const ZIP_LIMITS: ZipLimits = ZipLimits { files: 200_000, one: 512 << 20, all: 8 << 30 };
+
 /// Unpacks the files of `archive` for which `place` gives a path below `target`.
 fn unpack(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf>) -> Result<(), String> {
+    unpack_within(archive, target, place, &ZIP_LIMITS)
+}
+
+fn unpack_within(archive: &Path, target: &Path, place: impl Fn(&Path) -> Option<PathBuf>, limits: &ZipLimits) -> Result<(), String> {
     let file = fs::File::open(archive).map_err(|e| e.to_string())?;
     let mut archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if archive.len() > limits.files {
+        return Err(format!("The ZIP has {} files, more than the {} that are unpacked.", archive.len(), limits.files));
+    }
+    let mut left = limits.all;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        let entry = archive.by_index(index).map_err(|e| e.to_string())?;
+        // Names in a ZIP have "/" on every system. With "\\" or ":" one means something else on Windows.
+        if entry.name().map_err(|e| e.to_string())?.contains([':', '\\']) { continue; }
         // `enclosed_name` is empty for entries that would land outside the target.
         let Some(relative) = entry.enclosed_name().filter(|_| entry.is_file()).and_then(|name| place(&name)) else {
             continue;
         };
+        if !relative.components().all(|part| matches!(part, std::path::Component::Normal(_))) || goes_through_link(target, &relative) {
+            return Err(format!("{} in the ZIP would land outside its folder, so it was not used.", relative.display()));
+        }
+        // What comes out is counted, not the size that the ZIP gives for it.
+        let most = limits.one.min(left);
         let mut bytes = Vec::new();
-        std::io::Read::read_to_end(&mut entry, &mut bytes).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_end(&mut std::io::Read::take(entry, most + 1), &mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() as u64 > most {
+            return Err(format!("{} in the ZIP unpacks to more than is allowed, so it was not used.", relative.display()));
+        }
+        left -= bytes.len() as u64;
         write_file(&target.join(relative), &bytes)?;
     }
     Ok(())
 }
 
+/// Whether a part of `relative` below `folder` is a link. A repository can have links in it, and a file that is
+/// written through one lands outside the source.
+fn goes_through_link(folder: &Path, relative: &Path) -> bool {
+    let mut path = folder.to_owned();
+    relative.components().any(|part| {
+        path.push(part);
+        safe_names::is_link(&path)
+    })
+}
+
 /// Copies the files of a folder over another one. Leaves a `.git` at its top alone.
+/// Refuses symlinks and reparse points on both source and destination.
 fn copy_files(from: &Path, to: &Path) -> Result<(), String> {
-    for entry in walkdir::WalkDir::new(from) {
+    for entry in walkdir::WalkDir::new(from).follow_links(false) {
         let entry = entry.map_err(|e| e.to_string())?;
+        if entry.file_type().is_symlink() { continue; }
         let relative = entry.path().strip_prefix(from).map_err(|e| e.to_string())?;
         if entry.file_type().is_file() && !relative.starts_with(".git") {
+            if goes_through_link(to, relative) {
+                return Err(format!("{} is a link in the source, so nothing was written to it.", relative.display()));
+            }
             write_file(&to.join(relative), &fs::read(entry.path()).map_err(|e| e.to_string())?)?;
         }
     }
@@ -107,8 +155,8 @@ pub fn add_release_source(build: &BuildFiles, url: &str) -> Result<bool, String>
         return Ok(false);
     };
     let (zip_file, sums_file) = (scratch.0.join("source.zip"), scratch.0.join("sums.txt"));
-    download(sums_url, &sums_file)?;
-    download(zip_url, &zip_file)?;
+    download(sums_url, &sums_file, MOST_JSON)?;
+    download(zip_url, &zip_file, MOST_DOWNLOAD)?;
     let sums = fs::read_to_string(&sums_file).map_err(|e| e.to_string())?;
     if !listed_sum(&sums, zip_name).is_some_and(|sum| sum.eq_ignore_ascii_case(&sha256_file(&zip_file))) {
         return Err(format!("{zip_name} does not match the SHA-256 list of {repo}'s release, so it was not used."));
@@ -142,7 +190,7 @@ const TEXTURE_TABLES_SHA256: &str = "1f1d4760419202bb5672f0c428ce51e456b5d08fbae
 /// source is there: a folder made in advance would look like a broken checkout to Setup.
 pub fn add_texture_tables(build: &BuildFiles) -> bool {
     let missing = build.source().join(TEXTURE_TABLES);
-    if missing.exists() || !missing.parent().is_some_and(Path::is_dir) {
+    if missing.exists() || !missing.parent().is_some_and(Path::is_dir) || goes_through_link(&build.source(), Path::new(TEXTURE_TABLES)) {
         return false;
     }
     fs::read_dir(build.base()).into_iter().flatten().flatten()
@@ -175,7 +223,7 @@ fn link_folder(existing: &Path, link: &Path) -> bool {
     // Both paths always in quotes. Without them cmd reads "&", "^" and brackets in a path as its own signs, and
     // they were only put around a path with a space: a build folder such as "R&D" got no link. No path of Windows
     // has a quote in it.
-    no_window(&mut Command::new("cmd"))
+    no_window(&mut Command::new(hw_meta::windows_tool("cmd")))
         .args(["/D", "/C", "mklink", "/J"])
         .raw_arg(format!("\"{}\" \"{}\"", native(link), native(existing)))
         .stdin(std::process::Stdio::null())
@@ -261,7 +309,7 @@ fn runtime_sdk(folder: &Path) -> Option<u32> {
 fn find_runtime(base: &Path, sdk: u32) -> Result<PathBuf, String> {
     let runtimes = base.join("runtimes");
     let own = runtimes.join(format!("D3D12-{sdk}-x64"));
-    if let Some(ready) = [runtimes.join("D3D12"), own.clone()].into_iter().find(|dir| runtime_sdk(dir) == Some(sdk)) {
+    if let Some(ready) = [runtimes.join("D3D12"), own.clone()].into_iter().find(|dir| runtime_sdk(dir) == Some(sdk) && from_microsoft(dir)) {
         return Ok(ready);
     }
     let scratch = ScratchFolder::new("directx")?;
@@ -269,19 +317,39 @@ fn find_runtime(base: &Path, sdk: u32) -> Result<PathBuf, String> {
     let versions = index["versions"].as_array().into_iter().flatten().filter_map(Value::as_str);
     let version = newest_package(versions, sdk).ok_or_else(|| format!("NuGet has no DirectX 12 Agility SDK {sdk}."))?;
     let package = scratch.0.join("package.zip");
-    download(&format!("{RUNTIME_PACKAGE}/{version}/microsoft.direct3d.d3d12.{version}.nupkg"), &package)?;
+    download(&format!("{RUNTIME_PACKAGE}/{version}/microsoft.direct3d.d3d12.{version}.nupkg"), &package, MOST_DOWNLOAD)?;
     // The package has the same files for three processors.
-    unpack(&package, &own, |name| {
+    let fresh = scratch.0.join("runtime");
+    unpack(&package, &fresh, |name| {
         let mut parts = name.iter().rev().filter_map(|part| part.to_str());
         let (file, folder) = (parts.next()?, parts.next()?);
         let wanted = RUNTIME_FILES.into_iter().find(|wanted| wanted.eq_ignore_ascii_case(file))?;
         folder.eq_ignore_ascii_case("x64").then(|| PathBuf::from(wanted))
     })?;
-    if runtime_sdk(&own) == Some(sdk) {
-        Ok(own)
-    } else {
-        Err(format!("NuGet's DirectX 12 Agility SDK {version} has no 64-bit runtime {sdk}."))
+    if runtime_sdk(&fresh) != Some(sdk) {
+        return Err(format!("NuGet's DirectX 12 Agility SDK {version} has no 64-bit runtime {sdk}."));
     }
+    if !from_microsoft(&fresh) {
+        return Err(format!("NuGet's DirectX 12 Agility SDK {version} is not signed by Microsoft, so it was not used."));
+    }
+    copy_files(&fresh, &own)?;
+    Ok(own)
+}
+
+/// Whether the runtime files in `folder` have a valid signature of Microsoft. Setup knows the SHA-256 of the one
+/// version it uses; the others are only known by this. Other systems than Windows cannot check it.
+fn from_microsoft(folder: &Path) -> bool {
+    if !cfg!(windows) { return true; }
+    let files: Vec<PathBuf> = RUNTIME_FILES.iter().map(|name| folder.join(name)).filter(|file| file.is_file()).collect();
+    !files.is_empty() && files.iter().all(|file| {
+        no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                "$s = Get-AuthenticodeSignature -LiteralPath $env:MERIDIAN_SIGNED_FILE; if ($s.Status -eq 'Valid' -and $s.SignerCertificate.Subject -match '(^|, )O=Microsoft Corporation(,|$)') { exit 0 }; exit 1"])
+            .env("MERIDIAN_SIGNED_FILE", file)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|done| done.status.success())
+    })
 }
 
 /// The newest `1.<sdk>.x` package. Previews count only when there is no finished one.
@@ -363,6 +431,21 @@ mod tests {
         assert_eq!(newest_package(all.into_iter(), 700), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn a_runtime_without_the_signature_of_microsoft_is_refused() {
+        let dir = ScratchFolder::new("signed").unwrap();
+        assert!(!from_microsoft(&dir.0), "nothing there");
+        fs::write(dir.0.join(RUNTIME_FILES[0]), "MZ").unwrap();
+        assert!(!from_microsoft(&dir.0));
+        // The kit's PresentMon has a signature too, but of another company.
+        let kit = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/activity-kit/tools/PresentMon.exe");
+        fs::copy(kit, dir.0.join(RUNTIME_FILES[0])).unwrap();
+        assert!(!from_microsoft(&dir.0));
+        // `MERIDIAN_TEST_D3D12` names a folder with the real files, which are not part of this repository.
+        if let Some(real) = std::env::var_os("MERIDIAN_TEST_D3D12") { assert!(from_microsoft(Path::new(&real))); }
+    }
+
     #[test]
     fn a_runtime_for_another_processor_counts_as_missing() {
         let dir = ScratchFolder::new("runtime-sdk").unwrap();
@@ -416,7 +499,50 @@ mod tests {
         let out = dir.0.join("out");
         unpack(&archive, &out, |name| (!name.ends_with("skip.txt")).then(|| name.to_owned())).unwrap();
         assert!(out.join("top/keep.txt").is_file());
+        for mapped in [PathBuf::from("../outside.txt"), dir.0.join("outside.txt")] {
+            assert!(unpack(&archive, &out, |_| Some(mapped.clone())).is_err());
+        }
         assert!(!out.join("top/skip.txt").exists() && !dir.0.join("outside.txt").exists());
+    }
+
+    #[test]
+    fn a_zip_that_unpacks_to_too_much_is_refused() {
+        let dir = ScratchFolder::new("zip-limits").unwrap();
+        let archive = dir.0.join("a.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+        for name in ["a.txt", "b.txt"] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut zip, &[0; 1000]).unwrap();
+        }
+        zip.finish().unwrap();
+        let with = |files, one, all| unpack_within(&archive, &dir.0.join("out"), |name| Some(name.to_owned()), &ZipLimits { files, one, all });
+        assert!(with(2, 1000, 2000).is_ok(), "exactly at the limits");
+        assert!(with(1, 1000, 2000).is_err(), "too many files");
+        assert!(with(2, 999, 2000).is_err(), "one too large");
+        assert!(with(2, 1000, 1999).is_err(), "all of them too large");
+    }
+
+    #[test]
+    fn only_plain_names_become_an_address_of_github() {
+        assert_eq!(github_repo("https://github.com/someone/build.git").as_deref(), Some("someone/build"));
+        for url in ["https://github.com/../x", "https://github.com/a/..", "https://github.com/a/b?c", "https://github.com/a/b#c", "https://github.com/a/%2e%2e", "https://github.com/a/.git"] {
+            assert_eq!(github_repo(url), None, "{url}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_written_through_a_link_in_the_source() {
+        let dir = ScratchFolder::new("through").unwrap();
+        let (from, to, other) = (dir.0.join("from"), dir.0.join("to"), dir.0.join("other"));
+        write_file(&from.join("crates/a.txt"), b"new").unwrap();
+        for folder in [&to, &other] { fs::create_dir_all(folder).unwrap(); }
+        assert!(link_folder(&other, &to.join("crates")));
+        assert!(copy_files(&from, &to).unwrap_err().contains("is a link"));
+        assert!(!other.join("a.txt").exists());
+        fs::remove_dir(to.join("crates")).unwrap();
+        copy_files(&from, &to).unwrap();
+        assert_eq!(fs::read(to.join("crates/a.txt")).unwrap(), b"new");
     }
 
     #[test]

@@ -42,46 +42,55 @@ pub struct HwMeta {
     pub memory_timings: Option<String>,
 }
 
-fn search_path_for(dir_var: &OsStr) -> Option<PathBuf> {
-    for dir in env::split_paths(dir_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join("nvidia-smi.exe");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
+/// The System32 folder, as Windows itself tells it and not as a variable of the environment does.
+#[cfg(windows)]
+fn system_folder() -> PathBuf {
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
     }
-    None
+    let mut buffer = [0u16; 512];
+    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length == 0 || length >= buffer.len() {
+        return PathBuf::from(r"C:\Windows\System32");
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]))
 }
 
-/// Returns a full path under `%SystemRoot%\System32` on Windows, avoiding PATH hijacking.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn system_binary(relative: &str) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        PathBuf::from(root).join("System32").join(relative)
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(relative)
+/// A program of Windows with its full path. By its name alone, Windows first looks in the folder of this exe, which
+/// is often the Downloads folder: a file with that name there was started in place of the one of Windows.
+/// Other systems have no such rule, and get the name back.
+#[cfg(windows)]
+pub fn windows_tool(name: &str) -> PathBuf {
+    let system = system_folder();
+    let file = if name.to_ascii_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
+    match file.to_ascii_lowercase().as_str() {
+        "powershell.exe" => system.join("WindowsPowerShell").join("v1.0").join(file),
+        "explorer.exe" => system.parent().unwrap_or(&system).join(file),
+        _ => system.join(file),
     }
 }
 
-/// First `nvidia-smi.exe` found on PATH, else the System32 copy when present.
+#[cfg(not(windows))]
+pub fn windows_tool(name: &str) -> PathBuf {
+    PathBuf::from(name)
+}
+
+/// The first program with this name in the folders of a PATH. Folders that are not a full path are left out: they
+/// depend on where the app was started.
+fn search_path_for(dir_var: &OsStr, file: &str) -> Option<PathBuf> {
+    env::split_paths(dir_var).filter(|dir| dir.is_absolute()).map(|dir| dir.join(file)).find(|path| path.is_file())
+}
+
+/// A program that is no part of Windows, such as git: the one that PATH names, never one beside this exe.
+pub fn installed_tool(name: &str) -> Option<PathBuf> {
+    search_path_for(&env::var_os("PATH")?, &format!("{name}{}", env::consts::EXE_SUFFIX))
+}
+
+/// The `nvidia-smi.exe` that the driver puts into System32, else the one of an old driver, which is on PATH.
 pub fn nvidia_smi_path() -> Option<PathBuf> {
-    if let Some(path_var) = env::var_os("PATH") {
-        if let Some(found) = search_path_for(&path_var) {
-            return Some(found);
-        }
-    }
-    let fallback = Path::new(r"C:\Windows\System32\nvidia-smi.exe");
-    if fallback.is_file() {
-        Some(fallback.to_path_buf())
-    } else {
-        None
-    }
+    Some(windows_tool("nvidia-smi")).filter(|path| path.is_file()).or_else(|| installed_tool("nvidia-smi"))
 }
 
 fn clean_name_field(raw: &str) -> Option<String> {
@@ -316,7 +325,7 @@ fn probe_system(meta: &mut HwMeta) {
         (meta.system_manufacturer, meta.system_model) = dmi_system(Path::new("/sys/class/dmi/id"));
         return;
     }
-    let mut command = hidden_command(Path::new("powershell.exe"));
+    let mut command = hidden_command(&windows_tool("powershell"));
     command
         .arg("-NoProfile")
         .arg("-NonInteractive")
@@ -582,7 +591,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn powershell_gives_letters_outside_the_code_page_of_the_pc() {
-        let mut command = hidden_command(Path::new("powershell.exe"));
+        let mut command = hidden_command(&windows_tool("powershell"));
         command.arg("-NoProfile").arg("-NonInteractive").arg("-Command").arg(utf8_script("[string][char]0x416 + [string][char]0x4E2D"));
         let output = run_with_timeout_for(command, Duration::from_secs(60)).expect("Windows PowerShell answers");
         assert_eq!(output.trim(), "\u{416}\u{4e2d}");
@@ -641,6 +650,27 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn tools_of_windows_have_their_full_path() {
+        for name in ["powershell", "powershell.exe", "cmd", "taskkill", "icacls", "whoami", "curl.exe", "robocopy", "explorer"] {
+            let path = windows_tool(name);
+            assert!(path.is_absolute() && path.is_file(), "{}", path.display());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_program_is_looked_for_in_full_paths_only() {
+        let folder = env::temp_dir().join(format!("meridian-tool-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("some-tool.exe"), "x").unwrap();
+        let path = env::join_paths([Path::new("."), Path::new("bin"), folder.as_path()]).unwrap();
+        assert_eq!(search_path_for(&path, "some-tool.exe"), Some(folder.join("some-tool.exe")));
+        assert_eq!(search_path_for(OsStr::new(".;bin"), "Cargo.toml"), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     #[test]
     fn nvidia_smi_path_is_sane() {
         if let Some(path) = nvidia_smi_path() {
@@ -648,7 +678,7 @@ mod tests {
             assert!(path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .map(|name| name.eq_ignore_ascii_case("nvidia-smi.exe"))
+                .map(|name| name.eq_ignore_ascii_case(&format!("nvidia-smi{}", env::consts::EXE_SUFFIX)))
                 .unwrap_or(false));
         }
     }

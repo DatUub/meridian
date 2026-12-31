@@ -7,6 +7,10 @@ use crate::{
 use eframe::egui::{self, Label, RichText, Ui};
 use serde_json::{json, Value};
 
+/// The app does not look for updates or install them.
+const UPDATES_BY_HAND: &str = "Macabre Bench Tool does not update itself. Download the latest ZIP from its releases page and replace this folder by hand.";
+const RELEASES: &str = "https://github.com/ScikuVRC/Macabre-Bench-Tool/releases";
+
 #[derive(Default)]
 pub(crate) struct SettingsUi {
     original: Value,
@@ -348,13 +352,19 @@ impl MeridianApp {
                 ("mcp_flights", "Allow MCP assistants to start runs"),
             ] {
                 let mut on = draft[key] == true;
-                if widgets::checkbox(ui, p, &mut on, RichText::new(label)).changed() {
+                if ui.checkbox(&mut on, RichText::new(label)).changed() {
                     draft[key] = json!(on);
                 }
             }
             for key in ["projectRoot", "kitRoot", "statePath"] {
                 ui.monospace(s(settings, key));
             }
+        });
+        widgets::card(ui, p, |ui| {
+            widgets::heading(ui, p, "App Updates", 14.);
+            ui.label(format!("Installed version: v{}", s(&self.snapshot, "version")));
+            widgets::muted(ui, p, UPDATES_BY_HAND, 12.);
+            ui.hyperlink_to("Open the releases page", RELEASES);
         });
         if previous_theme != draft["theme"] {
             let preview = json!({"settings":{"theme":draft["theme"]},"themes":self.snapshot["themes"]});
@@ -395,4 +405,10 @@ fn changing_a_path_does_not_change_consent_or_disk_guard() {
     assert_eq!(changes(&original, &draft).unwrap(), json!({"game":"new"}));
     draft["disk_guard_gb"] = json!("NaN");
     assert!(changes(&original, &draft).is_err());
+}
+
+#[test]
+fn updates_come_from_our_own_releases() {
+    assert!(UPDATES_BY_HAND.contains("by hand"));
+    assert!(RELEASES.starts_with("https://github.com/ScikuVRC/Macabre-Bench-Tool/"));
 }

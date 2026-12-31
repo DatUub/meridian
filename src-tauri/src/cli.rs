@@ -9,7 +9,6 @@ use std::future::Future;
 use std::io::Write;
 use std::pin::Pin;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const USAGE: &str = "Usage:
   meridian-cli flight run --build <slug or name> [--console series-s|series-x] [--track <name>] [--repeat <1 to 10>] [--wait-idle] [--mcp] [--json]
@@ -28,7 +27,7 @@ Prints one line of JSON. `flight run` and `kit run` print it when the run starts
 `flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
 or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
---track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-city.
+--track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-kit.
 Without it the flight uses the one chosen in the app. Only flights along the same track or route can be compared.
 `verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
 It ends with 1 when a check fails.
@@ -233,150 +232,19 @@ fn answer_to(reply_file: Option<&Path>, result: Result<Value, Refusal>) -> i32 {
     let (exit, value) = match result { Ok(value) => (0, value), Err(Refusal(exit, value)) => (exit, value) };
     let line = value.to_string();
     if let Some(path) = reply_file {
-        let _ = write_reply_file(path, &format!("{exit}\n{line}\n"));
+        // This has administrator rights and the folder is the user's: a link there must not choose what is written.
+        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), next_id()));
+        let in_link = path.parent().is_some_and(safe_names::is_link);
+        let file = if in_link { None } else { fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ok() };
+        if let Some(mut file) = file {
+            let written = file.write_all(format!("{exit}\n{line}\n").as_bytes());
+            drop(file);
+            if written.and_then(|()| fs::rename(&tmp, path)).is_err() { let _ = fs::remove_file(&tmp); }
+        }
     }
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}").and_then(|_| out.flush());
     exit
-}
-
-/// Generates a 128-bit hex nonce for reply files and temp files.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn random_hex_nonce() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut bytes = [0u8; 16];
-    let filled = {
-        #[cfg(windows)]
-        {
-            #[link(name = "bcrypt")]
-            unsafe extern "system" {
-                fn BCryptGenRandom(
-                    algorithm: *mut std::ffi::c_void,
-                    buffer: *mut u8,
-                    count: u32,
-                    flags: u32,
-                ) -> i32;
-            }
-            const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-            // SAFETY: writes 16 bytes into `bytes` using the OS CSPRNG.
-            unsafe {
-                BCryptGenRandom(
-                    std::ptr::null_mut(),
-                    bytes.as_mut_ptr(),
-                    bytes.len() as u32,
-                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-                ) == 0
-            }
-        }
-        #[cfg(unix)]
-        {
-            use std::io::Read;
-            fs::File::open("/dev/urandom")
-                .and_then(|mut f| f.read_exact(&mut bytes))
-                .is_ok()
-        }
-        #[cfg(not(any(windows, unix)))]
-        {
-            false
-        }
-    };
-    if !filled {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let pid = u64::from(std::process::id());
-        bytes[..8].copy_from_slice(&(nanos as u64 ^ seq.rotate_left(17)).to_le_bytes());
-        bytes[8..].copy_from_slice(&(pid ^ ((nanos >> 64) as u64).rotate_left(9)).to_le_bytes());
-    }
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        hex.push_str(&format!("{b:02x}"));
-    }
-    hex
-}
-
-fn is_symlink_or_reparse(path: &Path) -> Result<bool, std::io::Error> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_symlink() {
-        return Ok(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Writes `body` to `path` atomically without following symlinks or Windows reparse points.
-fn write_reply_file(path: &Path, body: &str) -> Result<(), String> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| "reply file must have a parent directory".to_string())?;
-    let parent_meta = fs::symlink_metadata(parent).map_err(|e| format!("reply dir unreadable: {e}"))?;
-    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-        return Err("reply dir is not a plain directory".into());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("reply dir must not be a reparse point".into());
-        }
-    }
-    if is_symlink_or_reparse(path).map_err(|e| format!("reply file check failed: {e}"))? {
-        return Err("reply file must not be a symlink or reparse point".into());
-    }
-
-    let mut attempt = 0;
-    let (tmp_path, mut tmp_file) = loop {
-        attempt += 1;
-        if attempt > 16 {
-            return Err("could not allocate unique temp file for reply".into());
-        }
-        let candidate = parent.join(format!(
-            ".meridian-reply-{}-{}.tmp",
-            std::process::id(),
-            random_hex_nonce()
-        ));
-        match fs::OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(format!("could not create temp reply file: {err}")),
-        }
-    };
-
-    let write_res = tmp_file
-        .write_all(body.as_bytes())
-        .and_then(|_| tmp_file.sync_all());
-    drop(tmp_file);
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("could not write temp reply file: {err}"));
-    }
-    if is_symlink_or_reparse(path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("reply file check failed: {e}")
-    })? {
-        let _ = fs::remove_file(&tmp_path);
-        return Err("reply file became a symlink or reparse point".into());
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!("could not publish reply file: {err}"));
-    }
-    Ok(())
 }
 
 /// Text without account names and folders of this PC.
@@ -384,7 +252,12 @@ fn without_paths(text: &str) -> String {
     static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s])[^"'<>|\r\n:;,*?()]*(?:<user>[^"'<>|\r\n:;,*?()]*)*"#).expect("fixed pattern")
     });
-    PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned()
+    // The same on Linux. It needs two parts, or "3 /6" would be one.
+    static POSIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(^|[\s"'(=\[])/(?:<user>|[^"'<>|\s:;,*?()/]+)(?:/(?:<user>|[^"'<>|\r\n:;,*?()/])*)+"#).expect("fixed pattern")
+    });
+    let text = PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned();
+    POSIX.replace_all(&text, "$1<path>").into_owned()
 }
 
 fn clean_strings(value: &mut Value) {
@@ -589,7 +462,8 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
     };
     let runs_dir = app_data_dir().join("runs");
     let _ = fs::create_dir_all(&runs_dir);
-    let reply_path = runs_dir.join(format!("elevate-{}-{}.reply", std::process::id(), random_hex_nonce()));
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let reply_path = runs_dir.join(format!("elevate-{}-{stamp}.reply", std::process::id()));
     let _ = fs::remove_file(&reply_path);
 
     let arg_line = elevated_kit_args(build, console, mcp, &reply_path)
@@ -598,7 +472,7 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut launcher = std::process::Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
+    let mut launcher = std::process::Command::new(hw_meta::windows_tool("powershell"));
     launcher
         .args([
             "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
@@ -1031,6 +905,13 @@ mod tests {
         assert_eq!(lines.next(), Some("0"));
         let parsed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
+        // A file with the name that was fixed before is not touched.
+        let other = dir.0.join("out.tmp");
+        fs::write(&other, "mine").unwrap();
+        answer_to(Some(&reply), Ok(started("r2", "slug", "Name", "both")));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+        assert!(fs::read_to_string(&reply).unwrap().contains("r2"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "no temporary file is left");
     }
 
     /// From a shell without administrator rights an elevated copy does the kit run. The command that was typed
@@ -1092,6 +973,8 @@ mod tests {
         assert_eq!(without_paths(r"Could not read D:\Game DEV\x\run.json: Access denied"), "Could not read <path>: Access denied");
         assert_eq!(without_paths(r#"at "\\server\share\a b", then"#), r#"at "<path>", then"#);
         assert_eq!(without_paths("zone 3/6 at 10:30, 59.9 fps"), "zone 3/6 at 10:30, 59.9 fps");
+        assert_eq!(without_paths("Could not read /home/someone/my kits/run.json: Permission denied"), "Could not read <path>: Permission denied");
+        assert_eq!(without_paths(r#"at "/mnt/games/x", see https://example.test/a/b"#), r#"at "<path>", see https://example.test/a/b"#);
         assert!(!without_paths(r"no C:\Users\someone here\AppData\x.log").contains("someone"));
     }
 
@@ -1243,23 +1126,5 @@ mod tests {
             monitor_child(&ctx, &mut child, &kit, &record).await;
             assert!(start.elapsed() < Duration::from_secs(30) && *ctx.abort_flag.lock().unwrap());
         });
-    }
-
-    #[test]
-    fn write_reply_file_writes_plain_file_and_rejects_symlink() {
-        let dir = build_repairs::ScratchFolder::new("cli-reply").unwrap();
-        let target = dir.0.join("elevate.reply");
-        write_reply_file(&target, "0\n{\"ok\":true}\n").unwrap();
-        assert_eq!(fs::read_to_string(&target).unwrap(), "0\n{\"ok\":true}\n");
-        let _ = fs::remove_file(&target);
-
-        #[cfg(unix)]
-        {
-            let victim = dir.0.join("victim.txt");
-            fs::write(&victim, "keep").unwrap();
-            std::os::unix::fs::symlink(&victim, &target).unwrap();
-            assert!(write_reply_file(&target, "1\noverwrite\n").is_err());
-            assert_eq!(fs::read_to_string(&victim).unwrap(), "keep");
-        }
     }
 }

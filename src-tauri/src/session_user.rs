@@ -47,6 +47,22 @@ fn pick(elevated: bool, own: Option<&str>, signed_in: Option<String>, folder_of:
     Some(SessionUser { account, local_app_data })
 }
 
+/// The data folder that the user's own settings tell, when it is below the profile folder without a link on the way.
+/// Else the usual one of the profile.
+#[cfg(windows)]
+fn in_profile(told: &str, profile: &str) -> Option<PathBuf> {
+    let profile = PathBuf::from(profile);
+    if !profile.is_absolute() || crate::safe_names::network_path_problem(&profile.to_string_lossy()).is_some() { return None; }
+    let below = |start: &str| {
+        let rest = told.get(start.len()..).filter(|_| told.get(..start.len()).is_some_and(|head| head.eq_ignore_ascii_case(start)))?;
+        crate::safe_names::inside(&profile, rest.strip_prefix('\\')?)
+    };
+    let usual = profile.join("AppData").join("Local");
+    [below(&profile.to_string_lossy()), Some(usual)].into_iter().flatten().find(|dir| {
+        dir.is_dir() && !dir.ancestors().take_while(|part| **part != profile).any(crate::safe_names::is_link)
+    })
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
@@ -131,16 +147,25 @@ mod win {
         }
     }
 
-    /// The LOCALAPPDATA Windows gave this signed-in user.
-    pub fn local_app_data_of(account: &str) -> Option<PathBuf> {
-        const USERS: *mut c_void = 0x8000_0003_u32 as i32 as isize as *mut c_void;
+    const MACHINE: *mut c_void = 0x8000_0002_u32 as i32 as isize as *mut c_void;
+    const USERS: *mut c_void = 0x8000_0003_u32 as i32 as isize as *mut c_void;
+
+    fn registry_text(root: *mut c_void, key: &str, name: &str) -> Option<String> {
         const TEXT_ONLY: u32 = 2;
-        let key = wide(&format!("{}\\Volatile Environment", sid_of(account)?));
         let mut data = [0u16; 1024];
         let mut bytes = std::mem::size_of_val(&data) as u32;
-        let status = unsafe { RegGetValueW(USERS, key.as_ptr(), wide("LOCALAPPDATA").as_ptr(), TEXT_ONLY, null_mut(), data.as_mut_ptr().cast(), &mut bytes) };
-        if status != 0 { return None; }
-        Some(PathBuf::from(unsafe { read_wide(data.as_ptr()) })).filter(|dir| dir.is_dir())
+        let status = unsafe { RegGetValueW(root, wide(key).as_ptr(), wide(name).as_ptr(), TEXT_ONLY, null_mut(), data.as_mut_ptr().cast(), &mut bytes) };
+        (status == 0).then(|| unsafe { read_wide(data.as_ptr()) })
+    }
+
+    /// The LOCALAPPDATA Windows gave this signed-in user. The user can write that value, and it is used with the rights
+    /// of an administrator, so it only counts inside the user's profile folder, which Windows keeps where only
+    /// administrators can change it.
+    pub fn local_app_data_of(account: &str) -> Option<PathBuf> {
+        let sid = sid_of(account)?;
+        let profile = registry_text(MACHINE, &format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}"), "ProfileImagePath")?;
+        let told = registry_text(USERS, &format!(r"{sid}\Volatile Environment"), "LOCALAPPDATA")?;
+        super::in_profile(&told, &profile)
     }
 }
 
@@ -169,6 +194,26 @@ mod tests {
         assert_eq!(pick(true, Some(r"PC\boss"), me(), |_| None), None, "unknown folder");
         assert_eq!(pick(true, Some(r"PC\boss"), me(), folder),
             Some(SessionUser { account: r"PC\me".into(), local_app_data: folder(r"PC\me").unwrap() }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_data_folder_has_to_be_in_the_profile() {
+        let dir = crate::build_repairs::ScratchFolder::new("profile").unwrap();
+        let (profile, other) = (dir.0.join("someone"), dir.0.join("other"));
+        let (usual, moved) = (profile.join("AppData").join("Local"), profile.join("Data"));
+        for folder in [&usual, &moved, &other] { std::fs::create_dir_all(folder).unwrap(); }
+        let ask = |told: &std::path::Path| in_profile(&told.to_string_lossy(), &profile.to_string_lossy());
+        assert_eq!(ask(&usual), Some(usual.clone()));
+        assert_eq!(ask(&moved), Some(moved.clone()), "another folder of the same profile");
+        for told in [other.clone(), profile.join("..").join("other"), std::path::PathBuf::from(r"\\server\share"), profile.join("gone")] {
+            assert_eq!(ask(&told), Some(usual.clone()), "{}", told.display());
+        }
+        let link = profile.join("link");
+        let made = std::process::Command::new(crate::hw_meta::windows_tool("cmd")).args(["/D", "/C", "mklink", "/J"]).arg(&link).arg(&other).output().unwrap();
+        assert!(made.status.success());
+        assert_eq!(ask(&link), Some(usual), "a link out of the profile");
+        std::fs::remove_dir(&link).unwrap();
     }
 
     #[test]

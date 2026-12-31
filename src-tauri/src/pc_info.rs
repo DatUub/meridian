@@ -2,14 +2,13 @@
 //! writes in `results\pc-info.json`: CPU, GPUs and drivers, RAM, Windows,
 //! laptop, PresentMon and kit date. No user name, PC name or serial numbers.
 
-use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::hw_meta::{gpu_names_match, hidden_command, nvidia_smi_path, run_with_timeout_for, utf8_script};
+use crate::hw_meta::{gpu_names_match, hidden_command, nvidia_smi_path, run_with_timeout_for, utf8_script, windows_tool};
 
 const WMI_QUERY: &str = r#"$ErrorActionPreference = 'SilentlyContinue'
 $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
@@ -185,7 +184,7 @@ fn real_gpus_first(gpus: Vec<GpuInfo>, nvidia_smi: Option<&str>) -> Vec<GpuInfo>
 }
 
 fn probe_wmi() -> Option<Base> {
-    let mut command = hidden_command(Path::new("powershell.exe"));
+    let mut command = hidden_command(&windows_tool("powershell"));
     command
         .arg("-NoProfile")
         .arg("-NonInteractive")

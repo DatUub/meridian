@@ -58,6 +58,10 @@ impl Runs {
         let mut held = self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(lock) = held.upgrade() { return Ok(lock); }
         fs::create_dir_all(&self.dir).map_err(unavailable)?;
+        // With the rights of an administrator but the folder of another user, that user must not choose where it writes.
+        if session_user::behind_elevation().is_some() && safe_names::is_link(&self.dir) {
+            return Err(unavailable(std::io::Error::other("the folder is a link")));
+        }
         let file = self.open(true).map_err(unavailable)?;
         // `is_held` takes the lock for an instant, so one refusal says nothing yet.
         for attempt in 0..10 {
@@ -156,7 +160,14 @@ impl Runs {
 
     /// Asks whoever flies this run to stop.
     pub(crate) fn request_cancel(&self, id: &str) -> std::io::Result<()> {
-        fs::write(self.dir.join(format!("{id}.cancel")), "")
+        // The id can come from the record of another process, and it becomes a file name.
+        if !safe_names::is_name(id) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "this is not the id of a run"));
+        }
+        match fs::OpenOptions::new().write(true).create_new(true).open(self.dir.join(format!("{id}.cancel"))) {
+            Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => Err(err),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -200,14 +211,24 @@ pub(crate) fn unix_now() -> u64 {
 
 /// Replaces the file in one step, so a reader never sees half of it. Windows refuses that while the file is being read.
 fn write_json(path: &Path, value: &Value) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, value.to_string())?;
+    // A new file each time. With one fixed name, a link put there in advance sent the text to another file.
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let number = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}-{number}-{}.tmp", std::process::id(), next_id()));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    if let Err(err) = std::io::Write::write_all(&mut file, value.to_string().as_bytes()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(file);
     let mut result = fs::rename(&tmp, path);
     for _ in 0..5 {
         if result.is_ok() { break; }
         std::thread::sleep(Duration::from_millis(20));
         result = fs::rename(&tmp, path);
     }
+    if result.is_err() { let _ = fs::remove_file(&tmp); }
     result
 }
 
@@ -275,6 +296,21 @@ mod tests {
         drop(again);
         assert!(other.elsewhere().is_none());
         other.acquire().unwrap();
+    }
+
+    #[test]
+    fn a_cancel_stays_in_the_folder_and_no_temporary_file_is_left() {
+        let (dir, one, other) = two();
+        let _lock = one.acquire().unwrap();
+        let record = one.begin("a", "freecam", "Build A", None, START);
+        record.save();
+        for id in ["", "..", "../x", r"..\x", "C:x", "a/b"] { assert!(other.request_cancel(id).is_err(), "{id:?}"); }
+        assert!(!dir.0.join("x.cancel").exists());
+        other.request_cancel("a").unwrap();
+        other.request_cancel("a").unwrap();
+        assert!(record.cancel_requested());
+        let names: Vec<String> = fs::read_dir(dir.0.join("runs")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(!names.iter().any(|name| name.ends_with(".tmp")), "{names:?}");
     }
 
     #[test]

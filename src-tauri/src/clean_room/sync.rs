@@ -18,18 +18,10 @@ pub(super) fn evaluate(measured: &str, complete: bool, frames: u64) -> GateVerdi
         r"a wait on the presenting queue was not met|held submission runs anyway|\bforced_wait\b"
     )
     .is_match(measured);
-    let rates = pattern!(
-        r"queues:\s*waits a present passed unmet per frame:\s*fence\s*([\d.]+),\s*memory value\s*([\d.]+)"
-    );
-    for line in measured.lines() {
-        for c in rates.captures_iter(line) {
-            e.bypass |= line[..c.get(0).unwrap().start()]
-                .to_ascii_uppercase()
-                .contains("WARN")
-                || [1usize, 2]
-                    .iter()
-                    .any(|&i| c[i].parse::<f64>().is_ok_and(|v| v > 0.0));
-        }
+    // Generic per-frame unmet-wait rate check: any non-zero fractional rate indicates a bypassed sync wait.
+    let wait_rates = pattern!(r"\bunmet_wait_rate\s*[:=]\s*([\d.]+)");
+    for c in wait_rates.captures_iter(measured) {
+        e.bypass |= c[1].parse::<f64>().is_ok_and(|v| v > 0.0);
     }
     let required = [e.waits, e.forced, e.presents];
     GateVerdict::decide(

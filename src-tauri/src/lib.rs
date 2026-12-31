@@ -51,11 +51,11 @@ mod results_csv;
 mod results_import;
 mod routes;
 mod run_record;
+mod safe_names;
 mod runner;
 mod saved_paths;
 mod session_user;
 mod setup_script;
-mod updater;
 mod verify;
 
 pub use cli::cli_main;
@@ -131,11 +131,12 @@ fn local_app_data() -> Option<PathBuf> {
         .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from))
 }
 
-/// Meridian was called Dora Bench, and `Benchmark Studio` before that. Who used it then keeps that folder, with the
+/// This program was called Benchmark Studio, Dora Bench and Meridian. Who used it then keeps that folder, with the
 /// settings, kits and results in it: the settings name kit folders by their full path, so nothing is moved or copied.
 fn own_folder(local: &Path, legacy: &str) -> PathBuf {
-    let (new, old) = (local.join("Meridian"), local.join(legacy));
-    if old.is_dir() && !new.join("projects.json").is_file() { old } else { new }
+    let (new, meridian, old) = (local.join("Macabre Bench Tool"), local.join("Meridian"), local.join(legacy));
+    if let Some(used) = [&new, &meridian].into_iter().find(|dir| dir.join("projects.json").is_file()) { return used.clone(); }
+    if old.is_dir() { old } else { new }
 }
 
 fn app_data_dir() -> PathBuf {
@@ -201,18 +202,12 @@ fn resolve_theme_background(value: &str, theme_dir: &Path) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("data:") || lower.starts_with("https://") || lower.starts_with("http://") {
+    if trimmed.get(..11).is_some_and(|start| start.eq_ignore_ascii_case("data:image/")) {
         return trimmed.to_string();
     }
-    let candidate = Path::new(trimmed);
-    if candidate.is_absolute() {
-        return file_to_data_url(candidate).unwrap_or_default();
-    }
-    if candidate.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
-        return String::new();
-    }
-    file_to_data_url(&theme_dir.join(candidate)).unwrap_or_default()
+    // A theme is a file from anybody. It names a picture beside it, and not one of the web, of another PC or from
+    // another folder of this one.
+    safe_names::inside(theme_dir, trimmed).and_then(|picture| file_to_data_url(&picture)).unwrap_or_default()
 }
 
 /// The theme of a new installation, and of settings that name a theme that is gone.
@@ -248,32 +243,32 @@ fn added_theme_seeds() -> [(&'static str, Value); 3] {
             "author": "ScikuVRC",
             "style": "macabre",
             "vars": {
-                "--bg-base": "#151311",
-                "--bg-panel": "#241f1b",
-                "--bg-sidebar": "#1b1815",
-                "--bg-field": "#1a1614",
-                "--border-subtle": "#584735",
-                "--text": "#f5e8d2",
-                "--muted": "#c9bba7",
-                "--dim": "#a09282",
-                "--accent": "#d8b784",
-                "--accent-soft": "rgba(216, 183, 132, 0.16)",
-                "--accent-bright": "#ecd3a6",
+                "--bg-base": "#0e0b09",
+                "--bg-panel": "#14100d",
+                "--bg-sidebar": "#0a0807",
+                "--bg-field": "#110d0a",
+                "--border-subtle": "#3a2f25",
+                "--text": "#efe3cc",
+                "--muted": "#b3a48c",
+                "--dim": "#958870",
+                "--accent": "#d8b676",
+                "--accent-soft": "rgba(216, 182, 118, 0.16)",
+                "--accent-bright": "#e6c88c",
                 "--accent-2": "#c2685a",
                 "--accent-3": "#dcb0bd",
-                "--glow-1": "rgba(134, 55, 46, 0.22)",
-                "--glow-2": "rgba(216, 183, 132, 0.08)",
-                "--cta-gradient": "linear-gradient(135deg, #86372e, #6f2a23)",
-                "--cta-solid": "#86372e",
-                "--cta-hover": "#a2493d",
-                "--cta-pressed": "#6f2a23",
+                "--glow-1": "rgba(176, 31, 31, 0.18)",
+                "--glow-2": "rgba(216, 182, 118, 0.08)",
+                "--cta-gradient": "linear-gradient(135deg, #b01f1f, #8c1717)",
+                "--cta-solid": "#b01f1f",
+                "--cta-hover": "#c92c2c",
+                "--cta-pressed": "#8c1717",
                 "--cta-text": "#fff2df",
                 "--green": "#bcccb0",
                 "--amber": "#eac18a",
-                "--red": "#ffb3a8",
+                "--red": "#ff8b7a",
                 "--info": "#adbbd6",
                 "--violet": "#dcb0bd",
-                "--frames-a": "#e08675",
+                "--frames-a": "#e2503f",
                 "--frames-b": "#adbbd6"
             }
         })),
@@ -322,6 +317,14 @@ fn added_theme_seeds() -> [(&'static str, Value); 3] {
     ]
 }
 
+/// The Crimson Macabre file as the app wrote it before its colours became darker. Nobody changed one like this.
+const FIRST_MACABRE_SHA256: &str = "0216797b09edb24898385dbad257899595d84add9052234944dd86d4622ade21";
+
+fn is_first_macabre(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    format!("{:x}", Sha256::digest(text.replace("\r\n", "\n"))) == FIRST_MACABRE_SHA256
+}
+
 fn write_theme(path: &Path, theme: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(theme).map_err(|e| e.to_string())?;
     fs::write(path, text + "\n").map_err(|e| e.to_string())
@@ -332,10 +335,10 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
     let has_json = fs::read_dir(dir).map_err(|e| e.to_string())?
         .flatten()
         .any(|entry| entry.path().extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("json")).unwrap_or(false));
-    // Folders from before these themes get them too. A file that is there stays as it is.
+    // Folders from before these themes get them too. A file that is there stays as it is, unless it is an old one of the app.
     for (filename, theme) in added_theme_seeds() {
         let path = dir.join(filename);
-        if !path.exists() { write_theme(&path, &theme)?; }
+        if !path.exists() || is_first_macabre(&path) { write_theme(&path, &theme)?; }
     }
     if has_json {
         return Ok(());
@@ -487,7 +490,7 @@ fn sha256_file(path: &Path) -> String {
     receipt::sha256_file(path).unwrap_or_default()
 }
 
-/// The kit's key in saved settings, its folder name in the assets and beside Meridian.exe, and its name in the app.
+/// The kit's key in saved settings, its folder name in the assets and beside Macabre-Bench-Tool.exe, and its name in the app.
 const KIT_KEY: &str = "activity-kit";
 const KIT_DIR: &str = "activity-kit";
 const KIT_ZIP: &str = "activity-kit.zip";
@@ -734,7 +737,7 @@ async fn nvidia_heap_state(slug: String) -> Value {
 fn run_elevated_heap_helper(cli: &Path, exe: &str, mb: u32) -> Result<(), String> {
     let arg_line = format!("heap set --exe {} --mb {}", crate::cli::quote_windows_arg(exe), mb);
     let script = "try { $p = Start-Process -FilePath $env:MERIDIAN_ELEVATE_EXE -Verb RunAs -WindowStyle Hidden -ArgumentList $env:MERIDIAN_ELEVATE_ARGS -PassThru -Wait -ErrorAction Stop; exit $p.ExitCode } catch { exit 1223 }";
-    let mut launcher = Command::new("powershell.exe");
+    let mut launcher = Command::new(hw_meta::windows_tool("powershell"));
     no_window(&mut launcher)
         .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
         .env("MERIDIAN_ELEVATE_EXE", cli)
@@ -780,7 +783,7 @@ fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
         let cli = std::env::current_exe().ok()
             .and_then(|path| path.parent().map(|dir| dir.join("meridian-cli.exe")))
             .filter(|path| path.is_file())
-            .ok_or_else(|| "meridian-cli.exe was not found beside Meridian.exe, so the UAC prompt cannot be opened.".to_string())?;
+            .ok_or_else(|| "meridian-cli.exe was not found beside Macabre-Bench-Tool.exe, so the UAC prompt cannot be opened.".to_string())?;
         if let Err(message) = run_elevated_heap_helper(&cli, &exe_text, mb) {
             return Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": message}));
         }
@@ -828,7 +831,7 @@ fn detect_nvidia_gpu() -> bool {
     }
     #[cfg(windows)]
     {
-        let mut cmd = Command::new("powershell");
+        let mut cmd = Command::new(hw_meta::windows_tool("powershell"));
         cmd.args([
             "-NoProfile",
             "-NonInteractive",
@@ -992,7 +995,7 @@ fn active_project<'a>(state: &'a Value) -> &'a Value {
 }
 
 /// The kit folder of a project. With no root set (the default), this is the activity-kit
-/// folder shipped next to Meridian.exe in the release zip, used in place.
+/// folder shipped next to Macabre-Bench-Tool.exe in the release zip, used in place.
 fn project_root(project: &Value) -> PathBuf {
     let root = project.get("root").and_then(|v| v.as_str()).unwrap_or("");
     if root.trim().is_empty() {
@@ -1038,7 +1041,7 @@ fn kit_roots_in(project: &Value, exe_dir: Option<&Path>, kits_base: &Path) -> Ve
     roots
 }
 
-/// After an update from kit 4 the kit folder beside Meridian.exe is a new one: gives its config.ps1 the game and work
+/// After an update from kit 4 the kit folder beside Macabre-Bench-Tool.exe is a new one: gives its config.ps1 the game and work
 /// folder that the kit's Setup saved in the old folder, where the new one has none.
 fn carry_over_kit_settings(exe_dir: &Path) {
     let configs = OLD_KIT_DIRS.iter().map(|dir| exe_dir.join(dir).join("config.ps1"));
@@ -1107,7 +1110,7 @@ fn build_source_in(project: &Value, item: &Value, slug: &str, places: impl FnOnc
     }
     let (root, work) = places();
     if !work.as_os_str().is_empty() {
-        let info_path = work.join("build-info").join(format!("{}.json", slug));
+        let info_path = work.join("build-info").join(format!("{}.json", safe_names::for_path(slug)));
         if let Ok(text) = fs::read_to_string(&info_path) {
             if let Ok(info) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
                 if let Some(source) = info.get("source").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
@@ -1141,7 +1144,8 @@ fn bundled_assets_places(project: &Value, from_source: bool) -> Vec<PathBuf> {
     if let Ok(value) = std::env::var("BENCH_STUDIO_ROOT") {
         if !value.trim().is_empty() { candidates.push(PathBuf::from(value).join("assets")); }
     }
-    if let Some(value) = project.get("assets_root").and_then(|v| v.as_str()) {
+    // Only for work on the source: the scripts of this folder are started, and a saved setting must not choose them.
+    if let Some(value) = project.get("assets_root").and_then(|v| v.as_str()).filter(|_| from_source) {
         if !value.trim().is_empty() { candidates.push(PathBuf::from(value)); }
     }
     // The release zip puts activity-kit\ right next to the exe: it wins over a source checkout.
@@ -1430,7 +1434,7 @@ async fn stop_guard_processes(stop_root: &Path, roots: &[PathBuf], run_time: Dur
     #[cfg(windows)]
     {
         let script = stop_programs_script(roots, run_time.as_secs() + 5);
-        let _ = no_window_async(&mut tokio::process::Command::new("powershell"))
+        let _ = no_window_async(&mut tokio::process::Command::new(hw_meta::windows_tool("powershell")))
             .args(["-NoProfile", "-Command", &script])
             .output().await;
     }
@@ -1670,7 +1674,7 @@ fn resolve_build_folder(project: &Value, roots: &std::cell::OnceCell<Vec<PathBuf
             return display_path(folder);
         }
     }
-    if slug.is_empty() || slug.contains(['/', '\\']) || slug == ".." {
+    if !safe_names::is_name(slug) {
         return String::new();
     }
     for root in roots.get_or_init(|| kit_roots(project)) {
@@ -1714,6 +1718,7 @@ fn own_account() -> Option<String> {
 /// J and says "invalid syntax" to Y. So after a refused Y the letter is asked from choice.exe, which prints the two
 /// of this Windows as "[J,N]?". `$LASTEXITCODE` is that of takeown, not that of the question.
 const TAKE_OWNERSHIP_PS: &str = r#"function Take-Ownership([string]$p) {
+    if (-not $all) { takeown /F $p 2>&1 | Out-Null; return }
     takeown /F $p /R /D Y 2>&1 | Out-Null
     $code = $LASTEXITCODE
     if ($code -ne 0) {
@@ -1721,6 +1726,35 @@ const TAKE_OWNERSHIP_PS: &str = r#"function Take-Ownership([string]$p) {
         if ($yes -ne 'Y') { takeown /F $p /R /D $yes 2>&1 | Out-Null; $code = $LASTEXITCODE }
     }
     $global:LASTEXITCODE = $code
+}
+"#;
+
+/// takeown and icacls go through a link to another folder, and changed the owner and the rights of all in there: with
+/// administrator rights, a link in a results folder was enough for any folder of this PC. So a folder is only given to
+/// them whole when nothing below it is a link. Otherwise, and when a part cannot be read yet, it is done alone, and
+/// then each thing in it that is no link. `$all` tells the two apart. `$Do` gets the path in `$p`.
+const PLAIN_TREE_PS: &str = r#"function Test-Link([string]$p) {
+    try { return [bool]([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) } catch { return $true }
+}
+function Test-PlainTree([string]$p) {
+    $todo = New-Object System.Collections.Stack
+    $todo.Push($p)
+    while ($todo.Count) {
+        try { $below = @((New-Object IO.DirectoryInfo ([string]$todo.Pop())).GetFileSystemInfos()) } catch { return $false }
+        foreach ($one in $below) {
+            if ($one.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+            if ($one -is [IO.DirectoryInfo]) { $todo.Push($one.FullName) }
+        }
+    }
+    return $true
+}
+function Invoke-NoLinks([string]$p, [scriptblock]$Do) {
+    if (Test-Link $p) { return }
+    $all = (Test-Path -LiteralPath $p -PathType Container) -and (Test-PlainTree $p)
+    & $Do
+    if ($all -or -not (Test-Path -LiteralPath $p -PathType Container)) { return }
+    try { $below = @([IO.Directory]::GetFileSystemEntries($p)) } catch { return }
+    foreach ($one in $below) { Invoke-NoLinks $one $Do }
 }
 "#;
 
@@ -1749,15 +1783,22 @@ fn powershell_quoted(text: &str) -> String {
 fn reset_kit_permissions_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let existing: Vec<String> = paths.iter()
         .filter(|path| path.exists() && may_repair_permissions(path))
-        .map(|path| powershell_quoted(&path.to_string_lossy()))
+        .map(|path| powershell_quoted(&without_links(path)))
         .collect();
     if existing.is_empty() { return String::new(); }
     format!(
-        "{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n}}",
-        TAKE_OWNERSHIP_PS,
+        "{}{}$admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\nforeach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Invoke-NoLinks $p {{\n    if ($admin) {{ try {{ Take-Ownership $p; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: takeown failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: takeown failed for $p ($($_.Exception.Message))\" }} }}\n    try {{ {}; if ($LASTEXITCODE -ne 0) {{ Write-Warning \"permission reset: icacls failed for $p (exit $LASTEXITCODE)\" }} }} catch {{ Write-Warning \"permission reset: icacls failed for $p ($($_.Exception.Message))\" }}\n    }}\n}}",
+        TAKE_OWNERSHIP_PS, PLAIN_TREE_PS,
         existing.join(","),
         elevated_repair_grant_line(account)
     )
+}
+
+/// The folder that `path` leads to, as the check of it (`may_repair_permissions`) saw it. What the scripts get is no
+/// link itself, so one that is put in its place later is not followed.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn without_links(path: &Path) -> String {
+    fs::canonicalize(path).map_or_else(|_| path.to_string_lossy().into_owned(), |real| display_path(&real))
 }
 
 /// Whether a permission reset may run on this folder. It changes the owner and the rights of everything below,
@@ -1779,7 +1820,7 @@ fn may_repair_permissions(folder: &Path) -> bool {
 fn reset_kit_permissions(paths: &[PathBuf]) {
     let script = reset_kit_permissions_script(paths, current_user_account().as_deref());
     if script.is_empty() { return; }
-    match no_window(&mut Command::new("powershell"))
+    match no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(script)
         .stdin(std::process::Stdio::null())
@@ -1816,7 +1857,7 @@ fn share_own_kit(root: &Path, kits_base: &Path, account: Option<&str>) -> Result
     let Some(account) = account.map(str::trim).filter(|account| !account.is_empty()) else {
         return Err(format!("no account to give access to {}", display_path(root)));
     };
-    let done = no_window(&mut Command::new("icacls")).arg(root).arg("/grant").arg(format!("{account}:(OI)(CI)F")).arg("/Q")
+    let done = no_window(&mut Command::new(hw_meta::windows_tool("icacls"))).arg(root).arg("/grant").arg(format!("{account}:(OI)(CI)F")).arg("/Q")
         .stdin(std::process::Stdio::null()).output()
         .map_err(|err| format!("could not start icacls for {}: {}", display_path(root), err))?;
     if done.status.success() { return Ok(()); }
@@ -1906,9 +1947,12 @@ fn utf16le_base64(text: &str) -> String {
 fn elevated_repair_grant_line(account: Option<&str>) -> String {
     match account {
         Some(user) if !user.trim().is_empty() => {
-            format!("icacls $p /grant {} /T /C /L /Q 2>&1 | Out-Null", powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
+            let grant = powershell_quoted(&format!("{}:(OI)(CI)F", user.trim()));
+            // A file alone takes no rights for things below it.
+            let alone = powershell_quoted(&format!("{}:F", user.trim()));
+            format!("if ($all) {{ icacls $p /grant {grant} /T /C /Q 2>&1 | Out-Null }} elseif (Test-Path -LiteralPath $p -PathType Container) {{ icacls $p /grant {grant} /C /Q 2>&1 | Out-Null }} else {{ icacls $p /grant {alone} /C /Q 2>&1 | Out-Null }}")
         }
-        _ => "icacls $p /reset /T /C /L /Q 2>&1 | Out-Null".to_string(),
+        _ => "if ($all) { icacls $p /reset /T /C /Q 2>&1 | Out-Null } else { icacls $p /reset /C /Q 2>&1 | Out-Null }".to_string(),
     }
 }
 
@@ -1918,11 +1962,11 @@ fn elevated_repair_grant_line(account: Option<&str>) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn elevated_repair_script(paths: &[PathBuf], account: Option<&str>) -> String {
     let quoted: Vec<String> = paths.iter()
-        .map(|path| powershell_quoted(&path.to_string_lossy()))
+        .map(|path| powershell_quoted(&without_links(path)))
         .collect();
     format!(
-        "{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n}}\nWrite-Host 'Permission reset finished.'",
-        TAKE_OWNERSHIP_PS,
+        "{}{}foreach ($p in @({})) {{\n    if (-not (Test-Path -LiteralPath $p)) {{ continue }}\n    Invoke-NoLinks $p {{\n    Take-Ownership $p\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('takeown failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    {}\n    if ($LASTEXITCODE -ne 0) {{ Write-Warning ('icacls failed for ' + $p + ' (exit ' + $LASTEXITCODE + ')') }}\n    }}\n}}\nWrite-Host 'Permission reset finished.'",
+        TAKE_OWNERSHIP_PS, PLAIN_TREE_PS,
         quoted.join(","),
         elevated_repair_grant_line(account)
     )
@@ -1941,10 +1985,10 @@ fn run_elevated_permission_reset(paths: &[PathBuf]) -> Result<(), String> {
     let account = current_user_account();
     let inner = elevated_repair_script(paths, account.as_deref());
     let outer = format!(
-        "Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'",
-        utf16le_base64(&inner)
+        "$p = Start-Process {} -Verb RunAs -Wait -PassThru -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode",
+        windows_powershell_ps(), utf16le_base64(&format!("{ELEVATED_START_PS}{inner}"))
     );
-    let output = no_window(&mut Command::new("powershell"))
+    let output = no_window(&mut Command::new(hw_meta::windows_tool("powershell")))
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"])
         .arg(&outer)
         .stdin(std::process::Stdio::null())
@@ -1984,7 +2028,7 @@ fn results_fallback_root(kit_root: &Path) -> PathBuf {
     hasher.update(kit_root.to_string_lossy().to_ascii_lowercase().as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     let old = base_local.join("DoraBench");
-    let own = if old.is_dir() { old } else { base_local.join("Meridian") };
+    let own = [old, base_local.join("Meridian")].into_iter().find(|dir| dir.is_dir()).unwrap_or_else(|| base_local.join("Macabre Bench Tool"));
     own.join("results").join(format!("{}-{}", base, &digest[..8]))
 }
 
@@ -2132,12 +2176,23 @@ fn add_log_user_script(account_sid: &str) -> String {
 #[cfg_attr(not(windows), allow(dead_code))]
 const PROMPT_CANCELLED: i32 = 1223;
 
+/// The first line of a script that gets administrator rights: its commands and programs come from Windows only. The
+/// first place for modules is a folder of the user otherwise, where every program of the user can put one.
+#[cfg_attr(not(windows), allow(dead_code))]
+const ELEVATED_START_PS: &str = "$env:PSModulePath = Join-Path $PSHOME 'Modules'; $env:PATH = [Environment]::SystemDirectory\n";
+
+/// The full path of Windows PowerShell as text of a script. For a bare name the registry of the user has a say too.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn windows_powershell_ps() -> String {
+    format!("'{}'", hw_meta::windows_tool("powershell").to_string_lossy().replace('\'', "''"))
+}
+
 /// Runs `script` with administrator rights and ends with its exit code.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ask_windows_script(script: &str) -> String {
     format!(
-        "try {{ $p = Start-Process \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
-        utf16le_base64(script), PROMPT_CANCELLED
+        "try {{ $p = Start-Process {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+        windows_powershell_ps(), utf16le_base64(&format!("{ELEVATED_START_PS}{script}")), PROMPT_CANCELLED
     )
 }
 
@@ -2155,7 +2210,7 @@ async fn allow_without_admin() -> Value {
             return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
         };
         let outer = ask_windows_script(&add_log_user_script(&sid));
-        let done = no_window(&mut Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
+        let done = no_window(&mut Command::new(hw_meta::windows_tool("powershell"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
             Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Macabre Bench Tool can run benchmarks without administrator rights."),
@@ -2235,7 +2290,7 @@ fn project_builds(project: &Value) -> Vec<Value> {
         let qid = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let name = item.get("name").and_then(|v| v.as_str()).unwrap_or(slug);
         let mut revision = item.get("revision").and_then(|v| v.as_str()).unwrap_or("latest").to_string();
-        let info_path = work.join("build-info").join(format!("{}.json", slug));
+        let info_path = work.join("build-info").join(format!("{}.json", safe_names::for_path(slug)));
         let info = fs::read_to_string(&info_path).ok().and_then(|t| serde_json::from_str::<Value>(t.trim_start_matches('\u{feff}')).ok());
         let mut exe_path = item.get("exe_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let mut status = "QUEUED";
@@ -2247,10 +2302,10 @@ fn project_builds(project: &Value) -> Vec<Value> {
             if exe_path.is_empty() {
                 let run_exe = info.get("runExe").and_then(|v| v.as_str()).unwrap_or("");
                 if !run_exe.is_empty() {
-                    let candidate = work.join(format!("{}-run", slug)).join(run_exe);
+                    let candidate = safe_names::inside(&work.join(format!("{}-run", safe_names::for_path(&slug))), run_exe).unwrap_or_default();
                     if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
                 } else if let Some(exe_hint) = info.get("exe").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                    let candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                    let candidate = safe_names::inside(&work.join(format!("{}-src", safe_names::for_path(&slug))), exe_hint).unwrap_or_default();
                     if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
                 }
             }
@@ -2292,12 +2347,12 @@ fn project_builds(project: &Value) -> Vec<Value> {
                         let ready = info.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                         let run_exe = info.get("runExe").and_then(|v| v.as_str()).unwrap_or("");
                         let mut exe_path = if run_exe.is_empty() { String::new() } else {
-                            let candidate = work.join(format!("{}-run", slug)).join(run_exe);
+                            let candidate = safe_names::inside(&work.join(format!("{}-run", safe_names::for_path(&slug))), run_exe).unwrap_or_default();
                             if candidate.is_file() { candidate.to_string_lossy().to_string() } else { String::new() }
                         };
                         if exe_path.is_empty() {
                             if let Some(exe_hint) = info.get("exe").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-                                let candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                                let candidate = safe_names::inside(&work.join(format!("{}-src", safe_names::for_path(&slug))), exe_hint).unwrap_or_default();
                                 if candidate.is_file() { exe_path = candidate.to_string_lossy().to_string(); }
                             }
                         }
@@ -2381,7 +2436,7 @@ fn queue_rows(project: &Value) -> Vec<Value> {
         }).collect()
 }
 
-fn command_output_with_timeout(program: &str, args: &[&str], timeout_ms: u64) -> Option<String> {
+fn command_output_with_timeout(program: &Path, args: &[&str], timeout_ms: u64) -> Option<String> {
     let mut child = no_window(&mut Command::new(program))
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -2536,11 +2591,16 @@ fn amd_memory_mb_for(values: &[Value], wanted: Option<&str>) -> Option<f64> {
     }
 }
 
+/// The tool of a graphics driver, by its full path on Windows.
+fn gpu_tool(name: &str) -> Option<PathBuf> {
+    if cfg!(windows) && name == "nvidia-smi" { hw_meta::nvidia_smi_path() } else { hw_meta::installed_tool(name) }
+}
+
 fn probe_gpu_memory_mb_for(wanted: Option<&str>) -> Option<f64> {
     static NVIDIA_OUT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let nvidia_out = NVIDIA_OUT.get_or_init(|| {
         command_output_with_timeout(
-            "nvidia-smi",
+            &gpu_tool("nvidia-smi")?,
             &["--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             2500,
         )
@@ -2555,7 +2615,7 @@ fn probe_gpu_memory_mb_for(wanted: Option<&str>) -> Option<f64> {
         (0..=3)
             .filter_map(|index| {
                 let index = index.to_string();
-                command_output_with_timeout("amd-smi", &["metric", "--gpu", &index, "--mem-usage", "--json"], 2000)
+                command_output_with_timeout(&gpu_tool("amd-smi")?, &["metric", "--gpu", &index, "--mem-usage", "--json"], 2000)
             })
             .filter_map(|out| serde_json::from_str::<Value>(out.trim_start_matches('\u{feff}')).ok())
             .collect()
@@ -2572,7 +2632,7 @@ fn probe_gpu_memory_mb_for(wanted: Option<&str>) -> Option<f64> {
     {
         let ps_script = r#"$k=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0*' -Name HardwareInformation.qwMemorySize -ErrorAction SilentlyContinue | Sort-Object { $_.'HardwareInformation.qwMemorySize' } -Descending | Select-Object -First 1; if($k){ [math]::Round([double]$k.'HardwareInformation.qwMemorySize'/1MB) }"#;
         let out = command_output_with_timeout(
-            "powershell",
+            &hw_meta::windows_tool("powershell"),
             &["-NoProfile", "-NonInteractive", "-Command", ps_script],
             4000,
         )?;
@@ -2994,7 +3054,7 @@ fn read_result_zip(path: &Path) -> Option<ResultZip> {
 fn read_result_zip_within(path: &Path, most: u64) -> Option<ResultZip> {
     let file = fs::File::open(path).ok()?;
     let mut archive = zip::ZipArchive::new(file).ok()?;
-    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
     let mut data = ResultZip::default();
     let mut discovered: Vec<PassData> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
@@ -3727,10 +3787,16 @@ fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
     let background_image = project.get("background_image").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let background_image_data = if background_image.is_empty() {
         String::new()
-    } else if background_image.starts_with("data:") || background_image.starts_with("https://") || background_image.starts_with("http://") {
+    } else if background_image.starts_with("data:image/") {
         background_image.clone()
+    } else if background_image.contains("://") || safe_names::network_path_problem(&background_image).is_some() {
+        String::new()
     } else {
-        file_to_data_url(Path::new(&background_image)).unwrap_or_default()
+        let allowed_dir = app_data_dir().join("backgrounds");
+        match (fs::canonicalize(&allowed_dir), fs::canonicalize(Path::new(&background_image))) {
+            (Ok(root), Ok(file)) if file.starts_with(&root) => file_to_data_url(&file).unwrap_or_default(),
+            _ => String::new(),
+        }
     };
     let background_dim = project.get("background_dim").and_then(|v| v.as_f64()).unwrap_or(0.90);
     let background_blur = project.get("background_blur").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -3755,9 +3821,7 @@ fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
         "memory_timings": state["memory_timings"].as_str().unwrap_or(""),
         "cliPath": tool_beside("meridian-cli"),
         "mcpPath": tool_beside("meridian-mcp"),
-        "beta_updates": beta_updates_enabled(state),
         "animate_launcher": true,
-        "update_channel": if beta_updates_enabled(state) { "beta" } else { "stable" },
         "statePath": state_path().to_string_lossy(),
     })
 }
@@ -3884,18 +3948,14 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
         if let Ok(mut kept) = RIGHT.lock() { *kept = stamp.clone(); }
         None
     };
+    // Only the file that the kit is made for. Another one was started and asked for its version, with the rights of
+    // this app, which are often those of an administrator.
     if sha256_file(file) == PRESENTMON_SHA256 { return found_right(); }
-    // Another version: the kit accepts each 2.x by the first line of its help.
-    let help = no_window(Command::new(file).arg("--help").stdin(std::process::Stdio::null())).output();
-    let is_2x = help.is_ok_and(|out| [out.stderr, out.stdout].iter().any(|text| {
-        String::from_utf8_lossy(text).lines().find(|line| !line.trim().is_empty()).is_some_and(|line| line.starts_with("PresentMon 2."))
-    }));
-    if is_2x { return found_right(); }
-    Some(format!("{} is not Intel PresentMon 2. {}", display_path(file), fix))
+    Some(format!("{} is not the Intel PresentMon 2.6.1 of the kit. {}", display_path(file), fix))
 }
 
 /// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
-pub(crate) const NO_CAPTURE_RIGHT: &str = "Macabre Bench Tool cannot record frame times without administrator rights. Close it, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
+pub(crate) const NO_CAPTURE_RIGHT: &str = "Macabre Bench Tool cannot record frame times without administrator rights. Close it, right-click Macabre-Bench-Tool.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
 
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
 #[cfg(windows)]
@@ -4097,9 +4157,14 @@ fn apply_project_settings(st: &mut Value, payload: &Value) -> String {
                 "telemetry_enabled" => {}
                 // Of the PC, so for all projects.
                 "memory_timings" => st["memory_timings"] = json!(value.as_str().and_then(hw_meta::clean_timings).unwrap_or_default()),
-                _ => {
-                    st["projects"][idx][key.as_str()] = value.clone();
+                // The text fields of Settings (`settings_data`). Nothing else: a page could set every value of the
+                // project before, also those that say which files are started or deleted.
+                "build_dir" | "game" | "source" | "ref" | "presentmon" | "zip_output" => {
+                    if let Some(text) = value.as_str().filter(|text| safe_names::network_path_problem(text).is_none()) {
+                        st["projects"][idx][key.as_str()] = json!(text);
+                    }
                 }
+                _ => eprintln!("[settings] Not saved, because it is no setting: {}", key.chars().filter(|c| !c.is_control()).take(60).collect::<String>()),
             }
         }
     }
@@ -4144,22 +4209,6 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Telemetry enabled" } else { "Telemetry disabled" };
-    let state_data = full_state(project, &st, live_status(&state), message);
-    Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
-}
-
-pub(crate) fn beta_updates_enabled(state: &Value) -> bool {
-    state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(false)
-}
-
-#[tauri::command]
-fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
-    let _change = changing_state();
-    let mut st = read_state();
-    st["beta_updates"] = json!(enabled);
-    write_state(&st)?;
-    let project = active_project(&st);
-    let message = if enabled { "Beta updates enabled" } else { "Beta updates disabled" };
     let state_data = full_state(project, &st, live_status(&state), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
@@ -4284,21 +4333,27 @@ fn new_queue_item(project: &Value, slug: &str, name: &str, revision: &str, kit: 
 /// second pasted build or as a moving HEAD/latest reference. Keep refs safe for
 /// the Windows kit's catalog and command-line argument handling.
 fn browser_build_entry(url: &str, tag: &str) -> Result<(String, String), String> {
-    let url = url.trim().trim_end_matches('/');
-    if !(url.starts_with("https://") || url.starts_with("http://"))
-        || url.chars().any(|c| c.is_whitespace() || matches!(c, ',' | '|' | '"' | '\\'))
-    {
-        return Err("Invalid repository URL.".to_string());
-    }
-    let valid = !tag.is_empty()
-        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '+' | '@'))
-        && !tag.contains("..")
-        && !tag.ends_with('.')
-        && tag.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"));
-    if !valid {
-        return Err("This release tag cannot be safely passed to the build tools. Use an explicit commit instead.".to_string());
-    }
-    Ok((url.to_string(), format!("refs/tags/{}", tag)))
+    let url = safe_names::repository(url)?;
+    if let Some(problem) = safe_names::version_problem(tag) { return Err(problem); }
+    Ok((url, format!("refs/tags/{}", tag)))
+}
+
+/// The builds of a pasted text, as `(address, version)`. One that git may not get refuses the whole text, so nobody
+/// thinks that it was added. A line that is no address at all is skipped, as before.
+fn pasted_build_entries(text: &str) -> Result<Vec<(String, String)>, String> {
+    text.split(['\n', '\r', ','])
+        .map(|entry| entry.trim().trim_end_matches('/'))
+        .filter(|entry| ["http://", "https://", "git@"].iter().any(|start| entry.get(..start.len()).is_some_and(|found| found.eq_ignore_ascii_case(start))))
+        .map(|entry| {
+            let (url, version) = normalize_build_entry(entry);
+            let problem = |message: String| format!("{}: {message}", entry.chars().take(120).collect::<String>());
+            let url = safe_names::repository(&url).map_err(problem)?;
+            match safe_names::version_problem(&version).filter(|_| !version.is_empty()) {
+                Some(message) => Err(problem(message)),
+                None => Ok((url, version)),
+            }
+        })
+        .collect()
 }
 
 #[tauri::command]
@@ -4311,13 +4366,12 @@ fn add_builds_batch(text: String, tag: Option<String>) -> Result<Value, String> 
             Err(message) => return Ok(json!({"ok": false, "message": message})),
         }
     } else {
-        text.split(|c| c == '\n' || c == '\r' || c == ',')
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty() && (s.starts_with("http://") || s.starts_with("https://") || s.starts_with("git@")))
-            .map(|entry| normalize_build_entry(&entry))
-            .collect()
+        match pasted_build_entries(&text) {
+            Ok(entries) => entries,
+            Err(message) => return Ok(json!({"ok": false, "message": message})),
+        }
     };
-    if entries.is_empty() {
+    if entries.is_empty() || entries.iter().any(|(url, reference)| !forge_browser::valid_source(url, reference)) {
         return Ok(json!({"ok": false, "message": "Paste at least one HTTPS Git or release URL."}));
     }
     let mut added = 0usize;
@@ -4374,6 +4428,7 @@ fn local_build_program(folder: &Path) -> Result<PathBuf, String> {
 
 #[tauri::command]
 fn import_local_build(path: String) -> Result<Value, String> {
+    if let Some(message) = safe_names::network_path_problem(&path) { return Ok(json!({"ok": false, "message": message})); }
     let target = PathBuf::from(path.trim());
     if !target.exists() {
         return Ok(json!({"ok": false, "message": format!("Path not found: {}", target.display())}));
@@ -4611,6 +4666,7 @@ fn folder_to_open(path: &str) -> Result<(String, Option<String>), String> {
     if text.is_empty() { return Err("No folder path set.".to_string()); }
     let wanted = Path::new(&text);
     if !wanted.is_absolute() || text.contains('"') { return Err(format!("Not a folder path: {}", text)); }
+    if let Some(problem) = safe_names::network_path_problem(&text) { return Err(problem); }
     if wanted.is_dir() { return Ok((text, None)); }
     let missing = || format!("Folder not found: {}", text);
     let parent = wanted.parent().filter(|parent| parent.is_dir()).ok_or_else(missing)?;
@@ -4632,6 +4688,7 @@ fn checked_result_zip(path: &str) -> Result<String, String> {
     if !target.is_absolute() || !is_zip_path(&target) || text.contains('"') {
         return Err(format!("Not a results ZIP: {}", text));
     }
+    if let Some(problem) = safe_names::network_path_problem(&text) { return Err(problem); }
     if !target.is_file() {
         return Err(format!("No ZIP found: {}", text));
     }
@@ -4643,7 +4700,7 @@ fn checked_result_zip(path: &str) -> Result<String, String> {
 #[cfg(windows)]
 fn explorer_command(target: &str, select: bool) -> Command {
     use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new("explorer");
+    let mut cmd = Command::new(hw_meta::windows_tool("explorer"));
     if select {
         cmd.raw_arg(format!("/select,\"{}\"", target));
     } else {
@@ -4751,6 +4808,7 @@ fn add_kit_for(state: &AppState, path: Option<String>) -> Result<Value, String> 
         return Ok(json!({"ok": false, "message": "Kit folder path required."}));
     };
     if let Err(message) = kit_list_is_free(state) { return Ok(json!({"ok": false, "message": message})); }
+    if let Some(message) = safe_names::network_path_problem(&path) { return Ok(json!({"ok": false, "message": message})); }
     let p = PathBuf::from(path);
     if !p.is_dir() {
         return Ok(json!({"ok": false, "message": "Kit folder not found."}));
@@ -4822,24 +4880,24 @@ fn resolve_executable_path(project: &Value, item: &Value, slug: &str) -> String 
     }
     let work = work_dir(project);
     if !work.as_os_str().is_empty() {
-        let info_path = work.join("build-info").join(format!("{}.json", slug));
+        let info_path = work.join("build-info").join(format!("{}.json", safe_names::for_path(slug)));
         if let Ok(text) = fs::read_to_string(&info_path) {
             if let Ok(info) = serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')) {
                 let run_exe = info.get("runExe").and_then(|v| v.as_str()).unwrap_or("");
                 if !run_exe.is_empty() {
-                    let candidate = work.join(format!("{}-run", slug)).join(run_exe);
+                    let candidate = safe_names::inside(&work.join(format!("{}-run", safe_names::for_path(&slug))), run_exe).unwrap_or_default();
                     if candidate.is_file() {
                         return candidate.to_string_lossy().to_string();
                     }
                 }
                 if let Some(exe_hint) = info.get("exe").and_then(|v| v.as_str()) {
                     if let Some(name) = Path::new(exe_hint).file_name() {
-                        let candidate = work.join(format!("{}-run", slug)).join(name);
+                        let candidate = work.join(format!("{}-run", safe_names::for_path(slug))).join(name);
                         if candidate.is_file() {
                             return candidate.to_string_lossy().to_string();
                         }
                     }
-                    let src_candidate = work.join(format!("{}-src", slug)).join(exe_hint);
+                    let src_candidate = safe_names::inside(&work.join(format!("{}-src", safe_names::for_path(&slug))), exe_hint).unwrap_or_default();
                     if src_candidate.is_file() {
                         return src_candidate.to_string_lossy().to_string();
                     }
@@ -4939,6 +4997,7 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }
     $tools = [ordered]@{
         takeown = {
+            if (-not $all) { takeown.exe /F $folder /A; return }
             takeown.exe /F $folder /R /A /D Y
             $code = $LASTEXITCODE
             if ($code -ne 0) {
@@ -4949,10 +5008,34 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
             }
             $global:LASTEXITCODE = $code
         }
-        icacls  = { icacls.exe $folder /reset /T /C /L /Q }
+        icacls  = { if ($all) { icacls.exe $folder /reset /T /C /Q } else { icacls.exe $folder /reset /C /Q } }
     }
-    foreach ($folder in $Paths) {
-        if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
+    $isLink = {
+        param($path)
+        try { [bool]([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) } catch { $true }
+    }
+    # Both tools go through a link to another folder and change all in there. So a folder is only given to them whole
+    # when nothing below it is a link and all of it can be read. Otherwise it is done alone, and then what is in it.
+    $isPlain = {
+        param($path)
+        $todo = New-Object System.Collections.Stack
+        $todo.Push($path)
+        while ($todo.Count) {
+            try { $below = @((New-Object IO.DirectoryInfo ([string]$todo.Pop())).GetFileSystemInfos()) } catch { return $false }
+            foreach ($one in $below) {
+                if ($one.Attributes -band [IO.FileAttributes]::ReparsePoint) { return $false }
+                if ($one -is [IO.DirectoryInfo]) { $todo.Push($one.FullName) }
+            }
+        }
+        $true
+    }
+    $todoFolders = New-Object System.Collections.Queue
+    foreach ($path in $Paths) { if ($path) { $todoFolders.Enqueue($path) } }
+    while ($todoFolders.Count) {
+        $folder = [string]$todoFolders.Dequeue()
+        if (-not (Test-Path -LiteralPath $folder) -or (& $isLink $folder)) { continue }
+        $isFolder = Test-Path -LiteralPath $folder -PathType Container
+        $all = $isFolder -and (& $isPlain $folder)
         foreach ($tool in $tools.Keys) {
             $problem = ''
             try {
@@ -4960,6 +5043,9 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
                 if ($LASTEXITCODE -ne 0) { $problem = "exit code $LASTEXITCODE" }
             } catch { $problem = $_.Exception.Message }
             if ($problem) { Write-Warning "Permission reset: $tool on $folder did not work ($problem)" }
+        }
+        if ($isFolder -and -not $all) {
+            try { foreach ($one in [IO.Directory]::GetFileSystemEntries($folder)) { $todoFolders.Enqueue($one) } } catch { }
         }
     }
 }"#;
@@ -5110,7 +5196,7 @@ fn patch_start_bench_nvidia_heap_text(original: &str) -> String {
     }
     let env_anchor = "$env:BENCH_RUN_CODE = $Code\n";
     let env_replacement = "$env:BENCH_RUN_CODE = $Code\nif ($NvidiaHeapMb -gt 0) { $env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb }\n";
-    if !text.contains("BENCH_NVIDIA_HEAP_MB") && text.contains(env_anchor) {
+    if !text.contains("$env:BENCH_NVIDIA_HEAP_MB = [string]$NvidiaHeapMb") && text.contains(env_anchor) {
         text = text.replacen(env_anchor, env_replacement, 1);
     }
     let hashtable_anchor = "        $a = @{ Name = $next.Name; Play = (Resolve-Kit $f[1]); Proc = $f[2]; WorldTimeout = [int]$f[5]; Console = $next.Console }\n";
@@ -5296,7 +5382,7 @@ fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: 
         return "Linux source builds require Python 3, Git and Cargo.".to_string();
     }
     if root.as_os_str().is_empty() {
-        return "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe".to_string();
+        return "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Macabre-Bench-Tool.exe".to_string();
     }
     let mut message = format!("Activity Kit setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
@@ -5547,7 +5633,7 @@ fn setup_write_targets(root: &Path, work_dir: &Path, slug: &str) -> Vec<(&'stati
     vec![
         ("the kit's builds folder", root.join("builds")),
         ("the kit folder (queue.txt)", root.to_path_buf()),
-        ("the build work folder", work_dir.join(slug)),
+        ("the build work folder", work_dir.join(&*safe_names::for_path(slug))),
     ]
 }
 
@@ -5780,6 +5866,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     if target_slug.is_empty() {
         return prepare_fail(item_id.as_deref(), "No queued build selected.".to_string());
     }
+    if let Some(problem) = safe_names::name_problem(&target_slug) { return prepare_fail(item_id.as_deref(), problem); }
     let exe_path = resolve_executable_path(&project, &item, &target_slug);
     let kit_raw = item.get("test_kit").and_then(|v| v.as_str())
         .or_else(|| project.get("test_kit").and_then(|v| v.as_str())).unwrap_or(KIT_KEY);
@@ -5835,6 +5922,10 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let root = run_kit_root(&project);
     #[cfg(windows)]
     if session_user::is_admin() {
+        // The build of this run could change the flight program before a later flight starts it.
+        if let Ok(tool) = runner::locate(&project, std::env::current_exe().ok().as_deref()) {
+            if let Err(err) = runner::hold_for_admin(&tool.exe) { return prepare_fail(item_id.as_deref(), err); }
+        }
         if let Err(err) = share_own_kit(&root, &app_data_dir().join("kits"), current_user_account().as_deref()) {
             log_permission_reset_warning(err);
         }
@@ -5867,14 +5958,14 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let mut command = {
         let runner = root.join("Start-Bench.ps1");
         if !runner.is_file() {
-            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe.".to_string());
+            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Macabre-Bench-Tool.exe.".to_string());
         }
         eprintln!(
             "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
             if script_has_permission_reset(&runner) { "active" } else { "unavailable" },
             runner.display()
         );
-        let mut command = tokio::process::Command::new("powershell");
+        let mut command = tokio::process::Command::new(hw_meta::windows_tool("powershell"));
         command.args(["-NoProfile", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File"]).arg(runner);
         command.args(runner_args_for_build(&target_slug, build_config.nvidia_heap_mb));
         hide_powershell_console(&mut command);
@@ -5957,6 +6048,19 @@ fn linux_config_str(kit_root: &Path, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
+}
+
+/// Whether a kit's settings may name this file as Proton. It is started as a program, so it has to be called `proton`
+/// and lie in a folder where Steam keeps them, in any Steam library, and never in the kit itself.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_steam_proton(file: &Path, kit_root: &Path) -> bool {
+    let (Ok(real), Ok(kit)) = (fs::canonicalize(file), fs::canonicalize(kit_root)) else { return false };
+    let parts: Vec<&str> = real.iter().filter_map(|part| part.to_str()).collect();
+    let in_steam = match parts.as_slice() {
+        [.., "steamapps", "common", _, "proton"] | [.., "compatibilitytools.d", _, "proton"] => true,
+        _ => false,
+    };
+    in_steam && !real.starts_with(kit)
 }
 
 /// Checks the game path on Linux: uses Meridian's Settings value if set, else `linux.game_exe`
@@ -6479,7 +6583,7 @@ fn stale_setup_version(info_text: &str) -> Option<String> {
 }
 
 fn build_info_path(work: &Path, slug: &str) -> PathBuf {
-    work.join("build-info").join(format!("{}.json", slug))
+    work.join("build-info").join(format!("{}.json", safe_names::for_path(slug)))
 }
 
 /// A run that waits for Build to refresh a setup an older kit made.
@@ -6550,8 +6654,8 @@ fn append_hw_meta(zip_path: &Path) -> Result<bool, String> {
         let file = fs::File::open(zip_path).map_err(|e| e.to_string())?;
         let archive = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
         let present = archive.file_names().any(|name| {
-            Path::new(name).file_name().and_then(|s| s.to_str())
-                .map(|base| base.eq_ignore_ascii_case("hw-meta.json")).unwrap_or(false)
+            name.ok().and_then(|n| Path::new(n.as_ref()).file_name().and_then(|s| s.to_str())
+                .map(|base| base.eq_ignore_ascii_case("hw-meta.json"))).unwrap_or(false)
         });
         if present { return Ok(false); }
     }
@@ -6598,7 +6702,11 @@ fn finalize_result_zip(zip_path: &Path) -> (Vec<String>, Option<Value>) {
         None => (stem.clone(), String::new()),
     };
     let status = data.as_ref().map(result_run_status).filter(|s| !s.is_empty()).unwrap_or_else(|| "Unknown".to_string());
-    let gate = data.as_ref().and_then(|d| receipt::parse_gate_receipt(&d.gate));
+    let gate = data.as_ref().and_then(|d| {
+        let mut gate = d.gate.clone();
+        receipt::apply_parity(&mut gate, &d.fair);
+        receipt::parse_gate_receipt(&gate)
+    });
     let commit = Some(commit.as_str()).filter(|c| !c.is_empty());
     match receipt::write_ready_marker(zip_path, &build, commit, None, &status, data.is_some(), gate.as_ref()) {
         Ok(marker) => {
@@ -7001,7 +7109,7 @@ fn clear_old_stop(kit_root: &Path) -> Result<Option<String>, String> {
 fn begin_record(kind: &str, slug: &str, name: &str, console: Option<freecam::Console>) -> RunRecord {
     let started = memguard::utc_now_rfc3339();
     let stamp: String = started.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    run_record::runs().begin(&format!("{kind}-{stamp}-{slug}"), kind, name, console.map(|console| console.id()), &started)
+    run_record::runs().begin(&format!("{kind}-{stamp}-{}", safe_names::for_path(slug)), kind, name, console.map(|console| console.id()), &started)
 }
 
 /// Decides whether a new run may start. Callers hold the `build_active` lock while checking and starting.
@@ -7392,7 +7500,7 @@ fn requeue_unpaused(project: &mut Value) {
 /// Ends a process and everything it started.
 #[cfg(windows)]
 async fn kill_tree(pid: u32) {
-    let _ = no_window_async(&mut tokio::process::Command::new("taskkill"))
+    let _ = no_window_async(&mut tokio::process::Command::new(hw_meta::windows_tool("taskkill")))
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .output().await;
 }
@@ -7503,12 +7611,28 @@ fn enqueue_build(slug: String) -> Result<Value, String> {
 }
 
 
+/// The check of a build's name, address and version in the kit's setup.ps1, for kits from before it.
+const SOURCE_CHECK_PS: &str = r#"# The name, the address and the version of a build get into paths and onto git's command line, and the catalog can be
+# from anybody. Without this check a version that starts with "-" is an option to git, and one with a space is two
+# arguments. Git may only use https, and ssh for people who have a key: its other protocols can start programs.
+function Assert-SafeSource($b) {
+    if ($b.Name -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { throw "the build's name '$($b.Name)' cannot be used for files (letters, digits, '.', '_' and '-' only)." }
+    if ($b.Url -cnotmatch '\A(?i:https)://[A-Za-z0-9][A-Za-z0-9._~:/%+@=&?#-]*\z' -and
+        $b.Url -cnotmatch '\Agit@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9._~/][A-Za-z0-9._~/-]*\z') { throw "'$($b.Url)' is not an https address of a repository." }
+    if ($b.Version -and ($b.Version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._/+@-]*\z' -or $b.Version.Contains('..'))) { throw "'$($b.Version)' is not a version that git may get." }
+    $env:GIT_ALLOW_PROTOCOL = 'https:ssh'
+}
+"#;
+
 /// Gives the source-fetch step of an older kit's setup.ps1 the current clone
 /// safety before Meridian ports it into `.dora-build-<slug>.ps1`: clone into
 /// `<build>-src.tmp`, remove a stale temp clone, rename into place only after
 /// `git clone` exits 0, rename an invalid `<build>-src` to `<build>-src.broken-<stamp>`
 /// instead of failing, and warn when the kit path is under OneDrive. Anchor based and
 /// idempotent: a setup that already carries the fixes is returned unchanged.
+///
+/// It also gets the check of what goes to git (`SOURCE_CHECK_PS`), for the build's own entry and for the tags that the
+/// repository names.
 fn patch_setup_source_safety(original: &str) -> String {
     let had_crlf = original.contains("\r\n");
     let mut text = original.replace("\r\n", "\n");
@@ -7517,6 +7641,11 @@ fn patch_setup_source_safety(original: &str) -> String {
     if text.contains(old_fetch) {
         text = text.replace(old_fetch, new_fetch);
     }
+    let fetch = "function Get-Source($b) {\n";
+    if !text.contains("function Assert-SafeSource(") && text.contains(fetch) {
+        text = text.replacen(fetch, &format!("{SOURCE_CHECK_PS}{fetch}    Assert-SafeSource $b\n"), 1);
+    }
+    text = text.replace("if ($_ -match 'refs/tags/(.+)$') { $Matches[1] }", "if ($_ -cmatch 'refs/tags/([A-Za-z0-9][A-Za-z0-9._/+@-]*)$') { $Matches[1] }");
     let onedrive_anchor = "if (-not [Environment]::Is64BitOperatingSystem) { Fail 'This needs 64-bit Windows 10 or 11.' }\n";
     let onedrive_block = "if (-not [Environment]::Is64BitOperatingSystem) { Fail 'This needs 64-bit Windows 10 or 11.' }\nif ($Kit -like '*\\OneDrive\\*') {\n    Warn 'The kit path is under OneDrive. Cloud sync can lock .git files and cause incomplete clones.'\n    Warn 'Move the kit to a normal local folder, for example C:\\activity-kit, before Setup.'\n}\n";
     if !text.contains("*\\OneDrive\\*") && text.contains(onedrive_anchor) {
@@ -7559,7 +7688,7 @@ fn write_build_queue_entry(root: &Path, slug: &str, entry: &str) -> Result<(), S
 }
 
 fn setup_build_command(script_path: &Path, cwd: &Path, work_dir: &Path, slug: &str, ref_text: &str, queue_path: &Path, extra_env: Option<(&str, &str)>) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new("powershell");
+    let mut cmd = tokio::process::Command::new(hw_meta::windows_tool("powershell"));
     cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(script_path);
     cmd.env("DORA_BUILD_ID", slug)
         .env("DORA_BUILD_REF", ref_text)
@@ -7653,9 +7782,22 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         .or_else(|| card.get("revision").and_then(|v| v.as_str()))
         .unwrap_or("latest").to_string();
     let source = build_source_for(&project, &item, &slug);
+    let requested = refresh.as_ref().map(|(_, r)| &r.version).unwrap_or(&revision);
+    if session_user::is_admin() {
+        return Ok(json!({"ok": false, "message": "Building runs programs of the build's makers, so it is not done with administrator rights. Close the app and start it normally, without \"Run as administrator\"."}));
+    }
+    if !forge_browser::valid_source(&source, requested) {
+        return Ok(json!({"ok": false, "message": "The build needs an HTTPS address of a repository and a valid version (a tag, branch or commit)."}));
+    }
     if let Some(reason) = blocked_build_reason(&slug, &name, &source) {
         return Ok(json!({"ok": false, "message": reason}));
     }
+    // Checked again here: the settings and the kit's catalog can have entries from before the check, or from others.
+    let version = refresh.as_ref().map_or(revision.as_str(), |(_, refresh)| refresh.version.as_str());
+    let problem = safe_names::name_problem(&slug)
+        .or_else(|| if source.trim().is_empty() { None } else { safe_names::repository(&source).err() })
+        .or_else(|| if version.is_empty() { None } else { safe_names::version_problem(version) });
+    if let Some(message) = problem { return Ok(json!({"ok": false, "message": message})); }
     let root = project_root(&project);
     let work_dir = work_dir(&project);
     let assets_root_opt = find_bundled_assets_root(&project);
@@ -7710,10 +7852,16 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
                 return Ok(json!({"ok": false, "message": format!("No source URL is recorded for {}. Add it as a repository URL before building.", name)}));
             }
             if let Some(parent) = catalog_path.parent() { let _ = fs::create_dir_all(parent); }
-            let display = name.replace('|', " ").replace(['\r', '\n'], " ");
+            let clean_field = |raw: &str| raw.replace('|', " ").replace(['\r', '\n', '\0'], " ").trim().to_string();
+            let safe_slug = clean_field(&slug);
+            let safe_source = clean_field(source.trim());
+            if safe_slug.is_empty() || safe_slug != slug.trim() || safe_source.is_empty() || safe_source != source.trim() {
+                return Ok(json!({"ok": false, "message": "Build slug or source URL contains characters that are not allowed in catalog.txt."}));
+            }
+            let display = clean_field(&name);
             let mut updated = existing_catalog;
             if !updated.is_empty() && !updated.ends_with('\n') { updated.push('\n'); }
-            updated.push_str(&format!("{}|{}|{}||{}|auto\n", slug, display, source.trim(), "NVIDIA, AMD"));
+            updated.push_str(&format!("{}|{}|{}||{}|auto\n", safe_slug, display, safe_source, "NVIDIA, AMD"));
             if let Err(err) = fs::write(&catalog_path, updated) {
                 return Ok(json!({"ok": false, "message": format!("Could not add build to kit catalog: {}", err)}));
             }
@@ -7746,6 +7894,9 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
         let has_viper = effective_root.join("scripts").join("viper-link.ps1").is_file();
         // An older kit's setup.ps1 gets the clone safety fixes while Meridian ports it into the build script.
         let effective_setup_source = patch_setup_source_safety(&effective_setup_source);
+        if !effective_setup_source.contains("Confirm-CommunityBuild $b.Url $ref") {
+            return Ok(json!({"ok":false,"message":"Refresh the Activity Kit before building. Source protection is missing."}));
+        }
         let script_body = match setup_script::unattended(&effective_setup_source, has_viper) {
             Ok(text) => text,
             Err(err) => {
@@ -7914,6 +8065,20 @@ async fn start_build_with_sink(app: Arc<dyn flight_backend::EventSink>, state: &
     Ok(json!({"ok": true, "message": format!("Building {}: watch Live Console for progress.", name)}))
 }
 
+/// Writes `<stem>.<extension>` into the folder, or `<stem> (2)` and so on when there is one: never over a file of the user.
+fn write_new(folder: &Path, stem: &str, extension: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    let mut last = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+    for number in 1..1000 {
+        let path = folder.join(if number == 1 { format!("{stem}.{extension}") } else { format!("{stem} ({number}).{extension}") });
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => return std::io::Write::write_all(&mut file, bytes).map(|_| path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => last = err,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last)
+}
+
 /// Exports results_screen.png of the imported run at `path`, or of the newest import that has one without `path`.
 #[tauri::command]
 fn export_results_png(path: Option<String>) -> Value {
@@ -7930,15 +8095,19 @@ fn export_results_png(path: Option<String>) -> Value {
         if !p.is_file() { continue; }
         let Ok(file) = fs::File::open(&p) else { continue; };
         let Ok(mut archive) = zip::ZipArchive::new(file) else { continue; };
-        let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+        let names: Vec<String> = archive.file_names().filter_map(|n| n.ok().map(|s| s.into_owned())).collect();
         for name in names {
             if Path::new(&name).file_name().and_then(|s| s.to_str()) != Some("results_screen.png") {
                 continue;
             }
-            if let Ok(mut entry) = archive.by_name(&name) {
+            if let Ok(entry) = archive.by_name(&name) {
+                // A ZIP can come from anybody, and a small one can unpack to more than the memory of the PC.
+                const MOST: u64 = 64 << 20;
                 let mut buf = Vec::new();
-                if std::io::Read::read_to_end(&mut entry, &mut buf).is_ok() {
-                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results").to_string();
+                if std::io::Read::read_to_end(&mut std::io::Read::take(entry, MOST + 1), &mut buf).is_ok() && buf.len() as u64 <= MOST
+                    && buf.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("results");
+                    let stem: String = stem.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
                     found = Some((stem, buf));
                     break;
                 }
@@ -7962,10 +8131,10 @@ fn export_results_png(path: Option<String>) -> Value {
         out_dir = app_data_dir();
         let _ = fs::create_dir_all(&out_dir);
     }
-    let out_path = out_dir.join(format!("{}_results_screen.png", stem));
-    if let Err(err) = fs::write(&out_path, &bytes) {
-        return json!({"ok": false, "message": format!("Could not write PNG: {}", err)});
-    }
+    let out_path = match write_new(&out_dir, &format!("{}_results_screen", stem), "png", &bytes) {
+        Ok(path) => path,
+        Err(err) => return json!({"ok": false, "message": format!("Could not write PNG: {}", err)}),
+    };
     if let Some(parent) = out_path.parent() {
         let _ = start_explorer(&display_path(parent));
     }
@@ -7976,26 +8145,32 @@ fn export_results_png(path: Option<String>) -> Value {
     })
 }
 
-#[tauri::command]
-fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Value, String> {
+/// Copies a picture that the user chose into the app's own folder. Only pictures there are shown.
+fn keep_background(path: &str, bg_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(message) = safe_names::network_path_problem(path) { return Err(message.to_string()); }
     let src = PathBuf::from(path.trim());
-    if !src.is_file() {
-        return Ok(json!({"ok": false, "message": format!("Image not found: {}", src.display())}));
-    }
+    if !src.is_file() { return Err(format!("Image not found: {}", src.display())); }
     let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
     if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        return Ok(json!({"ok": false, "message": "Unsupported image type. Use .png, .jpg, .jpeg or .webp."}));
+        return Err("Unsupported image type. Use .png, .jpg, .jpeg or .webp.".to_string());
     }
-    let bg_dir = app_data_dir().join("backgrounds");
-    if let Err(err) = fs::create_dir_all(&bg_dir) {
-        return Ok(json!({"ok": false, "message": format!("Could not create backgrounds folder: {}", err)}));
-    }
+    fs::create_dir_all(bg_dir).map_err(|err| format!("Could not create backgrounds folder: {}", err))?;
     let digest = sha256_file(&src);
     let short = if digest.len() >= 12 { &digest[..12] } else { digest.as_str() };
     let dest = bg_dir.join(format!("{}.{}", short, ext));
-    if let Err(err) = fs::copy(&src, &dest) {
-        return Ok(json!({"ok": false, "message": format!("Could not copy image: {}", err)}));
+    // The picture can be the kept one itself.
+    if !dest.is_file() || sha256_file(&dest) != digest {
+        fs::copy(&src, &dest).map_err(|err| format!("Could not copy image: {}", err))?;
     }
+    Ok(dest)
+}
+
+#[tauri::command]
+fn set_background_image(path: String, state: State<'_, AppState>) -> Result<Value, String> {
+    let dest = match keep_background(&path, &app_data_dir().join("backgrounds")) {
+        Ok(dest) => dest,
+        Err(message) => return Ok(json!({"ok": false, "message": message})),
+    };
     let _change = changing_state();
     let mut st = read_state();
     let idx = active_index(&st);
@@ -8131,7 +8306,6 @@ pub fn run() {
     if let Some(dir) = exe_dir() { carry_over_kit_settings(&dir); }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
             settle_interrupted_rows();
@@ -8143,6 +8317,7 @@ pub fn run() {
                 }
             }
             hw_meta::warm_up_in_background();
+            #[cfg(debug_assertions)]
             if let Ok(dir) = std::env::var("BENCH_STUDIO_PREVIEW_DIR") {
                 if !dir.trim().is_empty() {
                     let path = PathBuf::from(dir);
@@ -8181,7 +8356,6 @@ pub fn run() {
             get_telemetry_enabled,
             set_telemetry_enabled,
             set_mcp_flights,
-            set_beta_updates,
             list_builds,
             forge_browser::browse_forge_builds,
             forge_browser::forge_repo_details,
@@ -8216,11 +8390,9 @@ pub fn run() {
             open_themes_folder,
             issue_report::prepare_issue_report,
             issue_report::open_issue_page,
-            updater::check_for_app_update,
-            updater::install_app_update,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Meridian")
+        .expect("error while building Macabre Bench Tool")
         .run(|_app, event| match event {
             tauri::RunEvent::ExitRequested { .. } => app_diag_log("run exit requested"),
             tauri::RunEvent::Exit => app_diag_log("run exit"),
@@ -8261,13 +8433,6 @@ mod tests {
     }
 
     #[test]
-    fn beta_updates_default_off_until_enabled() {
-        assert!(!beta_updates_enabled(&json!({})));
-        assert!(!beta_updates_enabled(&json!({"beta_updates": false})));
-        assert!(beta_updates_enabled(&json!({"beta_updates": true})));
-    }
-
-    #[test]
     fn theme_folders_get_the_light_themes_and_keep_edited_files() {
         let dir = std::env::temp_dir().join(format!("meridian-theme-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -8285,6 +8450,28 @@ mod tests {
         seed_theme_files(&dir).unwrap();
         assert_eq!(files(&dir), ["crimson-macabre.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
         assert_eq!(fs::read_to_string(dir.join("seafoam.json")).unwrap(), "mine");
+
+        // The first Crimson Macabre gets the new colours, but not when somebody changed it.
+        let file = dir.join("crimson-macabre.json");
+        let new = fs::read_to_string(&file).unwrap();
+        let mut first = new.clone();
+        for (now, before) in [
+            ("--bg-base\": \"#0e0b09", "--bg-base\": \"#151311"), ("--bg-panel\": \"#14100d", "--bg-panel\": \"#241f1b"),
+            ("--bg-sidebar\": \"#0a0807", "--bg-sidebar\": \"#1b1815"), ("--bg-field\": \"#110d0a", "--bg-field\": \"#1a1614"),
+            ("#3a2f25", "#584735"), ("#efe3cc", "#f5e8d2"), ("#b3a48c", "#c9bba7"), ("#958870", "#a09282"), ("#d8b676", "#d8b784"),
+            ("216, 182, 118", "216, 183, 132"), ("#e6c88c", "#ecd3a6"), ("rgba(176, 31, 31, 0.18)", "rgba(134, 55, 46, 0.22)"),
+            ("#b01f1f", "#86372e"), ("#c92c2c", "#a2493d"), ("#8c1717", "#6f2a23"), ("#ff8b7a", "#ffb3a8"), ("#e2503f", "#e08675"),
+        ] {
+            assert!(first.contains(now), "{now}");
+            first = first.replace(now, before);
+        }
+        fs::write(&file, first.replace('\n', "\r\n")).unwrap();
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), new);
+        let changed = first.replace("#151311", "#151312");
+        fs::write(&file, &changed).unwrap();
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8337,6 +8524,32 @@ mod tests {
         let _ = finalize_result_zip(&zip_path);
         let entries_after = zip::ZipArchive::new(fs::File::open(&zip_path).unwrap()).unwrap().len();
         assert_eq!(entries_before, entries_after);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_result_zip_marks_a_completed_passing_run_publishable() {
+        let dir = std::env::temp_dir().join(format!("dora-finalize-pass-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+        let zip_path = dir.join("passed_run.zip");
+        let gates = json!({
+            "G1": {"status": "PASS"}, "G2": {"status": "PASS"},
+            "G3": {"status": "PASS"}, "G4": {"status": "PASS"},
+            "Item5": {"status": "PASS"}, "Parity": {"status": "PASS"}
+        });
+        write_test_zip(&zip_path, &[
+            ("gate_receipt.json", json!({"overall": "PASS", "runStatus": "COMPLETED", "gates": gates, "parity": {"status": "PASS", "consoleValuesHeld": true}}).to_string()),
+            ("run_summary.json", json!({"overallStatus": "COMPLETED"}).to_string()),
+            ("build-info.json", json!({"name": "demo", "commit": "0123456789abcdef"}).to_string()),
+        ]);
+
+        let (notes, _) = finalize_result_zip(&zip_path);
+        assert!(notes.iter().any(|n| n.contains("publishable yes")), "{:?}", notes);
+        let marker: Value = serde_json::from_str(&fs::read_to_string(dir.join("passed_run.ready")).expect("ready marker")).expect("marker json");
+        assert_eq!(marker["verdict"], "PASS");
+        assert_eq!(marker["status"], "Completed");
+        assert_eq!(marker["publishable"], true);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -8682,7 +8895,7 @@ mod tests {
         assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
 
         let message = setup_missing_message(Path::new(""), None, &[]);
-        assert!(message.contains("activity-kit folder next to Meridian.exe"));
+        assert!(message.contains("activity-kit folder next to Macabre-Bench-Tool.exe"));
     }
 
     #[test]
@@ -9136,11 +9349,12 @@ mod tests {
         assert!(presentmon_file_problem(&file).unwrap().contains("missing"));
         let system = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
         fs::copy(system.join("whoami.exe"), &file).unwrap();
-        assert!(presentmon_file_problem(&file).unwrap().contains("is not Intel PresentMon 2"));
-        // The same program with another hash, as a newer 2.x would have.
-        let mut newer = fs::read(repo_assets().join(KIT_DIR).join("tools/PresentMon.exe")).unwrap();
-        newer.push(0);
-        fs::write(&file, newer).unwrap();
+        assert!(presentmon_file_problem(&file).unwrap().contains("is not the Intel PresentMon 2.6.1"));
+        // The same program with one byte more: it says "PresentMon 2." of itself, and that does not count.
+        let right = fs::read(repo_assets().join(KIT_DIR).join("tools/PresentMon.exe")).unwrap();
+        fs::write(&file, [right.as_slice(), &[0]].concat()).unwrap();
+        assert!(presentmon_file_problem(&file).unwrap().contains("is not the Intel PresentMon 2.6.1"));
+        fs::write(&file, right).unwrap();
         assert_eq!(presentmon_file_problem(&file), None);
     }
 
@@ -9193,7 +9407,7 @@ mod tests {
     fn what_an_earlier_try_wrote_is_not_kept_for_the_next_kit_run() {
         let tmp = TestDir::new("old-oom");
         let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/run_bench.ps1")).unwrap().replace("\r\n", "\n");
-        let start = bundled.find("function Reset-BenchAttemptState").unwrap();
+        let start = bundled.find("function Remove-WithoutLinks(").unwrap();
         let part = &bundled[start..start + bundled[start..].find("\nfunction Pre {").unwrap()];
         // Brackets in the folder name are wildcards to PowerShell.
         let out = tmp.path().join("larp [1]-ss");
@@ -9256,6 +9470,102 @@ mod tests {
             "larp-6a9850 0 VICTORY_ASYNC_PIPELINES=0".into(), "notqfv 0 VICTORY_ASYNC_PIPELINES=0".into()]);
     }
 
+    /// Runs `script` in Windows PowerShell from a file with a byte order mark, and gives back all that it wrote.
+    #[cfg(windows)]
+    fn run_script(dir: &Path, script: &str) -> String {
+        let file = dir.join("test.ps1");
+        fs::write(&file, format!("\u{feff}[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false\n{script}\n")).unwrap();
+        let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file).output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr)).replace("\r\n", "\n")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_gives_git_only_plain_addresses_and_versions() {
+        let tmp = TestDir::new("safe-source");
+        let sources = [("a", "https://example.test/a/b", "v1.0", true), ("a", "git@example.test:a/b.git", "", true), ("a", "HTTPS://example.test/a", "refs/tags/v1", true),
+            ("..", "https://example.test/a", "", false), ("a'b", "https://example.test/a", "", false), ("a", "http://example.test/a", "", false),
+            ("a", "ext::sh x", "", false), ("a", "https://example.test/a --upload-pack=x", "", false), ("a", "https://example.test/a", "--upload-pack=x", false),
+            ("a", "https://example.test/a", "v1 -x", false), ("a", "https://example.test/a", "v1..v2", false), ("a", "-x", "", false)];
+        let calls: String = sources.iter().map(|(name, url, version, _)| format!(
+            "try {{ Assert-SafeSource ([pscustomobject]@{{ Name = {}; Url = {}; Version = {} }}); 'yes' }} catch {{ 'no' }}\n",
+            powershell_quoted(name), powershell_quoted(url), powershell_quoted(version))).collect();
+        let said = run_script(tmp.path(), &format!("{SOURCE_CHECK_PS}{calls}$env:GIT_ALLOW_PROTOCOL"));
+        let expected: Vec<&str> = sources.iter().map(|(.., good)| if *good { "yes" } else { "no" }).chain(["https:ssh"]).collect();
+        assert_eq!(said.lines().collect::<Vec<_>>(), expected);
+    }
+
+    /// The text that the administrator's window runs, made by the kit with stand-ins for the names in it.
+    #[cfg(windows)]
+    #[test]
+    fn the_administrator_restart_runs_nothing_out_of_a_name() {
+        let tmp = TestDir::new("elevated-names");
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("Start-Bench.ps1")).unwrap().replace("\r\n", "\n");
+        let start = bundled.find("    # Only validated values go into the base64 payload").unwrap();
+        let part = &bundled[start..start + bundled[start..].find("    $encoded = ").unwrap()];
+        let said = run_script(tmp.path(), &format!(r#"
+Get-ChildItem Env: | Where-Object {{ $_.Name -like 'BENCH_*' }} | ForEach-Object {{ Remove-Item "Env:$($_.Name)" }}
+$bad = 'x' + (@(0x27, 0x2018, 0x2019, 0x201A, 0x201B | ForEach-Object {{ [string][char]$_ + '; $script:ran = 1; ' + [char]$_ }}) -join '')
+$psExe = 'Show-Arguments'; $elevLog = Join-Path $PSScriptRoot 'log.txt'; $donePath = Join-Path $PSScriptRoot 'done.txt'
+$env:BENCH_BUILD_NAME = $bad; $Code = $bad; $Only = $bad
+$dir = Join-Path $PSScriptRoot 'kit'; $null = New-Item -ItemType Directory $dir
+. {rights}
+{part}
+$script:ran = 0; $env:BENCH_BUILD_NAME = ''; $env:BENCH_OTHER = 'x'
+function Show-Arguments {{ $script:got = $args; $global:LASTEXITCODE = 0 }}
+. ([scriptblock]::Create(($wrapper -replace 'exit \$rc\s*$', '')))
+"ran $script:ran"
+"env $($env:BENCH_BUILD_NAME -ceq $bad) [$env:BENCH_OTHER]"
+"arguments $(@($script:got | Where-Object {{ $_ -ceq $bad }}).Count)"
+"done $((Get-Content -LiteralPath $donePath -Raw).Trim())"
+"#, rights = powershell_quoted(&repo_assets().join(KIT_DIR).join("scripts/lower_rights.ps1").to_string_lossy())));
+        assert_eq!(said, "ran 0\nenv True []\narguments 2\ndone 0\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_kit_starts_no_presentmon_that_is_not_the_known_one() {
+        let tmp = TestDir::new("kit-presentmon");
+        let kit = repo_assets().join(KIT_DIR);
+        // A program that leaves a file behind when it is started, under the name that the kit looks for.
+        let other = tmp.path().join("PresentMon.exe");
+        fs::copy(PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32").join("whoami.exe"), &other).unwrap();
+        let said = run_script(tmp.path(), &format!(r#". {}
+function Start-Process {{ 'STARTED' }}
+foreach ($file in {}, {}, 'C:\none\PresentMon.exe') {{ $r = Test-IntelPresentMon -Path $file; "$($r.Ok) $($r.Version) $($r.Reason)" }}
+"#, powershell_quoted(&kit.join("config.ps1").to_string_lossy()), powershell_quoted(&other.to_string_lossy()), powershell_quoted(&kit.join("tools/PresentMon.exe").to_string_lossy())));
+        let lines: Vec<&str> = said.lines().collect();
+        assert_eq!(lines.len(), 3, "{said}");
+        assert!(lines[0].starts_with("False  not Intel PresentMon 2.6.1"), "{said}");
+        assert_eq!(lines[1], "True 2.6.1 SHA256 matches Intel PresentMon 2.6.1");
+        assert!(lines[2].starts_with("False  not found"), "{said}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_new_run_deletes_the_earlier_results_but_not_what_a_link_in_them_shows() {
+        let tmp = TestDir::new("delete-links");
+        let (shots, other) = (tmp.path().join("run").join("shots_city"), tmp.path().join("other"));
+        fs::create_dir_all(shots.join("deep")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(shots.join("deep/a.png"), "x").unwrap();
+        fs::write(other.join("theirs.txt"), "x").unwrap();
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/run_bench.ps1")).unwrap().replace("\r\n", "\n");
+        let start = bundled.find("function Remove-WithoutLinks(").unwrap();
+        let part = &bundled[start..start + bundled[start..].find("function Reset-BenchAttemptState").unwrap()];
+        let said = run_script(tmp.path(), &format!(r#"{part}
+$shots = {}
+cmd /c mklink /J "$shots\deep\link" "{}" | Out-Null
+"linked $(Test-Path -LiteralPath "$shots\deep\link\theirs.txt")"
+(Get-Item -LiteralPath "$shots\deep\a.png").IsReadOnly = $true
+Remove-WithoutLinks $shots
+Remove-WithoutLinks "$shots\none"
+"left $(Test-Path -LiteralPath $shots)"
+"#, powershell_quoted(&shots.to_string_lossy()), other.display()));
+        assert_eq!(said, "linked True\nleft False\n");
+        assert!(other.join("theirs.txt").is_file());
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_build_added_by_hand_is_queued_under_the_name_of_its_program() {
@@ -9299,6 +9609,16 @@ mod tests {
         fs::write(kit.join("builds/larp-6a9850/play.ps1"), "# my launcher\n").unwrap();
         let own = row("larp-6a9850", "larp-6a9850", usual);
         assert_eq!(run("larp-6a9850", exe, &own), own, "the row of a hand-made launcher stays");
+
+        // A name that is no plain part of a path stops the bench before it writes anything.
+        for bad in [r"..\out", "a|b", "a'b"] {
+            let done = Command::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script)
+                .env("BENCH_BUILD_SLUG", bad).env("BENCH_BUILD_EXE", exe).env("BENCH_BUILD_DIR", &work).output().unwrap();
+            assert_eq!(done.status.code(), Some(1), "{bad}");
+            assert!(String::from_utf8_lossy(&done.stdout).contains("cannot be used for files"), "{bad}");
+        }
+        assert!(!tmp.path().join("out").exists() && !kit.join("out").exists());
+        assert_eq!(fs::read_to_string(&queue).unwrap().replace("\r\n", "\n"), own);
     }
 
     #[cfg(windows)]
@@ -9431,13 +9751,68 @@ mod tests {
         assert_eq!(adding("Write-Error 'no' -ErrorId 'AccessDenied'"), (Some(3), named));
         let ask = ask_windows_script(&add);
         let asking = |then: &str| run(&format!("function Start-Process {{ [CmdletBinding()] param($FilePath, $Verb, [switch]$Wait, [switch]$PassThru, $WindowStyle, $ArgumentList) [Console]::Out.Write(\"$FilePath $Verb $Wait \" + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))); {then} }}"), &ask);
-        let root = std::env::var("SystemRoot").unwrap_or_default();
-        let ps = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root.trim_end_matches(['\\', '/']));
-        let asked = format!("{ps} RunAs True {add}");
+        let asked = format!("{} RunAs True {ELEVATED_START_PS}{add}", hw_meta::windows_tool("powershell").display());
         for code in [0, 3, 10] {
             assert_eq!(asking(&format!("[pscustomobject]@{{ ExitCode = {code} }}")), (Some(code), asked.clone()));
         }
         assert_eq!(asking("throw 'The operation was canceled by the user.'"), (Some(PROMPT_CANCELLED), asked));
+    }
+
+    /// What keeps a build from changing the kit during a run with administrator rights.
+    #[cfg(windows)]
+    #[test]
+    fn a_held_kit_cannot_be_changed_and_a_changed_one_is_told_apart() {
+        let dir = TestDir::new("held-kit");
+        let kit = dir.path().join("kit");
+        fs::create_dir_all(kit.join("scripts")).unwrap();
+        fs::create_dir_all(kit.join("tools")).unwrap();
+        for (name, text) in [("Start-Bench.ps1", "1"), ("scripts/pack_run.ps1", "2"), ("tools/PresentMon.exe", "3"), ("queue.txt", "4")] {
+            fs::write(kit.join(name), text).unwrap();
+        }
+        let script = r#"$ErrorActionPreference = 'Stop'
+. (Join-Path $env:TEST_SOURCE 'config.ps1'); . (Join-Path $env:TEST_SOURCE 'scripts\lower_rights.ps1')
+$kit = $env:TEST_KIT
+$held = & $HoldKit $kit
+$said = foreach ($name in 'Start-Bench.ps1', 'scripts\pack_run.ps1', 'tools\PresentMon.exe') {
+    $file = Join-Path $kit $name
+    try { [IO.File]::WriteAllText($file, 'x'); 'written' } catch { 'kept' }
+    try { [IO.File]::Move($file, "$file.old"); 'moved' } catch { 'kept' }
+}
+try { [IO.Directory]::Move("$kit\scripts", "$kit\other"); $said += 'moved' } catch { $said += 'kept' }
+[IO.File]::WriteAllText("$kit\queue.txt", 'free')
+$again = & $HoldKit $kit
+$same = $again.Digest -eq $held.Digest
+foreach ($file in @($held.Files) + @($again.Files)) { $file.Dispose() }
+[IO.File]::WriteAllText("$kit\scripts\pack_run.ps1", 'x')
+$changed = & $HoldKit $kit
+# As a build does it: with administrator rights these are taken from it first.
+$folder = New-ProtectedFolder $(if (Test-HasAdmin) { 'O:BA' } else { '' }) $env:TEST_BASE
+$null = Invoke-BuildProcess (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') @('/d', '/c', 'copy', "$kit\queue.txt", "$folder\new.dll") 20000
+$made = if (Test-Path "$folder\new.dll") { 'written' } else { 'kept' }
+$null = Invoke-BuildProcess (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') @('/d', '/c', 'copy', "$kit\queue.txt", "$kit\new.dll") 20000
+$made += if (Test-Path "$kit\new.dll") { ' written' } else { ' kept' }
+[IO.Directory]::Delete($folder)
+"$($said -join ',') $same $($changed.Digest -eq $held.Digest) $made $(Test-Path (Get-WindowsPowerShell))""#;
+        let out = no_window(&mut Command::new(hw_meta::windows_tool("powershell"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("TEST_SOURCE", repo_assets().join(KIT_DIR)).env("TEST_KIT", &kit).env("TEST_BASE", dir.path()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "kept,kept,kept,kept,kept,kept,kept True False kept written True", "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The real scripts for administrator rights find their commands in the folders of Windows alone.
+    #[cfg(windows)]
+    #[test]
+    fn a_script_for_administrators_uses_only_what_windows_has() {
+        let dir = TestDir::new("own-modules");
+        let own = dir.path().join("Microsoft.PowerShell.LocalAccounts");
+        fs::create_dir_all(&own).unwrap();
+        fs::write(own.join("Microsoft.PowerShell.LocalAccounts.psm1"), "function Add-LocalGroupMember { 'own' }").unwrap();
+        let script = format!("{ELEVATED_START_PS}(Get-Command Add-LocalGroupMember).Module.ModuleBase; foreach ($name in 'takeown', 'icacls', 'cmd', 'choice') {{ (Get-Command $name).Path }}");
+        let out = no_window(&mut Command::new(hw_meta::windows_tool("powershell"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .env("PSModulePath", dir.path()).env("PATH", dir.path()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        let windows = std::env::var("SystemRoot").unwrap().to_lowercase();
+        assert_eq!(said.lines().count(), 5, "{said}{}", String::from_utf8_lossy(&out.stderr));
+        assert!(said.lines().all(|line| line.starts_with(&format!("{windows}\\system32\\"))), "{said}");
     }
 
     #[test]
@@ -9559,17 +9934,17 @@ mod tests {
         let script = elevated_repair_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = elevated_repair_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
 
         // An account with an apostrophe must stay a valid single-quoted PowerShell string.
         let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
-        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /L /Q"), "escaped account: {}", odd);
+        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
     }
 
     #[test]
@@ -9578,12 +9953,12 @@ mod tests {
         let script = reset_kit_permissions_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = reset_kit_permissions_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
     }
 
@@ -9616,7 +9991,7 @@ mod tests {
     #[cfg(windows)]
     fn the_owner_is_taken_with_the_letter_for_yes_of_this_windows() {
         let dir = TestDir::new("takeown-folder");
-        let folder = dir.path().display().to_string();
+        let folder = without_links(dir.path());
         let repair = elevated_repair_script(&[dir.path().to_path_buf()], Some(r"DESKTOP\tester"));
         // The function that Meridian adds to the kit's script, without the line that ends it for a user who is no
         // administrator.
@@ -9628,13 +10003,13 @@ mod tests {
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "repair", &repair);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /D Y"), format!("takeown /F {folder} /R /D J"),
-            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /L /Q"),
+            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /Q"),
         ], "{said}");
         assert!(!said.contains("takeown failed"), "{said}");
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "kit", &kit);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /A /D Y"), format!("takeown /F {folder} /R /A /D J"),
-            format!("icacls {folder} /reset /T /C /L /Q"),
+            format!("icacls {folder} /reset /T /C /Q"),
         ], "{said}");
         assert!(!said.contains("did not work"), "{said}");
 
@@ -9656,16 +10031,248 @@ mod tests {
     }
 
     #[test]
+    fn only_settings_can_be_saved_as_settings() {
+        let mut state = json!({"active": 0, "projects": [{"name": "Kit", "run_queue": [], "game": "old"}]});
+        apply_project_settings(&mut state, &json!({"game": "D:/g.exe", "zip_output": "", "assets_root": "C:/x", "root": "C:/x", "background_image": "C:/x.png",
+            "run_queue": [1], "build_registry": {}, "cache_dir": "C:/x", "source": {"no": "text"}}));
+        assert_eq!(state["projects"][0], json!({"name": "Kit", "run_queue": [], "game": "D:/g.exe", "zip_output": ""}));
+    }
+
+    #[test]
+    fn only_work_on_the_source_takes_the_kit_from_a_saved_folder() {
+        let project = json!({"assets_root": "X:/elsewhere"});
+        let has = |from_source| bundled_assets_places(&project, from_source).contains(&PathBuf::from("X:/elsewhere"));
+        assert!(has(true) && !has(false));
+    }
+
+    #[test]
+    fn a_theme_shows_only_pictures_beside_it() {
+        let dir = TestDir::new("theme-picture");
+        let themes = dir.path().join("themes");
+        fs::create_dir_all(&themes).unwrap();
+        fs::write(themes.join("a.png"), "x").unwrap();
+        fs::write(dir.path().join("b.png"), "x").unwrap();
+        assert!(resolve_theme_background("a.png", &themes).starts_with("data:image/png;base64,"));
+        assert_eq!(resolve_theme_background("data:image/png;base64,eA==", &themes), "data:image/png;base64,eA==");
+        let outside = dir.path().join("b.png").to_string_lossy().into_owned();
+        for value in ["", "../b.png", "https://example.test/a.png", "http://example.test/a.png", "data:text/html,x", r"\\server\share\a.png", outside.as_str()] {
+            assert_eq!(resolve_theme_background(value, &themes), "", "{value}");
+        }
+    }
+
+    #[test]
+    fn a_kit_can_only_name_a_proton_of_steam() {
+        let dir = TestDir::new("proton");
+        let make = |rel: &str| { let file = dir.path().join(rel); fs::create_dir_all(file.parent().unwrap()).unwrap(); fs::write(&file, "x").unwrap(); file };
+        let kit = dir.path().join("kit");
+        fs::create_dir_all(&kit).unwrap();
+        for good in ["lib/steamapps/common/Proton 9/proton", "steam/compatibilitytools.d/GE-Proton/proton"] { assert!(is_steam_proton(&make(good), &kit), "{good}"); }
+        for bad in ["bin/proton", "lib/steamapps/common/Proton 9/other", "kit/steamapps/common/x/proton", "lib/steamapps/common/proton"] { assert!(!is_steam_proton(&make(bad), &kit), "{bad}"); }
+        assert!(!is_steam_proton(&dir.path().join("gone"), &kit));
+    }
+
+    #[test]
+    fn an_export_never_replaces_a_file() {
+        let dir = TestDir::new("export-new");
+        let first = write_new(dir.path(), "a", "png", b"1").unwrap();
+        let second = write_new(dir.path(), "a", "png", b"2").unwrap();
+        assert_eq!((fs::read(&first).unwrap(), fs::read(&second).unwrap()), (b"1".to_vec(), b"2".to_vec()));
+        assert_eq!(second.file_name().unwrap(), "a (2).png");
+    }
+
+    /// The scripts of the kit, the kit's Python and this app refuse the same variables.
+    #[test]
+    fn the_kit_has_the_same_list_of_variables() {
+        let kit = repo_assets().join(KIT_DIR);
+        let (script, python) = (fs::read_to_string(kit.join("scripts/launch_env.ps1")).unwrap(), fs::read_to_string(kit.join("universal/linux_run.py")).unwrap());
+        for name in ["PATH", "PSMODULEPATH", "XR_RUNTIME_JSON", "GCONV_PATH", "__COMPAT_LAYER", "LD_", "PYTHON", "COR_", "MERIDIAN_"] {
+            assert!(!safe_names::may_set_variable(&format!("{name}{}", if name.ends_with('_') { "X" } else { "" })), "{name}");
+            assert!(script.contains(&format!("{name}|")) || script.contains(&format!("|{name})")), "{name}");
+            assert!(python.contains(&format!("\"{name}\"")), "{name}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_sets_only_switches_of_the_build() {
+        let script = repo_assets().join(KIT_DIR).join("scripts").join("launch_env.ps1");
+        let run = |env: &str| {
+            let command = format!(". '{}'; \"$env:LARP_X|$env:PATHEXT\"", script.display());
+            no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command]).env("BENCH_ENV", env).env("PATHEXT", ".EXE").output().unwrap()
+        };
+        let good = run("LARP_X=a=b;;LARP_Y=1");
+        assert!(good.status.success() && String::from_utf8_lossy(&good.stdout).contains("a=b|.EXE"), "{good:?}");
+        for bad in ["PATHEXT=.X", "LARP_X=1;PSModulePath=C:/x", "A B=1"] { assert!(!run(bad).status.success(), "{bad}"); }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_launcher_starts_only_a_program_of_its_own_folder() {
+        let dir = TestDir::new("env-record");
+        let auto = dir.path().join("builds").join("_auto");
+        fs::create_dir_all(&auto).unwrap();
+        fs::create_dir_all(dir.path().join("work").join("build-info")).unwrap();
+        fs::write(dir.path().join("config.ps1"), format!("$BuildsDir = '{}'; $Kit = '{}'; $GameExe = 'C:\\g\\g.exe'; $Runtimes = 'C:\\r'",
+            dir.path().join("work").display(), dir.path().display())).unwrap();
+        for name in ["larp-env.ps1", "victory-env.ps1"] {
+            fs::copy(repo_assets().join(KIT_DIR).join("builds/_auto").join(name), auto.join(name)).unwrap();
+            let run = |exe: &str, prefix: &str| {
+                fs::write(dir.path().join("work/build-info/demo.json"), json!({"exe": exe, "runExe": exe, "envPrefix": prefix}).to_string()).unwrap();
+                let command = format!("$ErrorActionPreference='Stop'; $BuildName='demo'; . '{}'; \"exe=$exe\"", auto.join(name).display());
+                no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &command]).output().unwrap()
+            };
+            for good in ["demo.exe", "target\\release\\demo.exe", "a..b.exe"] {
+                let done = run(good, "DEMO");
+                assert!(done.status.success() && String::from_utf8_lossy(&done.stdout).contains("exe="), "{name} {good}: {done:?}");
+            }
+            for bad in ["", "..\\x.exe", "a\\..\\..\\x.exe", "C:\\x.exe", "\\\\pc\\x.exe", "/x.exe", "."] { assert!(!run(bad, "DEMO").status.success(), "{name} {bad}"); }
+            assert!(!run("demo.exe", "A B").status.success(), "{name}");
+        }
+    }
+
+    /// The bench has administrator rights for PresentMon; a build must not get them. The tests of the build server
+    /// run with them. Without them the helper starts it as before, so the answers are the same.
+    #[cfg(windows)]
+    #[test]
+    fn the_kit_starts_a_build_without_administrator_rights() {
+        let kit = repo_assets().join(KIT_DIR);
+        let dir = TestDir::new("lower-rights");
+        let folder = dir.path().join("a [b] c");
+        fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("who is.exe");
+        fs::copy(hw_meta::windows_tool("whoami"), &exe).unwrap();
+        fs::write(folder.join("ask.ps1"), "\"arg=$args\"\n\"git=$env:GIT_CONFIG_VALUE_0\"\nwhoami /groups /fo csv /nh\n[Console]::Error.WriteLine('to stderr')\nexit 7\n").unwrap();
+        let script = dir.path().join("t.ps1");
+        fs::write(&script, r#"param($Kit, $Folder)
+$ErrorActionPreference = 'Stop'
+. (Join-Path $Kit 'config.ps1'); . (Join-Path $Kit 'scripts\lower_rights.ps1')
+Set-Location -LiteralPath $Folder
+$r = Invoke-BuildProcess (Join-Path $Folder 'who is.exe') @('/priv', '/fo', 'csv', '/nh') 20000
+"PRIV $($r.ExitCode) $($r.StdOut -replace '\s+', ' ')"
+$p = Start-BuildProcess 'powershell.exe' ('-NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $Folder 'ask.ps1') + '" "x y"') "$Folder\o.txt" "$Folder\e.txt" 'C:\some\source'
+$p.WaitForExit()
+"ASKED $($p.ExitCode) $($p.HasExited) $((Get-Content -LiteralPath "$Folder\o.txt" -Raw) -replace '\s+', ' ') ERR $(Get-Content -LiteralPath "$Folder\e.txt" -Raw)"
+"LEFT [$env:GIT_CONFIG_COUNT]"
+$t = Get-Date
+"SLOW [$(Invoke-BuildProcess 'ping.exe' @('-n', '30', '127.0.0.1') 500)] $(((Get-Date) - $t).TotalSeconds -lt 15)"
+"NONE [$(Invoke-BuildProcess (Join-Path $Folder 'no.exe'))]"
+"ADMIN $(Test-HasAdmin)"
+# Of the open files here it gets only its own three, whatever else could be handed on.
+$secret = "$Folder\secret.txt"
+$ours = New-Object IO.FileStream $secret, 'Create', 'Write', 'Inheritable'
+$p = [BenchRights]::Start(('"' + (Get-WindowsTool 'ping.exe') + '" -n 30 127.0.0.1'), $Folder, "$Folder\o2.txt", "$Folder\e2.txt")
+$ours.Dispose()
+$free = try { [IO.File]::Open($secret, 'Open', 'Write', 'None').Dispose(); 'free' } catch { 'held' }
+"FILES $free $($p.HasExited)"
+$p.Kill(); $p.WaitForExit()
+"TOOLS $(@('taskkill.exe', 'robocopy.exe' | Where-Object { Test-Path -LiteralPath (Get-WindowsTool $_) }).Count)"
+"#).unwrap();
+        let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(&kit).arg(&folder).output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
+        let line = |start: &str| said.lines().find(|line| line.starts_with(start)).unwrap_or_else(|| panic!("no {start}: {said}")).to_string();
+        let (rights, asked) = (line("PRIV 0 "), line("ASKED 7 True "));
+        assert!(rights.contains("SeChangeNotifyPrivilege") && !rights.contains("SeDebugPrivilege"), "{said}");
+        assert!(asked.contains("arg=x y") && asked.contains("ERR to stderr") && asked.contains("S-1-16-8192") && !asked.contains("S-1-16-12288"), "{said}");
+        assert_eq!(asked.contains("git=C:/some/source"), line("ADMIN ") == "ADMIN True", "{said}");
+        assert_eq!((line("LEFT").as_str(), line("SLOW").as_str(), line("NONE").as_str()), ("LEFT []", "SLOW [] True", "NONE []"));
+        assert_eq!((line("FILES").as_str(), line("TOOLS").as_str()), ("FILES free False", "TOOLS 2"), "{said}");
+        // And it is what the kit uses.
+        let text = |file: &str| fs::read_to_string(kit.join(file)).unwrap();
+        for (file, start) in [("scripts/bench.ps1", "$launcher = Start-BuildProcess "), ("scripts/run_bench.ps1", "$preRes = Invoke-BuildProcess "),
+            ("scripts/setup.ps1", "$p = Start-BuildProcess $cargo.Path "), ("Start-Bench.ps1", "$help = Invoke-BuildProcess ")] {
+            assert!(text(file).contains(start) && text(file).contains("lower_rights.ps1"), "{file}");
+        }
+        assert!(include_str!("setup_helpers.ps1").contains("$p = Start-BuildProcess $cargo.Path "));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_takes_only_plain_package_names() {
+        let kit = repo_assets().join(KIT_DIR);
+        let setup = fs::read_to_string(kit.join("scripts/setup.ps1")).unwrap().replace("\r\n", "\n");
+        let part = |from: &str, to: &str| { let at = setup.find(from).unwrap(); setup[at..at + setup[at..].find(to).unwrap()].to_string() };
+        let dir = TestDir::new("package-name");
+        let app = dir.path().join("src").join("apps").join("demo");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::write(app.join("src/main.rs"), "").unwrap();
+        let script = dir.path().join("t.ps1");
+        fs::write(&script, format!("param($src)\nfunction Find-FairPrefixes($s) {{ }}\n{}\n{}\n$p = Find-Package $src; \"pkg=$($p.Package) bin=$($p.Bin)\"\ntry {{ Invoke-Cargo $src 'a & b' 'x' $false }} catch {{ 'refused' }}",
+            part("function Test-CargoName", "# Which ray tracing switch"), part("function Invoke-Cargo", "# ------"))).unwrap();
+        let run = |toml: &str| {
+            fs::write(app.join("Cargo.toml"), toml).unwrap();
+            let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(dir.path().join("src")).output().unwrap();
+            String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr)
+        };
+        let good = run("[package]\nname = \"demo-app\"\n");
+        assert!(good.contains("pkg=demo-app bin=demo-app") && good.contains("refused"), "{good}");
+        assert!(run("[package]\nname = \"a & calc\"\n").contains("pkg= bin="));
+        assert!(run("[package]\nname = \"demo\"\n[[bin]]\nname = \"x\\\\..\\\\y\"\n").contains("pkg=demo bin=demo"));
+    }
+
+    /// With the real icacls. A link in the folder leads to another one, whose rights must stay as they are.
+    #[test]
+    #[cfg(windows)]
+    fn a_permission_repair_does_not_go_through_links() {
+        use std::process::Command as TestCommand;
+        let dir = TestDir::new("repair-links");
+        let (kit, other) = (dir.path().join("kit"), dir.path().join("other"));
+        for folder in ["results/run", "zips"] { fs::create_dir_all(kit.join(folder)).unwrap(); }
+        for file in [kit.join("results/run/a.json"), kit.join("zips/a.zip"), other.join("inner/theirs.txt")] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "x").unwrap();
+        }
+        let linked = TestCommand::new("cmd").args(["/c", "mklink", "/J"]).arg(kit.join("results").join("link")).arg(&other).output().unwrap();
+        assert!(linked.status.success(), "{}", String::from_utf8_lossy(&linked.stderr));
+        let rights = |path: &Path| String::from_utf8_lossy(&TestCommand::new("icacls").arg(path).output().unwrap().stdout).into_owned();
+        // The group "Everyone", which has no rights in a folder of a user. In every language of Windows this is its number.
+        let given = |path: &Path| {
+            let sddl = TestCommand::new("powershell").args(["-NoProfile", "-Command"])
+                .arg(format!("(Get-Acl -LiteralPath {}).Sddl", powershell_quoted(&path.to_string_lossy()))).env_remove("PSModulePath").output().unwrap();
+            String::from_utf8_lossy(&sddl.stdout).contains(";;;WD)")
+        };
+        let before = [rights(&other), rights(&other.join("inner/theirs.txt"))];
+        // `takeown` is left out: whose file it is does not show in a test that makes all files itself.
+        let script = format!("function takeown {{ $global:LASTEXITCODE = 0 }}\n{}", elevated_repair_script(&[kit.clone()], Some("*S-1-1-0")));
+        let file = dir.path().join("repair.ps1");
+        fs::write(&file, script).unwrap();
+        let output = TestCommand::new("powershell").args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&file).env_remove("PSModulePath").output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("Permission reset finished.") && !said.contains("failed"), "{said}");
+        for path in ["", "results", "results/run", "results/run/a.json", "zips", "zips/a.zip"] {
+            assert!(given(&kit.join(path)), "{path}: {said}");
+        }
+        assert_eq!([rights(&other), rights(&other.join("inner/theirs.txt"))], before);
+        fs::remove_dir(kit.join("results").join("link")).unwrap();
+
+        // The function of the kit's script: each call gets a folder that is no link, and only a plain one as a whole.
+        let linked = TestCommand::new("cmd").args(["/c", "mklink", "/J"]).arg(kit.join("results").join("link")).arg(&other).output().unwrap();
+        assert!(linked.status.success());
+        let gate = "    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')) { return }\n";
+        let in_kit = without_links(&kit);
+        let call = format!("{}\nReset-KitPermissions @('{in_kit}')", RESET_KIT_PERMISSIONS_PS.replace(gate, ""));
+        let (calls, said) = with_a_takeown_that_wants('Y', 'Y', "links", &call);
+        fs::remove_dir(kit.join("results").join("link")).unwrap();
+        assert!(!calls.iter().any(|call| call.contains(r"results\link") || call.contains(r"\other")), "{calls:?}");
+        for expected in [format!("takeown /F {in_kit} /A"), format!("takeown /F {in_kit}\\results /A"), format!("takeown /F {in_kit}\\results\\run /R /A /D Y"),
+            format!("icacls {in_kit}\\results /reset /C /Q"), format!("icacls {in_kit}\\zips /reset /T /C /Q")] {
+            assert!(calls.contains(&expected), "{expected}: {calls:?} {said}");
+        }
+    }
+
+    #[test]
     fn a_data_folder_from_before_the_new_name_stays_in_use() {
         let tmp = TestDir::new("own-folder");
-        let (new, old) = (tmp.path().join("Meridian"), tmp.path().join("Benchmark Studio"));
+        let (new, meridian, old) = (tmp.path().join("Macabre Bench Tool"), tmp.path().join("Meridian"), tmp.path().join("Benchmark Studio"));
         let own = || own_folder(tmp.path(), "Benchmark Studio");
         assert_eq!(own(), new, "a new user");
         fs::create_dir_all(&old).unwrap();
         assert_eq!(own(), old);
-        // The results or run folder alone does not count as Meridian's own settings.
+        fs::create_dir_all(&meridian).unwrap();
+        fs::write(meridian.join("projects.json"), "{}").unwrap();
+        assert_eq!(own(), meridian);
+        // The results or run folder alone does not count as settings of its own.
         fs::create_dir_all(new.join("results")).unwrap();
-        assert_eq!(own(), old);
+        assert_eq!(own(), meridian);
         fs::write(new.join("projects.json"), "{}").unwrap();
         assert_eq!(own(), new);
     }
@@ -9679,7 +10286,7 @@ mod tests {
             "the same kit root must always map to the same fallback folder");
         assert_ne!(a, b, "two kits must not share a fallback results folder");
         let place = a.to_string_lossy().to_ascii_lowercase();
-        assert!(place.contains(r"dorabench\results") || place.contains(r"meridian\results"),
+        assert!([r"dorabench\results", r"meridian\results", r"macabre bench tool\results"].iter().any(|root| place.contains(root)),
             "the fallback must live under the user-owned results root: {}", a.display());
         assert!(a.to_string_lossy().contains("kit3") || a.to_string_lossy().contains("kit3-"),
             "the kit name should appear in the fallback folder: {}", a.display());
@@ -9971,6 +10578,12 @@ mod tests {
         assert!(!patched.contains("'init', '--quiet',"), "the old in-place git init must be gone");
         // CRLF is preserved for a CRLF source.
         assert_eq!(patch_setup_source_safety(&source.replace('\n', "\r\n")).contains("\r\n"), true);
+
+        // What goes to git is checked first, as in the bundled kit.
+        assert!(patched.contains(&format!("{SOURCE_CHECK_PS}function Get-Source($b) {{\n    Assert-SafeSource $b\n")));
+        let bundled = fs::read_to_string(repo_assets().join(KIT_DIR).join("scripts/setup.ps1")).unwrap().replace("\r\n", "\n");
+        assert!(bundled.contains(SOURCE_CHECK_PS), "older kits get the check of the bundled one");
+        assert_eq!(patch_setup_source_safety(&bundled), bundled);
 
         // A setup that already carries the fixes is returned unchanged (idempotent).
         assert_eq!(patch_setup_source_safety(&patched), patched);
@@ -11456,7 +12069,21 @@ exit 0
             assert!(browser_build_entry(url, tag).is_err(), "unsafe tag: {tag}");
         }
         assert!(browser_build_entry("https://example.test/one,https://example.test/two", "v1").is_err());
+        assert!(browser_build_entry("http://example.test/one", "v1").is_err());
         assert_eq!(normalize_build_entry(url), (url.to_string(), String::new()));
         assert_eq!(normalize_build_entry(&format!("{url}@v1")), (url.to_string(), "v1".to_string()));
+    }
+
+    #[test]
+    fn pasted_builds_get_the_same_check_as_those_of_the_browser() {
+        let pasted = "https://example.test/a/one/\nsome note\r\nhttps://example.test/a/two@v1, https://example.test/a/three/releases/tag/v2.0\ngit@example.test:a/four.git\n";
+        let entry = |url: &str, version: &str| (url.to_string(), version.to_string());
+        assert_eq!(pasted_build_entries(pasted).unwrap(), [entry("https://example.test/a/one", ""), entry("https://example.test/a/two", "v1"),
+            entry("https://example.test/a/three", "v2.0"), entry("git@example.test:a/four.git", "")]);
+        assert_eq!(pasted_build_entries("no address\n"), Ok(Vec::new()));
+        for bad in ["http://example.test/a", "https://example.test/a --option", "https://example.test/a|b", "https://example.test/a@--option",
+            "https://example.test/a/releases/tag/-x", "https://example.test/a@v1 -x", "git@-x:a"] {
+            assert!(pasted_build_entries(&format!("https://example.test/good\n{bad}")).is_err(), "{bad}");
+        }
     }
 }

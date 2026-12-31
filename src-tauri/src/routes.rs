@@ -6,6 +6,9 @@ use super::*;
 /// Where recordings are saved.
 pub(crate) fn own_folder(project: &Value) -> PathBuf { freecam_run::flights_root(project).join("routes") }
 
+/// The track that comes first in the list, and so the one that flies when none is chosen.
+const DEFAULT_TRACK: &str = "meridian-kit";
+
 /// What a flight flies.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Route {
@@ -24,7 +27,7 @@ fn read_json(path: &Path) -> Option<Value> {
 
 fn seconds(route: &Value) -> Option<f64> { route["samples"].as_array()?.last()?["t"].as_f64() }
 
-/// The tracks and routes of one folder, tracks first, each sorted by name. A file that is neither is left out, and so is a
+/// The tracks and routes of one folder: the default track, then the other tracks, then the routes, each sorted by name. A file that is neither is left out, and so is a
 /// track without one of its routes.
 fn read_folder(folder: &Path, bundled: bool) -> Vec<Value> {
     let mut found: Vec<Value> = fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path())
@@ -37,7 +40,7 @@ fn read_folder(folder: &Path, bundled: bool) -> Vec<Value> {
             let routes = zones.iter().map(|zone| read_json(&folder.join(zone["route"].as_str()?))).collect::<Option<Vec<_>>>()?;
             about(true, routes.len(), routes.iter().map(seconds).sum::<Option<f64>>()?, routes.first()?)
         }).collect();
-    found.sort_by_key(|route| (route["track"] != true, route["name"].as_str().unwrap_or("").to_lowercase()));
+    found.sort_by_key(|route| (route["name"] != DEFAULT_TRACK, route["track"] != true, route["name"].as_str().unwrap_or("").to_lowercase()));
     found
 }
 
@@ -126,15 +129,16 @@ mod tests {
         route(&bundled.join("coast.json"), 60.0);
         route(&bundled.join("house.json"), 46.0);
         let track = |name: &str, routes: [&str; 2]| fs::write(bundled.join(name), json!({"schema": 1, "zones": [{"route": routes[0]}, {"route": routes[1]}]}).to_string()).unwrap();
-        track("meridian-city.json", ["coast.json", "house.json"]);
+        track("meridian-heavy.json", ["house.json", "coast.json"]);
+        track("meridian-kit.json", ["coast.json", "house.json"]);
         track("broken.json", ["coast.json", "gone.json"]);
         let routes = list(&project, Some(&runner));
-        assert_eq!(routes.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["meridian-city", "coast", "house", "beach", "Pier"]);
+        assert_eq!(routes.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["meridian-kit", "meridian-heavy", "coast", "house", "beach", "Pier"]);
         assert_eq!((&routes[0]["seconds"], &routes[0]["zones"], &routes[0]["track"], &routes[0]["time_of_day"]), (&json!(106.0), &json!(2), &json!(true), &json!("12:00")));
-        assert_eq!((&routes[3]["seconds"], &routes[3]["zones"], &routes[3]["bundled"], &routes[1]["bundled"]), (&json!(20.0), &json!(1), &json!(false), &json!(true)));
-        assert_eq!(chosen(&json!({"freecam_route": routes[4]["file"]}), &routes).unwrap().name, "Pier");
+        assert_eq!((&routes[4]["seconds"], &routes[4]["zones"], &routes[4]["bundled"], &routes[2]["bundled"]), (&json!(20.0), &json!(1), &json!(false), &json!(true)));
+        assert_eq!(chosen(&json!({"freecam_route": routes[5]["file"]}), &routes).unwrap().name, "Pier");
         let first = chosen(&json!({"freecam_route": "D:/gone.json"}), &routes).unwrap();
-        assert_eq!((first.name.as_str(), first.track, first.zones), ("meridian-city", true, 2));
+        assert_eq!((first.name.as_str(), first.track, first.zones), ("meridian-kit", true, 2));
         assert_eq!(named(&routes, " HOUSE ").unwrap().file, bundled.join("house.json"));
         assert!(named(&routes, "virage-reference").is_none());
     }

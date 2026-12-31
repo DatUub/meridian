@@ -9,7 +9,7 @@
 | sandbar | engine clock, through QFV | GPL-3.0 |
 | ScriptHook VI NativeDB | the names, numbers and types of the title's functions | CC BY 4.0 |
 | ScriptHookVI (nanoeray and contributors) | the native handler scanner method (`src/scan.h`) and scene-control call patterns (`no_wanted`, `traffic`, `probe_ground`, `map_ground`) | MIT |
-| ERROR890 and BZRK | the camera paths in `routes/` for Meridian's Activity Kit; Meridian moved the six of `meridian-city` | GPL-3.0-only |
+| ERROR890 and BZRK | the camera path `routes/river-motorway.json` and the street lines in `tools/streets` of this repository, made for Meridian; the scenes of `meridian-kit` follow them | GPL-3.0-only |
 | BZRK | the heavy track `meridian-heavy` with `sky-run` and `blast-plaza`, the places and the rhythm of explosions that they come from, and the benchmark kit `meridian-kit` with its seven scenes | GPL-3.0-only |
 | VIper (viper-community) | the number of the explosion command and what its cells are; where the title's functions for people, vehicles and weapons are, and what they are handed | LGPL-2.1-or-later |
 | PresentMon | `tools\PresentMon.exe` 2.6.1, unchanged; it measures the frames | MIT, see `tools\PresentMon-LICENSE.txt` |

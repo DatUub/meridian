@@ -19,7 +19,8 @@ of a route mean; its small helpers are used here.
 
 Where the places come from:
 
-  STREETS  the lines of beach-boulevard, river-motorway and waterfront-towers. The runner's own map
+  STREETS  the lines of beach-boulevard, stadium-blocks and waterfront-towers in tools/streets, and of
+           river-motorway. ERROR890 and BZRK made them for Meridian (GPL-3.0-only). The runner's own map
            of the ground was used for them: 5 m above a road, with nothing higher than 1.9 m in the
            cells of 3 m around it. So the ground is known on the line, and 3 m to each side of it is
            free. Everything that is put beside a street stays within SIDE_M of its line.
@@ -97,6 +98,7 @@ CRASH_FREE_M = 12.0
 WALK_EYE_M = 1.7
 WALK_MIN_MPS, WALK_MAX_MPS = 1.4, 1.8
 STREET_CAMERA_M = 5.0
+STREETS = pathlib.Path(__file__).resolve().parent / "streets"
 SIDE_M = 4.5
 MAX_YAW_RATE_DPS = 45.0
 
@@ -259,7 +261,8 @@ def straight(a, b, z):
 
 def street(stem):
     """The road under a street route, and how far along it that route is at a time."""
-    samples = json.loads((ROUTES / f"{stem}.json").read_text(encoding="utf-8"))["samples"]
+    file = next(f for f in (STREETS / f"{stem}.json", ROUTES / f"{stem}.json") if f.is_file())
+    samples = json.loads(file.read_text(encoding="utf-8"))["samples"]
     line = Line([(p["x"], p["y"], p["z"] - STREET_CAMERA_M) for p in samples])
     gone, s = [0.0], 0.0
     for a, b in zip(samples, samples[1:]):

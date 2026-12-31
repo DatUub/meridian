@@ -395,7 +395,7 @@ fn filter_bar(
             } else {
                 format!("Show {no_result_count} without a result")
             };
-            if widgets::checkbox(ui, p, &mut checked, RichText::new(label).size(12.0).color(p.muted))
+            if ui.checkbox(&mut checked, RichText::new(label).size(12.0).color(p.muted))
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .changed()
             {

@@ -27,7 +27,7 @@ Prints one line of JSON. `flight run` and `kit run` print it when the run starts
 `flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
 or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
---track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-city.
+--track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-kit.
 Without it the flight uses the one chosen in the app. Only flights along the same track or route can be compared.
 `verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
 It ends with 1 when a check fails.

@@ -1,6 +1,6 @@
 # Credits
 
-Macabre Bench Tool is a modified version of [Meridian](https://github.com/ERROR890/meridian) by ERROR890, changed by ScikuVRC since December 2026. Both are licensed under `GPL-3.0-only` (see `LICENSE`).
+Macabre Bench Tool is a modified version of [Meridian](https://github.com/ERROR890/meridian) by ERROR890, changed by ScikuVRC since December 2026. It is a project of its own: ERROR890 does not maintain it and is not responsible for it. Both are licensed under `GPL-3.0-only` (see `LICENSE`).
 
 ## Activity Workbench by DatUub
 

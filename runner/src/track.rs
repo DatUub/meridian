@@ -910,39 +910,6 @@ mod tests {
     #[test]
     fn shipped_meridian_tracks_load_and_check_cleanly() {
         let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes");
-        let city = Track::load(&routes.join("meridian-city.json")).unwrap();
-        assert_eq!(city.name, "meridian-city");
-        let names: Vec<&str> = city.zones.iter().map(|z| z.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "waterfront-towers",
-                "beach-boulevard",
-                "stadium-blocks",
-                "canal-district",
-                "high-rise-street",
-                "river-motorway"
-            ]
-        );
-        assert!(city.zones.iter().all(|z| z.place.is_some() && z.settle_s == Some(6.0)));
-        let light = |z: &Zone| {
-            let l = &z.route.light;
-            format!("{} {} {}", l.time_of_day, l.weather, z.route.clock_changes.len())
-        };
-        let lights: Vec<String> = city.zones.iter().map(light).collect();
-        assert_eq!(
-            lights,
-            [
-                "12:00 CLEAR 1",
-                "22:00 RAIN 0",
-                "12:00 RAIN 0",
-                "22:00 CLEAR 1",
-                "12:00 CLEAR 0",
-                "12:00 CLEAR 1"
-            ]
-        );
-        assert!(city.check_supported().is_ok());
-
         let heavy = Track::load(&routes.join("meridian-heavy.json")).unwrap();
         let names: Vec<&str> = heavy.zones.iter().map(|z| z.name.as_str()).collect();
         assert_eq!(heavy.name, "meridian-heavy");
@@ -963,10 +930,7 @@ mod tests {
         assert_eq!((blasts.len(), blasts[0].t, blasts[75].t), (76, 4.0, 56.5));
         let (at, far) = (plaza.place.unwrap(), |v: f32, o: f64| (f64::from(v) - o).abs());
         assert!(blasts.iter().all(|e| far(e.pos[0], at.x).hypot(far(e.pos[1], at.y)) >= 12.0));
-        // The third zone is the one of the city track, file and place.
-        let (third, sixth) = (&heavy.zones[2], &city.zones[5]);
-        assert_eq!((&third.route_sha256, third.place), (&sixth.route_sha256, sixth.place));
-        assert!(third.scene == Scene::default());
+        assert!(heavy.zones[2].scene == Scene::default());
 
         let kit = Track::load(&routes.join("meridian-kit.json")).unwrap();
         assert!(kit.check_supported().is_ok());
@@ -982,18 +946,5 @@ mod tests {
                 assert!(off <= 250.0, "{} at {}: {off}", z.name, a.t);
             }
         }
-
-        let riot = Track::load(&routes.join("meridian-riot.json")).unwrap();
-        assert_eq!(riot.name, "meridian-riot");
-        assert_eq!(riot.zones.len(), 1);
-        let z = &riot.zones[0];
-        assert_eq!(z.name, "riot-shootout");
-        assert!(z.scene.invincible && z.scene.no_wanted && z.scene.traffic == NATURAL);
-        assert!(z.scene.riot && z.scene.gang_war && z.scene.enemies.len() == 8);
-        let why = riot.check_supported().unwrap_err();
-        assert!(
-            why.contains("riot") && why.contains("gang_war") && why.contains("enemies"),
-            "{why}"
-        );
     }
 }

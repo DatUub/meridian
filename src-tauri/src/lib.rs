@@ -56,7 +56,6 @@ mod runner;
 mod saved_paths;
 mod session_user;
 mod setup_script;
-mod updater;
 mod verify;
 
 pub use cli::cli_main;
@@ -132,11 +131,12 @@ fn local_app_data() -> Option<PathBuf> {
         .or_else(|| std::env::var("LOCALAPPDATA").ok().map(PathBuf::from))
 }
 
-/// Meridian was called Dora Bench, and `Benchmark Studio` before that. Who used it then keeps that folder, with the
+/// This program was called Benchmark Studio, Dora Bench and Meridian. Who used it then keeps that folder, with the
 /// settings, kits and results in it: the settings name kit folders by their full path, so nothing is moved or copied.
 fn own_folder(local: &Path, legacy: &str) -> PathBuf {
-    let (new, old) = (local.join("Meridian"), local.join(legacy));
-    if old.is_dir() && !new.join("projects.json").is_file() { old } else { new }
+    let (new, meridian, old) = (local.join("Macabre Bench Tool"), local.join("Meridian"), local.join(legacy));
+    if let Some(used) = [&new, &meridian].into_iter().find(|dir| dir.join("projects.json").is_file()) { return used.clone(); }
+    if old.is_dir() { old } else { new }
 }
 
 fn app_data_dir() -> PathBuf {
@@ -490,7 +490,7 @@ fn sha256_file(path: &Path) -> String {
     receipt::sha256_file(path).unwrap_or_default()
 }
 
-/// The kit's key in saved settings, its folder name in the assets and beside Meridian.exe, and its name in the app.
+/// The kit's key in saved settings, its folder name in the assets and beside Macabre-Bench-Tool.exe, and its name in the app.
 const KIT_KEY: &str = "activity-kit";
 const KIT_DIR: &str = "activity-kit";
 const KIT_ZIP: &str = "activity-kit.zip";
@@ -783,7 +783,7 @@ fn apply_nvidia_heap_blocking(slug: &str) -> Result<Value, String> {
         let cli = std::env::current_exe().ok()
             .and_then(|path| path.parent().map(|dir| dir.join("meridian-cli.exe")))
             .filter(|path| path.is_file())
-            .ok_or_else(|| "meridian-cli.exe was not found beside Meridian.exe, so the UAC prompt cannot be opened.".to_string())?;
+            .ok_or_else(|| "meridian-cli.exe was not found beside Macabre-Bench-Tool.exe, so the UAC prompt cannot be opened.".to_string())?;
         if let Err(message) = run_elevated_heap_helper(&cli, &exe_text, mb) {
             return Ok(json!({"ok": false, "heap": nv_heap::status(&exe, mb), "message": message}));
         }
@@ -995,7 +995,7 @@ fn active_project<'a>(state: &'a Value) -> &'a Value {
 }
 
 /// The kit folder of a project. With no root set (the default), this is the activity-kit
-/// folder shipped next to Meridian.exe in the release zip, used in place.
+/// folder shipped next to Macabre-Bench-Tool.exe in the release zip, used in place.
 fn project_root(project: &Value) -> PathBuf {
     let root = project.get("root").and_then(|v| v.as_str()).unwrap_or("");
     if root.trim().is_empty() {
@@ -1041,7 +1041,7 @@ fn kit_roots_in(project: &Value, exe_dir: Option<&Path>, kits_base: &Path) -> Ve
     roots
 }
 
-/// After an update from kit 4 the kit folder beside Meridian.exe is a new one: gives its config.ps1 the game and work
+/// After an update from kit 4 the kit folder beside Macabre-Bench-Tool.exe is a new one: gives its config.ps1 the game and work
 /// folder that the kit's Setup saved in the old folder, where the new one has none.
 fn carry_over_kit_settings(exe_dir: &Path) {
     let configs = OLD_KIT_DIRS.iter().map(|dir| exe_dir.join(dir).join("config.ps1"));
@@ -2028,7 +2028,7 @@ fn results_fallback_root(kit_root: &Path) -> PathBuf {
     hasher.update(kit_root.to_string_lossy().to_ascii_lowercase().as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     let old = base_local.join("DoraBench");
-    let own = if old.is_dir() { old } else { base_local.join("Meridian") };
+    let own = [old, base_local.join("Meridian")].into_iter().find(|dir| dir.is_dir()).unwrap_or_else(|| base_local.join("Macabre Bench Tool"));
     own.join("results").join(format!("{}-{}", base, &digest[..8]))
 }
 
@@ -3821,9 +3821,7 @@ fn settings_data(state: &Value, project: &Value, themes: &[Value]) -> Value {
         "memory_timings": state["memory_timings"].as_str().unwrap_or(""),
         "cliPath": tool_beside("meridian-cli"),
         "mcpPath": tool_beside("meridian-mcp"),
-        "beta_updates": beta_updates_enabled(state),
         "animate_launcher": true,
-        "update_channel": if beta_updates_enabled(state) { "beta" } else { "stable" },
         "statePath": state_path().to_string_lossy(),
     })
 }
@@ -3957,7 +3955,7 @@ fn presentmon_file_problem(file: &Path) -> Option<String> {
 }
 
 /// Neither administrator rights nor the group that may record. The page finds its button by "Allow without admin".
-pub(crate) const NO_CAPTURE_RIGHT: &str = "Macabre Bench Tool cannot record frame times without administrator rights. Close it, right-click Meridian.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
+pub(crate) const NO_CAPTURE_RIGHT: &str = "Macabre Bench Tool cannot record frame times without administrator rights. Close it, right-click Macabre-Bench-Tool.exe and choose \"Run as administrator\". Or click \"Allow without admin\" once, which adds your Windows account to the \"Performance Log Users\" group, then sign out of Windows and back in.";
 
 /// Why no frame times could be recorded now. Checked before a run, so it does not fail minutes later without frames.
 #[cfg(windows)]
@@ -4211,22 +4209,6 @@ fn set_telemetry_enabled(enabled: bool, state: State<'_, AppState>) -> Result<Va
     write_state(&st)?;
     let project = active_project(&st);
     let message = if enabled { "Telemetry enabled" } else { "Telemetry disabled" };
-    let state_data = full_state(project, &st, live_status(&state), message);
-    Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
-}
-
-pub(crate) fn beta_updates_enabled(state: &Value) -> bool {
-    state.get("beta_updates").and_then(|v| v.as_bool()).unwrap_or(false)
-}
-
-#[tauri::command]
-fn set_beta_updates(enabled: bool, state: State<'_, AppState>) -> Result<Value, String> {
-    let _change = changing_state();
-    let mut st = read_state();
-    st["beta_updates"] = json!(enabled);
-    write_state(&st)?;
-    let project = active_project(&st);
-    let message = if enabled { "Beta updates enabled" } else { "Beta updates disabled" };
     let state_data = full_state(project, &st, live_status(&state), message);
     Ok(json!({"ok": true, "enabled": enabled, "state": state_data, "message": message}))
 }
@@ -5400,7 +5382,7 @@ fn setup_missing_message(root: &Path, assets_root: Option<&Path>, write_errors: 
         return "Linux source builds require Python 3, Git and Cargo.".to_string();
     }
     if root.as_os_str().is_empty() {
-        return "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe".to_string();
+        return "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Macabre-Bench-Tool.exe".to_string();
     }
     let mut message = format!("Activity Kit setup.ps1 was not found in {}", root.display());
     if !write_errors.is_empty() {
@@ -5976,7 +5958,7 @@ fn prepare_run_for_opts(slug: Option<String>, queue_mode: bool, heap_override: O
     let mut command = {
         let runner = root.join("Start-Bench.ps1");
         if !runner.is_file() {
-            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Meridian.exe.".to_string());
+            return prepare_fail(item_id.as_deref(), "Activity Kit folder not found. Unzip the whole release and keep the activity-kit folder next to Macabre-Bench-Tool.exe.".to_string());
         }
         eprintln!(
             "[permission-reset] Start-Bench.ps1: script reset {}; Rust fallback reset always runs ({})",
@@ -8324,7 +8306,6 @@ pub fn run() {
     if let Some(dir) = exe_dir() { carry_over_kit_settings(&dir); }
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
             settle_interrupted_rows();
@@ -8375,7 +8356,6 @@ pub fn run() {
             get_telemetry_enabled,
             set_telemetry_enabled,
             set_mcp_flights,
-            set_beta_updates,
             list_builds,
             forge_browser::browse_forge_builds,
             forge_browser::forge_repo_details,
@@ -8410,11 +8390,9 @@ pub fn run() {
             open_themes_folder,
             issue_report::prepare_issue_report,
             issue_report::open_issue_page,
-            updater::check_for_app_update,
-            updater::install_app_update,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building Meridian")
+        .expect("error while building Macabre Bench Tool")
         .run(|_app, event| match event {
             tauri::RunEvent::ExitRequested { .. } => app_diag_log("run exit requested"),
             tauri::RunEvent::Exit => app_diag_log("run exit"),
@@ -8452,13 +8430,6 @@ mod tests {
         assert_eq!(startup_window_color(&orchid, &themes), Some(tauri::window::Color(0xDD, 0xD6, 0xE0, 255)));
         assert_eq!(startup_window_color(&seafoam, &themes), Some(tauri::window::Color(0xD3, 0xDE, 0xDD, 255)));
         assert_eq!(parse_hex_color("invalid"), None);
-    }
-
-    #[test]
-    fn beta_updates_default_off_until_enabled() {
-        assert!(!beta_updates_enabled(&json!({})));
-        assert!(!beta_updates_enabled(&json!({"beta_updates": false})));
-        assert!(beta_updates_enabled(&json!({"beta_updates": true})));
     }
 
     #[test]
@@ -8924,7 +8895,7 @@ mod tests {
         assert_eq!(fs::read_to_string(kit.join("scripts").join("setup.ps1")).unwrap(), "# setup\n");
 
         let message = setup_missing_message(Path::new(""), None, &[]);
-        assert!(message.contains("activity-kit folder next to Meridian.exe"));
+        assert!(message.contains("activity-kit folder next to Macabre-Bench-Tool.exe"));
     }
 
     #[test]
@@ -10291,14 +10262,17 @@ $p.Kill(); $p.WaitForExit()
     #[test]
     fn a_data_folder_from_before_the_new_name_stays_in_use() {
         let tmp = TestDir::new("own-folder");
-        let (new, old) = (tmp.path().join("Meridian"), tmp.path().join("Benchmark Studio"));
+        let (new, meridian, old) = (tmp.path().join("Macabre Bench Tool"), tmp.path().join("Meridian"), tmp.path().join("Benchmark Studio"));
         let own = || own_folder(tmp.path(), "Benchmark Studio");
         assert_eq!(own(), new, "a new user");
         fs::create_dir_all(&old).unwrap();
         assert_eq!(own(), old);
-        // The results or run folder alone does not count as Meridian's own settings.
+        fs::create_dir_all(&meridian).unwrap();
+        fs::write(meridian.join("projects.json"), "{}").unwrap();
+        assert_eq!(own(), meridian);
+        // The results or run folder alone does not count as settings of its own.
         fs::create_dir_all(new.join("results")).unwrap();
-        assert_eq!(own(), old);
+        assert_eq!(own(), meridian);
         fs::write(new.join("projects.json"), "{}").unwrap();
         assert_eq!(own(), new);
     }
@@ -10312,7 +10286,7 @@ $p.Kill(); $p.WaitForExit()
             "the same kit root must always map to the same fallback folder");
         assert_ne!(a, b, "two kits must not share a fallback results folder");
         let place = a.to_string_lossy().to_ascii_lowercase();
-        assert!(place.contains(r"dorabench\results") || place.contains(r"meridian\results"),
+        assert!([r"dorabench\results", r"meridian\results", r"macabre bench tool\results"].iter().any(|root| place.contains(root)),
             "the fallback must live under the user-owned results root: {}", a.display());
         assert!(a.to_string_lossy().contains("kit3") || a.to_string_lossy().contains("kit3-"),
             "the kit name should appear in the fallback folder: {}", a.display());

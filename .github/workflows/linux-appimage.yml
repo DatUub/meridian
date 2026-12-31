@@ -34,7 +34,7 @@ jobs:
           Copy-Item runner\target\release\meridian-runner.exe runner-bundle\ -Force
           Copy-Item runner\target\release\runner_camera.dll runner-bundle\ -Force
           Copy-Item runner\LICENSE,runner\CREDITS.md,runner\SOURCES.md runner-bundle\ -Force
-          Get-ChildItem runner\routes\*.json | Where-Object { $_.Name -notin @('meridian-riot.json','riot-shootout.json') } | Copy-Item -Destination runner-bundle\routes\ -Force
+          Get-ChildItem runner\routes\*.json | Copy-Item -Destination runner-bundle\routes\ -Force
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -124,7 +124,7 @@ jobs:
           npx --yes @tauri-apps/cli@2.13.1 build --bundles appimage -- --locked
           version=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           mkdir out
-          cp target/release/bundle/appimage/*.AppImage "out/Meridian-$version-linux-x86_64.AppImage"
+          cp target/release/bundle/appimage/*.AppImage "out/Macabre-Bench-Tool-$version-linux-x86_64.AppImage"
           cp LICENSE CREDITS.md crates/meridian-egui/fonts/OFL-Inter.txt crates/meridian-egui/fonts/OFL-JetBrainsMono.txt out/
           (cd out && sha256sum *.AppImage | tee SHA256SUMS.txt)
 

@@ -40,7 +40,6 @@
   let freecamForm = { slug: "", consoles: "series-s", cap: "240", skipWarmup: false, repeats: "1", waitIdle: false };
   let recorder = { phase: "", text: "", error: "", seconds: 0 }; // what the route recorder said last; no phase: it is closed
   let routeName = ""; // the name for the next recorded route, as typed
-  let updateState = { checked: false, available: false, version: "", notes: "", status: "Not checked yet.", busy: false, error: "" };
 
   let buildsTab = "mine"; // "mine" or "browser"
   const FORGE_PAGE_SIZE = 12;
@@ -459,7 +458,6 @@
       get_telemetry_enabled: async () => await tauriInvoke("get_telemetry_enabled"),
       set_telemetry_enabled: async (enabled) => await tauriInvoke("set_telemetry_enabled", { enabled: !!enabled }),
       set_mcp_flights: async (enabled) => await tauriInvoke("set_mcp_flights", { enabled: !!enabled }),
-      set_beta_updates: async (enabled) => await tauriInvoke("set_beta_updates", { enabled: !!enabled }),
       run_build: async (slug) => {
         const res = await tauriInvoke("run_selected_build", { slug: slug || null });
         if (res && res.ok) {
@@ -490,8 +488,6 @@
       set_background_image: async (path) => await tauriInvoke("set_background_image", { path }),
       clear_background_image: async () => await tauriInvoke("clear_background_image"),
       open_themes_folder: async () => await tauriInvoke("open_themes_folder"),
-      check_for_app_update: async () => await tauriInvoke("check_for_app_update"),
-      install_app_update: async () => await tauriInvoke("install_app_update"),
     };
   }
 
@@ -3807,54 +3803,11 @@
   }
 
   function updateCardHtml() {
-    const noticeClass = updateState.error ? "" : "hidden";
-    const betaEnabled = Boolean(state && state.beta_updates);
-    const channelLabel = betaEnabled ? "beta" : (state && state.update_channel) || "stable";
     return `<div class="glass-card update-card">
-      <div class="update-card-head">
-        <h2 class="card-title">App Updates</h2>
-        <span class="update-channel-pill"><span id="updateChannel">${esc(channelLabel)}</span> channel</span>
-      </div>
-      <div class="update-grid">
-        <div class="update-info">
-          <div class="update-version-row"><span class="update-k">Installed version</span><strong class="update-version">v${esc(state.version || "-")}</strong></div>
-          <div class="update-status-row"><span class="update-k">Status</span><span class="update-status" id="updateStatus">${esc(updateState.status || "Not checked yet.")}</span></div>
-          <p class="card-sub update-note">Macabre Bench Tool is a modified version of Meridian. Updates here are the releases of Meridian, and installing one replaces Macabre Bench Tool. The app checks GitHub only when you click Check for updates; the download is verified before it is installed.</p>
-        </div>
-        <div class="update-side">
-          <label class="update-beta"><input type="checkbox" id="settingsBetaUpdates" ${betaEnabled ? "checked" : ""} /><span><strong>Beta channel</strong><small>Check meridian-beta.json for pre-release builds</small></span></label>
-          <div class="card-sub ${updateState.notes ? "" : "hidden"} update-notes" id="updateNotes">${esc(updateState.notes || "")}</div>
-          <div class="inline-notice ${noticeClass}" id="updateNotice" role="alert">${esc(updateState.error || "")}</div>
-          <div class="toolbar-group update-buttons">
-            <button class="btn btn-sm" id="checkUpdates" ${updateState.busy ? "disabled" : ""}>Check for updates</button>
-            <button class="btn btn-sm btn-primary ${updateState.available ? "" : "hidden"}" id="installUpdate" ${updateState.busy || (state.live && state.live.running) ? "disabled" : ""}>Install update and restart</button>
-          </div>
-        </div>
-      </div>
+      <h2 class="card-title">App Updates</h2>
+      <div class="update-version-row"><span class="update-k">Installed version</span><strong class="update-version">v${esc(state.version || "-")}</strong></div>
+      <p class="card-sub update-note">Macabre Bench Tool does not update itself. Download the latest ZIP from github.com/ScikuVRC/Macabre-Bench-Tool/releases and replace this folder by hand.</p>
     </div>`;
-  }
-
-  function syncUpdateCard() {
-    const status = $("#updateStatus");
-    if (!status) return;
-    status.textContent = updateState.status || "Not checked yet.";
-    const notes = $("#updateNotes");
-    if (notes) {
-      notes.textContent = updateState.notes || "";
-      notes.classList.toggle("hidden", !updateState.notes);
-    }
-    const notice = $("#updateNotice");
-    if (notice) {
-      notice.textContent = updateState.error || "";
-      notice.classList.toggle("hidden", !updateState.error);
-    }
-    const check = $("#checkUpdates");
-    if (check) check.disabled = updateState.busy;
-    const install = $("#installUpdate");
-    if (install) {
-      install.classList.toggle("hidden", !updateState.available);
-      install.disabled = updateState.busy || Boolean(state.live && state.live.running);
-    }
   }
 
   // ------------------------------------------------------------------ command line and AI assistants
@@ -4104,80 +4057,6 @@
     if (telemetry) telemetry.onchange = async () => {
       const result = await call("set_telemetry_enabled", telemetry.checked);
       if (!(result && result.ok)) telemetry.checked = !telemetry.checked;
-    };
-    const betaUpdates = $("#settingsBetaUpdates");
-    if (betaUpdates) betaUpdates.onchange = async () => {
-      const result = await call("set_beta_updates", betaUpdates.checked);
-      if (!(result && result.ok)) {
-        betaUpdates.checked = !betaUpdates.checked;
-      } else {
-        updateState = { busy: false, available: false, status: "Not checked yet.", notes: "", error: "" };
-        syncUpdateCard();
-      }
-    };
-    const checkUpdates = $("#checkUpdates");
-    if (checkUpdates) checkUpdates.onclick = async () => {
-      if (updateState.busy) return;
-      const bridge = api();
-      if (!bridge || typeof bridge.check_for_app_update !== "function") {
-        toast("App updates are available in the desktop app.");
-        return;
-      }
-      updateState = { ...updateState, busy: true, status: "Checking for updates...", error: "" };
-      syncUpdateCard();
-      try {
-        const result = await bridge.check_for_app_update();
-        if (result && result.ok) {
-          if (result.available) {
-            updateState = {
-              checked: true, available: true, version: result.version || "",
-              notes: result.notes || "", status: `Version ${result.version} is available.`,
-              busy: false, error: "",
-            };
-            toast(`Meridian ${result.version} is available.`);
-          } else {
-            updateState = {
-              checked: true, available: false, version: "", notes: "",
-              status: "There is no newer Meridian release.", busy: false, error: "",
-            };
-            toast("There is no newer Meridian release.");
-          }
-        } else {
-          const message = (result && result.message) || "Update check returned no answer.";
-          updateState = { ...updateState, checked: true, available: false, status: "Could not check for updates.", busy: false, error: message };
-          toast(message);
-        }
-      } catch (err) {
-        const message = String(err && err.message ? err.message : err);
-        updateState = { ...updateState, checked: true, available: false, status: "Could not check for updates.", busy: false, error: message };
-        toast(message);
-      }
-      syncUpdateCard();
-    };
-    const installUpdate = $("#installUpdate");
-    if (installUpdate) installUpdate.onclick = async () => {
-      if (updateState.busy || !updateState.available) return;
-      const bridge = api();
-      if (!bridge || typeof bridge.install_app_update !== "function") return;
-      if (!window.confirm(`Install Meridian ${updateState.version}? It replaces Macabre Bench Tool, which will close and restart as Meridian.`)) return;
-      updateState = { ...updateState, busy: true, status: `Downloading Meridian ${updateState.version}...`, error: "" };
-      syncUpdateCard();
-      try {
-        const result = await bridge.install_app_update();
-        if (result && result.ok) {
-          updateState = { ...updateState, busy: false, status: result.message || "Installing update. The app will restart." };
-          toast(updateState.status);
-        } else {
-          const message = (result && result.message) || "Could not install the update.";
-          updateState = { ...updateState, busy: false, status: "Update failed.", error: message };
-          toast(message);
-        }
-      } catch (err) {
-        const message = String(err && err.message ? err.message : err);
-        updateState = { ...updateState, busy: false, status: "Update failed.", error: message };
-        toast(message);
-      }
-      syncUpdateCard();
     };
   }
 

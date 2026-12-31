@@ -249,9 +249,9 @@ All pages are below `https://learn.microsoft.com/en-us/windows/win32/`. The date
 | `Shader preparation: <count> of <total> records` on stderr is a compile stage, and Enter cancels it | the stderr of a run of XEL 0.1.0 (build 7887e88) |
 | `count_still_s` 30 s | our own: in that run of 20 min the count never paused for more than 15 s |
 
-## 9. `routes\station-pan.json`
+## 9. `tests\routes\station-pan.json`
 
-Our own route. The start comes from the probe's camera logs: the player stands at (-911.171, -1232.308, 3.417) and the normal camera at (-912.308, -1230.403, 3.459), yaw -132.0. The pictures of the same runs show a free street along that view. The camera starts 2 m above the normal one, glides 5 m along the view in 20 s, turns 60 degrees to the left in 14 s and 128 degrees to the right in 24 s. Time and weather are our choice: 12:00 and `CLEAR`.
+A route of our own that only the tests use now. The start comes from the probe's camera logs: the player stands at (-911.171, -1232.308, 3.417) and the normal camera at (-912.308, -1230.403, 3.459), yaw -132.0. The pictures of the same runs show a free street along that view. The camera starts 2 m above the normal one, glides 5 m along the view in 20 s, turns 60 degrees to the left in 14 s and 128 degrees to the right in 24 s. Time and weather are our choice: 12:00 and `CLEAR`.
 
 ## 10. The recorder: `src\steer.rs`, `src\recorder.rs`, `src\starter\record.rs`, `src\starter\window.rs`, `src\starter\window_process.rs`
 
@@ -276,7 +276,7 @@ Our own route. The start comes from the probe's camera logs: the player stands a
 
 ## 11. Moving the zones of `meridian-city`: `tools\move_zones.py`, `routes\scout\`
 
-The tools and scouting tracks that this section names are not in this repository. It says how the paths were made.
+Meridian made these paths. Macabre Bench Tool no longer has the track `meridian-city`: it keeps `river-motorway` as a route, and the lines of `beach-boulevard`, `stadium-blocks` and `waterfront-towers` in `tools\streets`, because the scenes of `meridian-kit` follow them. The tools and scouting tracks that this section names are not in this repository. It says how the paths were made.
 
 The owner wants each zone moved by 3 to 5 km to the west, east, north or south, at random. `move_zones.py draw` draws with Python's `random.Random(20261226)`: for each zone in the track's order a direction (`choice`) and whole metres (`uniform(3000, 5000)`, rounded), five rounds. Draw 1 counts; if its place is unusable, the next one does. Draw 5 of `island-road` is left out by the owner's order. `track-1.json` has the control and draws 1 and 2, `track-2.json` draws 3 to 5.
 
@@ -343,7 +343,7 @@ The first scouting flight read ground at `control`, so the calls of `probe_groun
 
 | What | How | Source |
 |---|---|---|
-| The streets | the lines of `beach-boulevard`, `river-motorway` and `waterfront-towers` | section 11 |
+| The streets | the lines of `beach-boulevard`, `river-motorway`, `stadium-blocks` and `waterfront-towers` | section 11 |
 | The heights of roofs and of the plaza | the highest surface under the two flights and on the circle | `map_ground`, measured by flights of the runner in the real game on 2026-12-29 |
 | The door of the club | the place that players are sent to | the list of places of BZRK's bench kit |
 | The inside of the club | the lobby, the way past the bar, the steps and the dance floor | pictures of a flight of the runner that turned around at ten places in there, 2026-12-29 |

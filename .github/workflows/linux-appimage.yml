@@ -79,7 +79,18 @@ jobs:
           git -C "$RUNNER_TEMP/demo" add .
           git -C "$RUNNER_TEMP/demo" -c user.name=CI -c user.email=ci@example.org commit -m fixture
           git config --global url."file://$RUNNER_TEMP/demo".insteadOf https://example.org/demo
-          python3 src-tauri/src/native_build.py "$RUNNER_TEMP/work folder" demo https://example.org/demo HEAD larp Demo
+          # The build asks first, and Git may only use HTTPS. There is no window here and the fixture is a local
+          # folder, so this step answers the question and lets its own Git read the folder.
+          mkdir "$RUNNER_TEMP/fixture-tools"
+          printf '#!/bin/sh\nexit "$FIXTURE_ANSWER"\n' > "$RUNNER_TEMP/fixture-tools/zenity"
+          printf '#!/bin/sh\nGIT_ALLOW_PROTOCOL=https:file exec %s "$@"\n' "$(command -v git)" > "$RUNNER_TEMP/fixture-tools/git"
+          chmod +x "$RUNNER_TEMP/fixture-tools/zenity" "$RUNNER_TEMP/fixture-tools/git"
+          build() {
+            FIXTURE_ANSWER=$1 PATH="$RUNNER_TEMP/fixture-tools:$PATH" python3 src-tauri/src/native_build.py "$RUNNER_TEMP/work folder" demo https://example.org/demo HEAD larp Demo
+          }
+          if build 1; then echo "a declined build ran"; exit 1; fi
+          test ! -e "$RUNNER_TEMP/work folder"
+          build 0
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
           sys.path.insert(0, 'assets/activity-kit/universal')

@@ -59,7 +59,7 @@ fn has_flight(zip: &Path) -> Result<bool, String> {
     let mut bytes = 0u64;
     for at in 0..archive.len() { bytes = bytes.saturating_add(archive.by_index_raw(at).map_err(|err| failed(&err))?.size()); }
     if bytes > verify::MOST_BYTES { return Err("its files are larger than those of any results ZIP.".into()); }
-    let found = archive.file_names().any(|name| name == "freecam.json");
+    let found = archive.file_names().any(|name| name.is_ok_and(|name| name == "freecam.json"));
     Ok(found)
 }
 

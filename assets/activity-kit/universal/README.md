@@ -32,7 +32,7 @@ Hardware identity is serialized with the same keys in `run.json`: `vendor`, `mod
 - From this folder, install dependencies:
 
 ```sh
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.txt
 ```
 
 On Linux X11, timed keyboard input uses `pynput`. On Wayland, UniversalFAIRkit selects [`ydotool`](https://github.com/ReimuNotMoe/ydotool) when installed; its `ydotoold` service must be running and have access to `/dev/uinput`. If no backend is available, configure `input_backend: "none"` and use the benchmark application's own automation. On Wayland, screenshots use `grim` when available, then try `mss`. Screenshots cover the desktop, not a cropped game window.

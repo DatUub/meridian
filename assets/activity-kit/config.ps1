@@ -32,6 +32,12 @@ function Invoke-HiddenProcess {
         [int]$TimeoutMs = 0
     )
     if ([string]::IsNullOrWhiteSpace($FilePath)) { return $null }
+    # Windows looks for a bare name in the current folder before its own folders, and that can be the kit's.
+    if (-not [IO.Path]::IsPathRooted($FilePath)) {
+        $known = @(Get-Command -Name $FilePath -CommandType Application -ErrorAction SilentlyContinue)[0]
+        if (-not $known) { return $null }
+        $FilePath = $known.Path
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $FilePath
     $psi.Arguments = (@($Arguments) | ForEach-Object { ConvertTo-HiddenProcessArgument ([string]$_) }) -join ' '
@@ -92,9 +98,9 @@ if (-not $BuildsDir) { $BuildsDir = Join-Path ([IO.Path]::GetPathRoot($Kit)) 'ac
 # Intel PresentMon 2.6.1: the exact build Setup downloads and the one the actiVIty runs used.
 $BenchPresentMonSha = '809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A'
 
-# Checks a PresentMon binary. Primary gate: SHA256 equals the known Intel 2.6.1 hash. Otherwise the --help banner
-# (first line on stderr) must read 'PresentMon 2.x'; NVIDIA FrameView's PresentMon_x64.exe 1.9 answers with a blank
-# version (first line 'Capture Target Options:') and is rejected. Returns { Ok, Reason, Version, Sha }.
+# Checks a PresentMon binary: its SHA256 has to be that of Intel PresentMon 2.6.1. Another file is never started to ask
+# for its version: this runs as administrator, and the file could be anything. NVIDIA FrameView's PresentMon_x64.exe 1.9
+# is told by its name. Returns { Ok, Reason, Version, Sha }.
 function Test-IntelPresentMon {
     param([string]$Path)
     if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) {
@@ -102,26 +108,13 @@ function Test-IntelPresentMon {
     }
     $sha = ''
     try { $sha = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash } catch { $sha = '' }
-    if ($sha -eq $BenchPresentMonSha) {
+    if ($sha -match '^[a-f0-9]{64}$' -and $sha -eq $BenchPresentMonSha) {
         return [pscustomobject]@{ Ok = $true; Reason = 'SHA256 matches Intel PresentMon 2.6.1'; Version = '2.6.1'; Sha = $sha }
     }
-    # Not the known hash: accept any genuine Intel PresentMon 2.x by its banner, and reject FrameView 1.9.
-    $banner = ''
-    try {
-        $eo = [IO.Path]::Combine($env:TEMP, "pmhelp_$([guid]::NewGuid().ToString('N')).err")
-        $so = [IO.Path]::Combine($env:TEMP, "pmhelp_$([guid]::NewGuid().ToString('N')).out")
-        Start-Process -FilePath $Path -ArgumentList '--help' -NoNewWindow -Wait -RedirectStandardOutput $so -RedirectStandardError $eo | Out-Null
-        $banner = @(Get-Content -LiteralPath $eo -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 1) -join ''
-        if (-not $banner) { $banner = @(Get-Content -LiteralPath $so -ErrorAction SilentlyContinue | Where-Object { $_.Trim() } | Select-Object -First 1) -join '' }
-        Remove-Item -LiteralPath $eo, $so -Force -ErrorAction SilentlyContinue
-    } catch { $banner = '' }
-    if ($banner -match '^PresentMon\s+2\.') {
-        return [pscustomobject]@{ Ok = $true; Reason = "help banner '$banner'"; Version = $banner; Sha = $sha }
+    if ($Path -match 'FrameView|PresentMon_x64') {
+        return [pscustomobject]@{ Ok = $false; Reason = 'NVIDIA FrameView PresentMon 1.9 is unsupported: its capture exits 0 bytes. Use Intel PresentMon 2.6.1.'; Version = '1.9'; Sha = $sha }
     }
-    if ($Path -match 'FrameView' -or $banner -match 'PresentMon_x64') {
-        return [pscustomobject]@{ Ok = $false; Reason = "NVIDIA FrameView PresentMon 1.9 is unsupported (help banner '$banner'): its capture exits 0 bytes. Use Intel PresentMon 2.6.1."; Version = '1.9'; Sha = $sha }
-    }
-    return [pscustomobject]@{ Ok = $false; Reason = "not Intel PresentMon 2.x (help banner '$banner')"; Version = ''; Sha = $sha }
+    return [pscustomobject]@{ Ok = $false; Reason = "not Intel PresentMon 2.6.1 (SHA256 '$sha')."; Version = ''; Sha = $sha }
 }
 function Assert-PresentMon {
     param([string]$Path)

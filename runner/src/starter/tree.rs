@@ -5,7 +5,6 @@
 
 use std::mem::{size_of, zeroed};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::process::Child;
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -30,15 +29,9 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// Takes in `child`, which was started suspended, and lets it run. From
+    /// Takes in the process `pid`, which was started suspended, and lets it run. From
     /// here on the whole tree ends with the runner, see [`Tree::ends_with_us`].
-    pub fn of(child: &Child) -> Result<Tree, String> {
-        Self::of_handle(child.as_raw_handle(), child.id())
-    }
-
-    /// Takes in a suspended process handle, assigns it to a new job object, and
-    /// resumes its main thread. From here on the whole tree ends with the runner.
-    pub fn of_handle(process: HANDLE, pid: u32) -> Result<Tree, String> {
+    pub fn of(process: &OwnedHandle, pid: u32) -> Result<Tree, String> {
         // SAFETY: a new job without a name, and its handle is not inherited.
         let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if job.is_null() {
@@ -48,7 +41,7 @@ impl Tree {
         let tree = Tree { job: unsafe { OwnedHandle::from_raw_handle(job) } };
         tree.ends_with_us(true)?;
         // SAFETY: both handles are valid.
-        if unsafe { AssignProcessToJobObject(tree.handle(), process) } == 0 {
+        if unsafe { AssignProcessToJobObject(tree.handle(), process.as_raw_handle()) } == 0 {
             return Err(last_error("putting the build into the job"));
         }
         resume(pid)?;

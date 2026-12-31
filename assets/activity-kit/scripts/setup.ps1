@@ -156,6 +156,8 @@ function Install-WithWinget([string]$id, [string]$what, [string[]]$extra) {
 function Read-Catalog {
     @(Get-Content $CatalogFile | Where-Object { $_ -and -not $_.TrimStart().StartsWith('#') } | ForEach-Object {
         $f = $_ -split '\|'
+        # Each name gets into paths of this script.
+        if ($f[0].Trim() -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { Warn "builds\catalog.txt: the build '$($f[0].Trim())' is left out, its name cannot be used for files."; return }
         [pscustomobject]@{ Name = $f[0].Trim(); Display = $f[1].Trim(); Url = $f[2].Trim().TrimEnd('/'); Version = $f[3].Trim(); Cards = $f[4].Trim(); Launcher = $f[5].Trim() }
     })
 }
@@ -165,6 +167,9 @@ function Get-BuildInfo([string]$name) {
 }
 # The cargo package that is the build's program, from its Cargo.toml files: larp (larp family) or victory
 # (VIctory family), and the name of the exe it makes.
+# Names in a repository's Cargo.toml get onto a command line of cmd.exe and into file names. Cargo itself allows a
+# package only letters, digits, "-" and "_"; anything else is somebody's attempt to add a command.
+function Test-CargoName([string]$name) { $name -match '\A[A-Za-z0-9_][A-Za-z0-9_-]*\z' }
 function Find-Package([string]$src) {
     $tomls = Get-ChildItem $src -Recurse -Filter Cargo.toml -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\target\\' }
     foreach ($f in $tomls) {
@@ -172,8 +177,10 @@ function Find-Package([string]$src) {
         foreach ($l in (Get-Content $f.FullName)) {
             if ($l -match '^\s*\[\[?([^\]]+)\]\]?\s*$') { $sec = $Matches[1].Trim(); continue }
             if ($l -match '^\s*name\s*=\s*"([^"]+)"') {
-                if ($sec -eq 'package' -and -not $pkg) { $pkg = $Matches[1] }
-                elseif ($sec -eq 'bin') { $bins += $Matches[1] }
+                $found = $Matches[1]
+                if (-not (Test-CargoName $found)) { continue }
+                if ($sec -eq 'package' -and -not $pkg) { $pkg = $found }
+                elseif ($sec -eq 'bin') { $bins += $found }
             }
         }
         if ($pkg -in 'larp', 'victory') {
@@ -192,8 +199,10 @@ function Find-Package([string]$src) {
         foreach ($l in (Get-Content $f.FullName)) {
             if ($l -match '^\s*\[\[?([^\]]+)\]\]?\s*$') { $sec = $Matches[1].Trim(); continue }
             if ($l -match '^\s*name\s*=\s*"([^"]+)"') {
-                if ($sec -eq 'package' -and -not $pkg) { $pkg = $Matches[1] }
-                elseif ($sec -eq 'bin') { $bins += $Matches[1] }
+                $found = $Matches[1]
+                if (-not (Test-CargoName $found)) { continue }
+                if ($sec -eq 'package' -and -not $pkg) { $pkg = $found }
+                elseif ($sec -eq 'bin') { $bins += $found }
             }
         }
         if (-not $pkg) { continue }
@@ -225,26 +234,57 @@ function Find-Rt([string]$src, [string]$family, [string]$prefix = 'LARP') {
 }
 # The commands a build's exe lists in its --help.
 function Get-Commands([string]$exe, [string]$logFile) {
-    $null = Invoke-Quiet $exe @('--help') $logFile
+    (Start-BuildProcess $exe '--help' $logFile "$logFile.err").WaitForExit()
     @(Get-Content $logFile, "$logFile.err" -ErrorAction SilentlyContinue | Where-Object { $_ -match '^\s{2}([a-z][a-z0-9-]*)\s' } | ForEach-Object { $Matches[1] })
+}
+# The name, the address and the version of a build get into paths and onto git's command line, and the catalog can be
+# from anybody. Without this check a version that starts with "-" is an option to git, and one with a space is two
+# arguments. Git may only use https, and ssh for people who have a key: its other protocols can start programs.
+function Assert-SafeSource($b) {
+    if ($b.Name -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { throw "the build's name '$($b.Name)' cannot be used for files (letters, digits, '.', '_' and '-' only)." }
+    if ($b.Url -cnotmatch '\A(?i:https)://[A-Za-z0-9][A-Za-z0-9._~:/%+@=&?#-]*\z' -and
+        $b.Url -cnotmatch '\Agit@[A-Za-z0-9][A-Za-z0-9.-]*:[A-Za-z0-9._~/][A-Za-z0-9._~/-]*\z') { throw "'$($b.Url)' is not an https address of a repository." }
+    if ($b.Version -and ($b.Version -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._/+@-]*\z' -or $b.Version.Contains('..'))) { throw "'$($b.Version)' is not a version that git may get." }
+    $env:GIT_ALLOW_PROTOCOL = 'https:ssh'
+}
+function Confirm-CommunityBuild($url, $ref) {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if ((New-Object Security.Principal.WindowsPrincipal($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'Builds require a standard user. Restart without administrator rights.'
+    }
+    if ($url -cnotmatch '^https://[a-zA-Z0-9][a-zA-Z0-9.-]*(/(rad:)?[a-zA-Z0-9_.-]+)+\z' -or $url -match '[/:]\.\.?(/|$)') {
+        throw 'Invalid HTTPS repository.'
+    }
+    if ($ref -and ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$')) {
+        throw 'Invalid Git ref.'
+    }
+    Add-Type -AssemblyName System.Windows.Forms
+    $message = "Unverified community source: $url`nVersion: $ref`nBuilding runs third-party code as your user. Continue?"
+    if ([Windows.Forms.MessageBox]::Show($message, 'Meridian build', 'YesNo', 'Warning', 'Button2') -ne 'Yes') {
+        throw 'Community build declined.'
+    }
 }
 # Gets the build's source at its version into <work>\<name>-src. Returns the commit.
 function Get-Source($b) {
+    Assert-SafeSource $b
+    $env:GIT_TERMINAL_PROMPT = '0'
     $src = Join-Path $BuildsDir "$($b.Name)-src"
     $glog = Join-Path $BuildsDir "logs\git-$($b.Name).log"
     $ref = $b.Version
+    Confirm-CommunityBuild $b.Url $ref
     # Git address: the page address with .git (some git hosts refuse it without).
     $gitUrl = if ($b.Url -match '\.git$') { $b.Url } else { "$($b.Url).git" }
     if (-not $ref) {
         # Unpinned + Latest: newest stable tag. versionsort.suffix=- keeps a prerelease from
         # ranking above its own stable tag; the suffix filter then drops alpha/beta/rc/pre/dev.
-        $rc = Invoke-Quiet $git @('-c', 'versionsort.suffix=-', 'ls-remote', '--tags', '--refs', '--sort=-v:refname', $gitUrl) $glog
+        $rc = Invoke-Quiet $git @('-c', 'versionsort.suffix=-', 'ls-remote', '--tags', '--refs', '--sort=-v:refname', '--', $gitUrl) $glog
         if ($rc -ne 0) { throw "its git page could not be reached ($($b.Url))." }
-        $tags = @(Get-Content $glog | ForEach-Object { if ($_ -match 'refs/tags/(.+)$') { $Matches[1] } })
+        $tags = @(Get-Content $glog | ForEach-Object { if ($_ -cmatch 'refs/tags/([A-Za-z0-9][A-Za-z0-9._/+@-]*)$') { $Matches[1] } })
         $stable = @($tags | Where-Object { $_ -notmatch '(?i)-(alpha|beta|rc|pre|dev)([.-]?\d+)*$' })
         $pick = if ($stable.Count -gt 0) { $stable[0] } elseif ($tags.Count -gt 0) { $tags[0] } else { $null }
         $ref = if ($pick) { $pick } else { 'HEAD' }
     }
+    if ($ref -notmatch '^[a-zA-Z0-9_+@][a-zA-Z0-9_+@./-]*\z' -or $ref -match '\.\.|//|/\.|\.lock(/|$)|[./]$|^@$') { throw 'Invalid remote tag.' }
     $marker = Join-Path $src '.git\bench-ref'
     if ($ref -ne 'HEAD' -and (Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq "$($b.Url) $ref")) {
         return @{ Ref = $ref; Commit = (& $git -C $src rev-parse HEAD).Trim() }
@@ -266,14 +306,14 @@ function Get-Source($b) {
             Remove-Item -LiteralPath $tmp -Recurse -Force
         }
         Info "cloning $gitUrl into $tmp ..."
-        $rc = Invoke-Quiet $git @('clone', '--quiet', '--depth', '1', '--no-checkout', $gitUrl, "`"$tmp`"") $glog
+        $rc = Invoke-Quiet $git @('clone', '--quiet', '--depth', '1', '--no-checkout', '--', $gitUrl, "`"$tmp`"") $glog
         if ($rc -ne 0) { throw "git could not clone $gitUrl into $tmp (details in $glog.err)." }
         Move-Item -LiteralPath $tmp -Destination $src -Force
     }
     $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'remove', 'origin') $glog
-    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'add', 'origin', $gitUrl) $glog
+    $null = Invoke-Quiet $git @('-C', "`"$src`"", 'remote', 'add', '--', 'origin', $gitUrl) $glog
     Info "downloading $ref from $($b.Url) ..."
-    $rc = Invoke-Quiet $git @('-C', "`"$src`"", 'fetch', '--quiet', '--depth', '1', 'origin', $ref) $glog
+    $rc = Invoke-Quiet $git @('-C', "`"$src`"", 'fetch', '--quiet', '--depth', '1', '--', 'origin', $ref) $glog
     if ($rc -ne 0) { throw "git could not download version $ref from $($b.Url) (details in $glog.err)." }
     $rc = Invoke-Quiet $git @('-C', "`"$src`"", '-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--force', '--detach', 'FETCH_HEAD') $glog
     if ($rc -ne 0) { throw "git could not check out $ref (details in $glog.err)." }
@@ -297,21 +337,62 @@ function Set-NoDriverProfile([string]$src) {
     }
     $done
 }
-function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
-    $lk = if ($locked) { ' --locked' } else { '' }
-    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $src + '" && cargo build --release' + $lk + ' -p ' + $pkg + ' > "' + $blog + '" 2>&1'
-    $p = Start-Process cmd.exe -ArgumentList '/d', '/s', '/c', "`"$cmdLine`"" -NoNewWindow -PassThru
-    $null = $p.Handle
-    $t0 = Get-Date
-    while (-not $p.HasExited) {
-        Start-Sleep -Seconds 5
-        $n = 0
-        if (Test-Path $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
-        Write-Host ("`r       {0} min, {1} parts compiled   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
+$script:DoraVcVarsLoaded = $false
+function Import-VcVars([string]$path) {
+    if ($script:DoraVcVarsLoaded) { return }
+    if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Visual Studio C++ build tools were not found (vcvars64.bat is missing).' }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $env:ComSpec
+    $psi.Arguments = '/d /s /c "call "' + ($path -replace '"', '""') + '" >nul && set"'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    if ($null -eq $proc) { throw 'Could not start cmd.exe for the Visual Studio build environment.' }
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    if ($proc.ExitCode -ne 0) { throw "Visual Studio build environment failed (exit $($proc.ExitCode)): $($stderr.Trim())" }
+    foreach ($line in ($stdout -split "`r?`n")) {
+        if ($line -match '^(?<name>[^=]+)=(?<value>.*)$') {
+            $name = $Matches['name']
+            $value = $Matches['value']
+            if ($name -and $name[0] -ne '=') {
+                try { [Environment]::SetEnvironmentVariable($name, $value, 'Process') } catch { }
+            }
+        }
     }
+    $script:DoraVcVarsLoaded = $true
+}
+
+function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
+    if (-not (Test-CargoName $pkg)) { throw "The package name '$pkg' in the source cannot be used on a command line." }
+    Import-VcVars $vcvars
+    $cargo = Get-Command cargo -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $cargo) { throw 'cargo was not found on PATH.' }
+    $outLog = "$blog.stdout"
+    # A source brings programs that cargo runs while it compiles.
+    Push-Location -LiteralPath $src
+    try { $p = Start-BuildProcess $cargo.Path "build --release$(if ($locked) { ' --locked' }) -p $pkg" $outLog $blog $src } finally { Pop-Location }
+    $t0 = Get-Date
+    try {
+        while (-not $p.HasExited) {
+            Start-Sleep -Seconds 5
+            $n = 0
+            if (Test-Path -LiteralPath $blog) { $n = @(Select-String -LiteralPath $blog -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+            Write-Host ("`r       {0} min, {1} parts compiled   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
+        }
+    } finally { Stop-BuildProcess $p }   # Ctrl+C does not reach it by itself
     Write-Host ''
     $p.WaitForExit()
-    $p.ExitCode
+    $code = $p.ExitCode
+    if (Test-Path -LiteralPath $outLog) {
+        $stdout = [IO.File]::ReadAllText($outLog)
+        if ($stdout) { [IO.File]::AppendAllText($blog, $stdout) }
+        Remove-Item -LiteralPath $outLog -Force -ErrorAction SilentlyContinue
+    }
+    return $code
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -320,6 +401,7 @@ Write-Host '  actiVIty bench kit - Setup' -ForegroundColor White
 Write-Host '  Gets the builds you pick and everything they need. Compiling takes 5-20 minutes per build the' -ForegroundColor Gray
 Write-Host '  first time; you can use the PC meanwhile.' -ForegroundColor Gray
 . (Join-Path $Kit 'config.ps1')
+. (Join-Path $Kit 'scripts\lower_rights.ps1')
 Update-PathFromSystem
 
 # 1. This PC ----------------------------------------------------------------------------------------------------
@@ -455,13 +537,14 @@ while ($true) {
         Info 'Only add a build from its author''s own git page (the one the actiVIty site lists), never a re-upload.'
         $url = (Read-Line '       Its git page, for example https://github.com/someone/somebuild').Trim().TrimEnd('/')
         $url = $url -replace '\.git$', ''
-        if ($url -notmatch '^https://[^\s/]+/[^\s]+$') { Warn 'That isn''t a web address starting with https://.'; continue }
+        if ($url -cnotmatch '\Ahttps://[A-Za-z0-9][A-Za-z0-9._~:%+@-]*/[A-Za-z0-9._~:/%+@=&?#-]+\z') { Warn 'That isn''t a web address starting with https://.'; continue }
         $seg = ($url -split '/')[-1]
         $name = ($seg.ToLower() -replace '[^a-z0-9-]', '-')
         $same = @($cat | Where-Object { $_.Url.TrimEnd('/') -eq $url })
         if ($same.Count) { Warn "It's already listed as $($same[0].Display)."; $sel = @($sel + $same[0].Name | Select-Object -Unique); continue }
         while (@($cat | Where-Object { $_.Name -eq $name }).Count -or (Test-Path (Join-Path $Kit "builds\$name\profile.txt"))) { $name = "$name-2" }
         $ver = (Read-Line '       Which version? A tag such as v1.0, or press Enter for the newest').Trim()
+        if ($ver -and ($ver -cnotmatch '\A[A-Za-z0-9][A-Za-z0-9._/+@-]*\z' -or $ver.Contains('..'))) { Warn 'That isn''t a version: use a tag such as v1.0, or a commit.'; continue }
         Add-Content $CatalogFile "$name|$seg|$url|$ver|?|auto" -Encoding ascii
         $sel = @($sel + $name | Select-Object -Unique)
         Ok "Added $seg"
@@ -540,6 +623,9 @@ foreach ($b in $chosen) {
         # What kind of build it is.
         $pk = Find-Package $src
         if (-not $pk) { throw "no program found in its source (no Rust package with a main program), so the kit can't run it yet. Tell the actiVIty team." }
+        if ($pk.Package -cnotmatch '^[A-Za-z0-9_-]+$' -or $pk.Bin -cnotmatch '^[A-Za-z0-9_-]+$') {
+            throw "its Cargo.toml has an invalid package or binary name."
+        }
         $isAuto = $b.Launcher -eq 'auto'
         if (-not $isAuto -and -not $Profiles.ContainsKey($b.Launcher)) { throw "its launcher '$($b.Launcher)' isn't in this kit." }
         Ok "$($pk.Family) family, program $($pk.Bin).exe$(if ($pk.Prefix -notin 'LARP', 'VICTORY') { ", settings names $($pk.Prefix)_*" })"
@@ -608,6 +694,7 @@ foreach ($b in $chosen) {
             }
         }
         if ($isAuto) {
+            $safeDisplay = ($b.Display -replace '[\r\n\x00]', ' ').Trim()
             $prep = if ($pk.Family -eq 'larp') { @(@('preload', 'precompile', 'prepare-shaders') | Where-Object { $_ -in $cmds } | Select-Object -First 1) }
                     else { @(@('shaders', 'warm') | Where-Object { $_ -in $cmds }) }
             $rt = Find-Rt $src $pk.Family $pk.Prefix
@@ -615,7 +702,7 @@ foreach ($b in $chosen) {
             $dataEnv = 'BENCH_DATA_DIR'
             $bd = Join-Path $Kit "builds\$($b.Name)"
             New-Item -ItemType Directory -Force $bd | Out-Null
-            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $($b.Display) runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
+            Set-Content (Join-Path $bd 'play.ps1') "# Made by Setup: $safeDisplay runs with the kit's generic $($pk.Family)-family launcher.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-play.ps1')" -Encoding ascii
             Set-Content (Join-Path $bd 'prep.ps1') "# Made by Setup: the build's own shader preparation, through the kit's generic $($pk.Family)-family script.`r`n`$BuildName = '$($b.Name)'`r`n. (Join-Path `$PSScriptRoot '..\_auto\$($pk.Family)-prep.ps1')" -Encoding ascii
             $launcherDir = "builds\$($b.Name)"
         } else {
@@ -654,14 +741,14 @@ $pm = Join-Path $Kit 'tools\PresentMon.exe'
 New-Item -ItemType Directory -Force (Split-Path -Parent $pm) | Out-Null
 Get-Verified $PresentMon.Url $pm $PresentMon.Sha $PresentMon.What
 # Post-check: after the (idempotent, hash-skipped) download the file must exist, match the Intel hash and pass the
-# Intel 2.x banner check. Fail loudly, naming the expected path and hash, so a stale FrameView copy can never slip in.
+# check of config.ps1. Fail loudly, naming the expected path and hash, so a stale FrameView copy can never slip in.
 if (-not (Test-Path -LiteralPath $pm)) { Fail "PresentMon missing after download: $pm. Run '1 - Setup.cmd' again." }
 if ((Get-FileHash -LiteralPath $pm -Algorithm SHA256).Hash -ne $PresentMon.Sha) {
     Fail "The PresentMon at $pm is not Intel PresentMon 2.6.1 (SHA256 mismatch).`n       Delete it and run Setup again: it re-downloads Intel PresentMon 2.6.1 (SHA256 809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A)."
 }
 $pmCheck = Test-IntelPresentMon -Path $pm
 if (-not $pmCheck.Ok) {
-    Fail "The PresentMon at $pm failed the Intel 2.x check: $($pmCheck.Reason)`n       Delete it and run Setup again: it re-downloads Intel PresentMon 2.6.1 (SHA256 809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A)."
+    Fail "The PresentMon at $pm failed the check: $($pmCheck.Reason)`n       Delete it and run Setup again: it re-downloads Intel PresentMon 2.6.1 (SHA256 809C339627136CB618B1C702A330045614D90BED42A9A4C74F0D817D8142845A)."
 }
 Ok "PresentMon: Intel 2.6.1 verified ($($pmCheck.Reason))"
 

@@ -106,7 +106,7 @@ pub(crate) fn review(flight: &Value) -> String {
         lines.extend(notes.iter().filter_map(Value::as_str).map(|note| format!("  {note}")));
     }
     lines.extend([String::new(),
-        format!("The amounts are those of the fair run on {METHOD}. This is Meridian's own count, not a score of that site."),
+        format!("The amounts are those of the fair run on {METHOD}. This is Macabre Bench Tool's own count, not a score of that site."),
         "It covers this flight only. What the build does on its own default settings is not in it.".to_string(),
         "The frame rates are as measured. No points were taken off them.".to_string()]);
     lines.join("\n") + "\n"

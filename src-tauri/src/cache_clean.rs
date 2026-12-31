@@ -60,8 +60,8 @@ impl Known {
     /// Whether Meridian or Setup had a build of this name in this build folder.
     fn had_build(&self, work: &Path, slug: &str) -> bool {
         self.named.contains(&slug.to_lowercase())
-            || work.join("build-info").join(format!("{slug}.json")).is_file()
-            || ["run", "src"].iter().any(|kind| work.join(format!("{slug}-{kind}")).is_dir())
+            || safe_names::is_name(slug) && work.join("build-info").join(format!("{slug}.json")).is_file()
+            || safe_names::is_name(slug) && ["run", "src"].iter().any(|kind| work.join(format!("{slug}-{kind}")).is_dir())
     }
 
     /// Why this counts as the cache of an old build. None: it is in use.
@@ -244,7 +244,7 @@ pub(crate) fn hold(state: &AppState) -> Result<(Busy, Option<Arc<RunLock>>), Str
 /// Deletes what Setup made for a build in the build folder `work`, and its shader caches. `state` no longer has the build.
 /// Results stay, and so does everything outside `work`. Returns the names of what is left.
 pub(crate) fn delete_build_files(state: &Value, work: &Path, slug: &str) -> Vec<String> {
-    if !work.is_absolute() || slug.is_empty() || slug.contains(['/', '\\', ':']) { return Vec::new(); }
+    if !work.is_absolute() || !safe_names::is_name(slug) { return Vec::new(); }
     let known = Known::of(state);
     let mut left = Vec::new();
     let broken = format!("{slug}-src.broken-").to_lowercase();

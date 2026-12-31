@@ -3,7 +3,7 @@ use super::gates::{pattern, peak, GateVerdict, RtEvidence};
 pub(super) fn evaluate(warm: &str, measured: &str) -> GateVerdict {
     let mut e = RtEvidence::default();
     let counters = pattern!(
-        r"\b(instance_misses|skipped[ _]total|why_sum|geom|(?:remap_)?active_miss(?:es)?|lru_evicted|dispatches_dropped_not_ready|title_failed_allocations|updates_without_source|copies_without_source)\s*[:=]\s*([\d./]+)"
+        r"\b(instance_misses|skipped[ _]total|why_sum|geom|(?:remap_)?active_miss(?:es)?|lru_evicted|dispatches_dropped_not_ready|title_failed_allocations|missing_source_ops)\s*[:=]\s*([\d./]+)"
     );
     let memory = pattern!(
         r"\b(?:structures_mb|slab_mb)\s*=\s*([\d.]+)|\barena\s*=\s*\d+\s*\(([\d.]+)\s*MB\)|\brt mem(?:ory)?[^:\n]*:\s*([\d.]+)\s*MiB"

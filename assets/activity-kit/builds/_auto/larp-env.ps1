@@ -4,9 +4,12 @@
 . (Join-Path $PSScriptRoot '..\..\config.ps1')
 $info = Get-Content (Join-Path $BuildsDir "build-info\$BuildName.json") -Raw | ConvertFrom-Json
 $here = Join-Path $BuildsDir "$BuildName-run"
+# A file of this build's own folder, and not one from anywhere else on the PC.
+if ("$($info.runExe)" -notmatch '\A(?!.*(?:\A|[\\/])\.{1,2}(?:[\\/]|\z))[^:\\/\r\n]+(?:[\\/][^:\\/\r\n]+)*\z') { throw "The record of $BuildName names no program of its own folder. Run Setup again." }
 $exe = Join-Path $here $info.runExe
 # The build's settings names: LARP_*, or a renamed fork's own (clancy-larp: CLANCY_*), from Setup's build-info.
 $pfx = if ("$($info.envPrefix)") { "$($info.envPrefix)" } else { 'LARP' }
+if ($pfx -notmatch '\A[A-Za-z][A-Za-z0-9_]*\z') { throw "The record of $BuildName has '$pfx' as the start of its settings' names. Run Setup again." }
 function Set-BuildEnv([string]$n, [string]$v) { Set-Item "env:$($pfx)_$n" $v }
 function Get-BuildEnv([string]$n) { (Get-Item "env:$($pfx)_$n" -ErrorAction SilentlyContinue).Value }
 Get-ChildItem "env:$($pfx)_*" | ForEach-Object { Remove-Item "env:$($_.Name)" }

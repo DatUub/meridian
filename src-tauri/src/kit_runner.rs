@@ -171,7 +171,7 @@ fn launcher_fields(build: &BuildFiles, name: &str) -> Value {
     if prefixes.is_empty() {
         prefixes = build.list("envPrefix");
     }
-    prefixes.retain(|prefix| is_variable_name(prefix));
+    prefixes.retain(|prefix| safe_names::may_set_variable(&format!("{prefix}_DATA_DIR")));
     let default_prefix = family.name().to_ascii_uppercase();
     if prefixes.is_empty() {
         prefixes.push(&default_prefix);
@@ -201,15 +201,11 @@ fn launcher_fields(build: &BuildFiles, name: &str) -> Value {
     fields
 }
 
-fn is_variable_name(text: &str) -> bool {
-    text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Setup records a build's ray tracing switch as `env:NAME=on/off`. Runs use the "on" value.
 fn ray_tracing_variable(switch: &str) -> Option<(&str, &str)> {
     let (name, values) = switch.strip_prefix("env:")?.split_once('=')?;
     let (on, _off) = values.split_once('/')?;
-    is_variable_name(name).then_some((name, on))
+    safe_names::may_set_variable(name).then_some((name, on))
 }
 
 /// Copies Meridian's bundled setup into `stage`, together with the kit's catalog and mod hook, so a kit that only

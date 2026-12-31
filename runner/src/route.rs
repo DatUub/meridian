@@ -344,7 +344,7 @@ mod tests {
     /// place in the probe's logs, and above the camera that stood free there.
     #[test]
     fn the_test_route_is_slow_and_near_the_start() {
-        let r = Route::parse(include_str!("../routes/station-pan.json")).unwrap();
+        let r = Route::parse(include_str!("../tests/routes/station-pan.json")).unwrap();
         assert_eq!((r.name.as_str(), r.path.seconds()), ("station-pan", 60.0));
         assert!((9..17).contains(&r.light.hour) && r.fov_deg.is_none());
         const PLAYER: [f64; 3] = [-911.171, -1232.308, 3.417];

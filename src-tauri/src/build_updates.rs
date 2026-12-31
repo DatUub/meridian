@@ -1,7 +1,6 @@
 //! Whether the repository of a build has a newer version than the build. Only on a click of the user: git asks the
 //! repository for its list of versions, and nothing is downloaded or changed.
 use std::io::Read;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 const TIME_LIMIT: Duration = Duration::from_secs(30);
@@ -25,7 +24,8 @@ fn address(source: &str) -> Result<String, String> {
 /// The versions of the repository, the newest first. Git never asks for a password here: a window of it would come up
 /// behind this one.
 fn ask(address: &str) -> Result<String, String> {
-    let mut command = crate::hw_meta::hidden_command(Path::new("git"));
+    let git = crate::hw_meta::installed_tool("git").ok_or("Git is not installed.")?;
+    let mut command = crate::hw_meta::hidden_command(&git);
     // With the suffix, v1.0-beta counts as older than v1.0.
     command.args(["-c", "versionsort.suffix=-", "ls-remote", "--sort=-v:refname", "--", address, "HEAD", "refs/heads/*", "refs/tags/*"])
         .env("GIT_TERMINAL_PROMPT", "0").env("GCM_INTERACTIVE", "never").env("GIT_ALLOW_PROTOCOL", "https").current_dir(std::env::temp_dir());

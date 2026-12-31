@@ -33,8 +33,20 @@ struct AlignedContext(CONTEXT);
 /// changes nothing: the exception goes on as it would without us.
 unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
     const CONTINUE_SEARCH: i32 = 0;
-    // SAFETY: the system hands over valid records.
+    struct ResetReading;
+    impl Drop for ResetReading {
+        fn drop(&mut self) {
+            READING_STACK.store(0, SeqCst);
+        }
+    }
+    if info.is_null() {
+        return CONTINUE_SEARCH;
+    }
+    // SAFETY: pointers are verified non-null before dereferencing.
     unsafe {
+        if (*info).ExceptionRecord.is_null() || (*info).ContextRecord.is_null() {
+            return CONTINUE_SEARCH;
+        }
         let record = &*(*info).ExceptionRecord;
         if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION {
             return CONTINUE_SEARCH;
@@ -53,16 +65,21 @@ unsafe extern "system" fn on_exception(info: *mut EXCEPTION_POINTERS) -> i32 {
         slot.thread.store(thread, Relaxed);
         slot.tick_ms.store(GetTickCount64(), Relaxed);
         slot.address.store(record.ExceptionAddress as u64, Relaxed);
-        slot.access.store(record.ExceptionInformation[0] as u64, Relaxed);
-        slot.accessed.store(record.ExceptionInformation[1] as u64, Relaxed);
+        if record.NumberParameters >= 2 {
+            slot.access.store(record.ExceptionInformation[0] as u64, Relaxed);
+            slot.accessed.store(record.ExceptionInformation[1] as u64, Relaxed);
+        } else {
+            slot.access.store(0, Relaxed);
+            slot.accessed.store(0, Relaxed);
+        }
         slot.frames[0].store((*(*info).ContextRecord).Rip, Relaxed);
         slot.count.store(1, Relaxed);
         // From here on it counts, even if the walk below fails.
         slot.done.store(number.wrapping_add(1), Release);
         if READING_STACK.compare_exchange(0, thread, SeqCst, SeqCst).is_ok() {
+            let _reset = ResetReading;
             let mut c = AlignedContext(*(*info).ContextRecord);
             walk(&mut c.0, slot);
-            READING_STACK.store(0, SeqCst);
         }
         CONTINUE_SEARCH
     }
@@ -75,7 +92,10 @@ unsafe fn walk(c: &mut CONTEXT, slot: &CrashSlot) {
         let (mut low, mut high) = (0, 0);
         GetCurrentThreadStackLimits(&mut low, &mut high);
         for n in 1..CRASH_FRAMES {
-            if !c.Rsp.is_multiple_of(8) || c.Rsp < low as u64 || c.Rsp + 8 > high as u64 {
+            if !c.Rsp.is_multiple_of(8)
+                || c.Rsp < low as u64
+                || c.Rsp.checked_add(8).is_none_or(|end| end > high as u64)
+            {
                 return;
             }
             let mut image = 0;

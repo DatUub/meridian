@@ -29,23 +29,35 @@ function Invoke-DoraNative([string]$src, [string]$pkg, [string]$blog, [bool]$loc
     $native = Join-Path $src 'native'
     if (-not (Test-Path -LiteralPath (Join-Path $native 'Cargo.toml'))) { return $null }
     $log = "$blog.native"
+    $outLog = "$log.stdout"
     $target = 'x86_64-pc-windows-msvc'
-    $lk = if ($locked) { ' --locked' } else { '' }
-    $cmdLine = 'call "' + $vcvars + '" >nul && cd /d "' + $native + '" && cargo build --release' + $lk + ' -p darner-native --target ' + $target + ' > "' + $log + '" 2>&1'
+    Import-VcVars $vcvars
+    $cargo = Get-Command cargo -ErrorAction SilentlyContinue
+    if (-not $cargo) { throw 'cargo was not found on PATH.' }
+    $cargoArgs = @('build', '--release')
+    if ($locked) { $cargoArgs += '--locked' }
+    $cargoArgs += @('-p', 'darner-native', '--target', $target)
     Write-Host '       compiling darner-native ...'
-    $p = Start-Process cmd.exe -ArgumentList '/d', '/s', '/c', "`"$cmdLine`"" -NoNewWindow -PassThru
-    $null = $p.Handle
+    Push-Location -LiteralPath $native
+    try { $p = Start-BuildProcess $cargo.Path ($cargoArgs -join ' ') $outLog $log $src } finally { Pop-Location }
     $t0 = Get-Date
-    while (-not $p.HasExited) {
-        Start-Sleep -Seconds 5
-        $n = 0
-        if (Test-Path $log) { $n = @(Select-String -LiteralPath $log -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
-        Write-Host ("`r       {0} min, {1} parts compiled (darner-native)   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
-    }
+    try {
+        while (-not $p.HasExited) {
+            Start-Sleep -Seconds 5
+            $n = 0
+            if (Test-Path -LiteralPath $log) { $n = @(Select-String -LiteralPath $log -Pattern '^\s*Compiling ' -ErrorAction SilentlyContinue).Count }
+            Write-Host ("`r       {0} min, {1} parts compiled (darner-native)   " -f [int]((Get-Date) - $t0).TotalMinutes, $n) -NoNewline
+        }
+    } finally { Stop-BuildProcess $p }   # Ctrl+C does not reach it by itself
     Write-Host ''
     $p.WaitForExit()
+    if (Test-Path -LiteralPath $outLog) {
+        $stdout = [IO.File]::ReadAllText($outLog)
+        if ($stdout) { [IO.File]::AppendAllText($log, $stdout) }
+        Remove-Item -LiteralPath $outLog -Force -ErrorAction SilentlyContinue
+    }
     if ($p.ExitCode -ne 0) {
-        if (Test-Path $log) { Copy-Item -LiteralPath $log -Destination $blog -Force }
+        if (Test-Path -LiteralPath $log) { Copy-Item -LiteralPath $log -Destination $blog -Force }
         return $p.ExitCode
     }
     $release = Join-Path $native "target\$target\release"
@@ -56,6 +68,8 @@ function Invoke-DoraNative([string]$src, [string]$pkg, [string]$blog, [bool]$loc
 
 # libdeflate stops with error C1189 on compilers that default to an older C. A second try asks for C11.
 function Invoke-Cargo([string]$src, [string]$pkg, [string]$blog, [bool]$locked) {
+    # The name comes from the repository and gets onto a command line of cmd.exe. Older kits do not check it.
+    if ($pkg -notmatch '\A[A-Za-z0-9_][A-Za-z0-9_-]*\z') { throw "The package name '$pkg' in the source cannot be used on a command line." }
     $nativeCode = Invoke-DoraNative $src $pkg $blog $locked
     if ($null -ne $nativeCode -and $nativeCode -ne 0) { return $nativeCode }
     Write-Host "       compiling $pkg ..."

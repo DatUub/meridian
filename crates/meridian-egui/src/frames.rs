@@ -88,6 +88,27 @@ fn parse_payload(value: &Value) -> FramePayload {
     }
 }
 
+/// The frame rate of each second of a flight as `[second, fps]`, its zones one after the other. Without frames it is empty.
+pub fn fps_by_second(value: &Value) -> Value {
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    let mut start = 0.0;
+    for zone in parse_payload(value).zones {
+        // The last part of a zone counts when it is long enough to say something.
+        let parts = (zone.seconds + 0.5).floor().max(1.0) as usize;
+        let mut frames = vec![0u32; parts];
+        for at in &zone.at {
+            if let Some(count) = frames.get_mut(at.max(0.0) as usize) { *count += 1; }
+        }
+        for (part, count) in frames.into_iter().enumerate() {
+            let long = (zone.seconds - part as f64).clamp(0.5, 1.0);
+            let fps = count as f64 / long;
+            points.push([((start + part as f64 + long * 0.5) * 100.0).round() / 100.0, (fps * 10.0).round() / 10.0]);
+        }
+        start += zone.seconds;
+    }
+    serde_json::json!(points)
+}
+
 /// Small per-session cache keyed by the flight folder. A failed read only stays while its graph is on the page:
 /// `failed` has the pass that last asked for it, so the next opening reads the file again.
 #[derive(Default)]
@@ -691,6 +712,15 @@ fn limited_panel(ui: &mut Ui, p: &Palette, model: &PlotModel, gpu_from_pct: f64)
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_frame_rate_of_each_second_goes_on_over_the_zones() {
+        let zone = |seconds: f64, at: &[f64]| json!({"index": 1, "seconds": seconds, "at": at, "ms": vec![10.0; at.len()]});
+        // Nothing in the second second: the picture stood still.
+        let flight = json!({"ok": true, "zones": [zone(3.0, &[0.0, 0.5, 2.0, 2.2, 2.9]), zone(1.6, &[0.1, 1.0, 1.1, 1.5])]});
+        assert_eq!(fps_by_second(&flight), json!([[0.5, 2.0], [1.5, 0.0], [2.5, 3.0], [3.5, 1.0], [4.3, 5.0]]));
+        assert_eq!(fps_by_second(&json!({"ok": false})), json!([]));
+    }
 
     #[test]
     fn a_chart_is_made_once_for_the_same_flights() {

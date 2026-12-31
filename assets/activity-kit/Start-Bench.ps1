@@ -19,6 +19,37 @@ param(
 if ([Console]::IsOutputRedirected) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch {} }
 $dir = $PSScriptRoot
 
+# Rejects reparse points on a path and its parents; existing directories are checked recursively too.
+function Assert-SafeTree([string]$Path, [switch]$ParentsOnly, [switch]$AllowMissing) {
+    $full = [IO.Path]::GetFullPath($Path)
+    for ($part = $full; $part; $part = [IO.Path]::GetDirectoryName($part)) {
+        $attrs = $null
+        try { $attrs = [IO.File]::GetAttributes($part) } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
+        if ($null -ne $attrs) {
+            if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $part" }
+        } elseif (-not $AllowMissing) {
+            throw "Path not found: $part"
+        }
+    }
+    if ($ParentsOnly -or -not [IO.Directory]::Exists($full)) { return }
+    foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($full)) {
+        $attrs = [IO.File]::GetAttributes($child)
+        if ($attrs -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing reparse point: $child" }
+        if ($attrs -band [IO.FileAttributes]::Directory) { Assert-SafeTree $child }
+    }
+}
+
+function Get-SafeElevatedPath([string]$Name, [string]$Value, [string]$Kind) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw "$Name is empty." }
+    if ($Value.IndexOfAny([char[]]@([char]0, [char]10, [char]13)) -ge 0) { throw "$Name contains an invalid character." }
+    if (-not [IO.Path]::IsPathRooted($Value)) { throw "$Name must be an absolute path." }
+    $full = [IO.Path]::GetFullPath($Value)
+    if ($Kind -eq 'dir' -and -not [IO.Directory]::Exists($full)) { throw "$Name does not name an existing folder." }
+    if ($Kind -eq 'file' -and -not [IO.File]::Exists($full)) { throw "$Name does not name an existing file." }
+    Assert-SafeTree $full -ParentsOnly
+    return $full
+}
+
 # Checks fair\switches.json: non-empty (48 entries), every entry a string name/value, FRAME_RATE '60', UPSCALER 'off',
 # and resolution with series-s and series-x. Returns { Ok, Reason, Count }. -Path lets a test point it at a copy.
 function Test-BenchSwitches {
@@ -84,7 +115,12 @@ function Clear-OrphanBenchEtwSessions {
 # Dot-sourced (InvocationName '.') only defines the helpers above and does not start a bench; run it to bench.
 if ($MyInvocation.InvocationName -ne '.') {
 
+$isAdmin = (Get-BenchPrivilege).Admin
+if ($isAdmin) { $env:PSModulePath = Join-Path $PSHOME 'Modules' }
 . "$dir\config.ps1"
+. "$dir\scripts\lower_rights.ps1"
+# Until this process ends: a build that runs meanwhile must not change what is started here with administrator rights.
+if ($isAdmin) { Use-WindowsModules; $global:BenchHeldKit = & $HoldKit $dir }
 if ($env:BENCH_GAME_EXE) { $GameExe = $env:BENCH_GAME_EXE }
 if ($env:BENCH_BUILD_DIR) { $BuildsDir = $env:BENCH_BUILD_DIR }
 "$(Get-Date -Format HH:mm:ss) bench starts"
@@ -109,44 +145,94 @@ if (-not $priv.Ok) {
     }
     $env:BENCH_ELEVATED_RETRY = '1'
     $logDir = Join-Path $env:TEMP 'DoraBench'
-    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    if ([IO.File]::Exists($logDir)) { throw "The elevated log path is a file: $logDir" }
+    Assert-SafeTree $logDir -AllowMissing -ParentsOnly
+    if (-not [IO.Directory]::Exists($logDir)) { New-Item -ItemType Directory -Force -Path $logDir | Out-Null }
+    Assert-SafeTree $logDir
     $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
     $elevLog = Join-Path $logDir ("elevated-" + $stamp + ".log")
     $donePath = $elevLog + '.done'
+    Assert-SafeTree $elevLog -AllowMissing
+    Assert-SafeTree $donePath -AllowMissing
     $psExe = (Get-Process -Id $PID).Path
     if (-not $psExe) { $psExe = 'powershell.exe' }
-    $psExeEsc = $psExe -replace "'", "''"
-    $scriptEsc = $PSCommandPath -replace "'", "''"
-    $logEsc = $elevLog -replace "'", "''"
-    $doneEsc = $donePath -replace "'", "''"
-    # Elevated processes launched by Start-Process -Verb RunAs get a new environment block, so
-    # forward every BENCH_* variable (game/build paths, profile, retry flag, ...) explicitly.
-    $envAssignments = New-Object System.Collections.Generic.List[string]
-    foreach ($envItem in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^BENCH_[A-Za-z0-9_]+$' } | Sort-Object Name)) {
-        $envName = [string]$envItem.Name
-        $envValue = ([string]$envItem.Value) -replace "'", "''"
-        $envAssignments.Add(("`$env:{0} = '{1}'" -f $envName, $envValue))
+    if ($SwitchesPath -or $PresentMonPath -or $env:BENCH_PRESENTMON) {
+        throw 'Custom switches or PresentMon test overrides cannot cross elevation. Use Performance Log Users instead.'
     }
-    $envAssignmentText = $envAssignments -join "`n"
-    $argLine = ''
-    if ($Code) { $argLine += " -Code '$($Code -replace "'", "''")'" }
-    if ($Only) { $argLine += " -Only '$($Only -replace "'", "''")'" }
-    if ($SwitchesPath) { $argLine += " -SwitchesPath '$($SwitchesPath -replace "'", "''")'" }
-    if ($PresentMonPath) { $argLine += " -PresentMonPath '$($PresentMonPath -replace "'", "''")'" }
+    # Only validated values go into the base64 payload; no value is interpolated into executable code.
+    $forward = @{}
+    foreach ($name in 'BENCH_BUILD_NAME','BENCH_COMMIT_ID','BENCH_ELEVATED_RETRY','BENCH_RUN_CODE','BENCH_EXTRA_ENV') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value) { continue }
+        if ($value -match '[\x00-\x1f]') { throw "$name contains an invalid character." }
+        if ($name -eq 'BENCH_RUN_CODE' -and $value -and $value -notmatch '^AV-[A-Z0-9]{4}-[A-Z0-9]{4}$') { throw 'BENCH_RUN_CODE is invalid.' }
+        $forward[$name] = $value
+    }
+    $profileValue = [Environment]::GetEnvironmentVariable('BENCH_PROFILE')
+    if ($null -ne $profileValue -and $profileValue.Trim() -ne '') {
+        if ($profileValue -notin @('series-s','series-x')) { throw 'BENCH_PROFILE must be series-s or series-x.' }
+        $forward['BENCH_PROFILE'] = $profileValue
+    }
+    $slugValue = [Environment]::GetEnvironmentVariable('BENCH_BUILD_SLUG')
+    if ($null -ne $slugValue -and $slugValue.Trim() -ne '') {
+        if ($slugValue -notmatch '^[A-Za-z0-9._-]+$' -or $slugValue -in '.','..') { throw 'BENCH_BUILD_SLUG is invalid.' }
+        $forward['BENCH_BUILD_SLUG'] = $slugValue
+    }
+    foreach ($item in @(
+        @('BENCH_BUILD_EXE','file'), @('BENCH_GAME_EXE','file'), @('BENCH_BUILD_DIR','dir'),
+        @('BENCH_RESULTS_DIR','dir'), @('BENCH_DATA_DIR','dir')
+    )) {
+        $value = [Environment]::GetEnvironmentVariable($item[0])
+        if ($null -eq $value -or $value.Trim() -eq '') { continue }
+        $forward[$item[0]] = Get-SafeElevatedPath $item[0] $value $item[1]
+    }
+    foreach ($name in 'BENCH_NVIDIA_HEAP_MB','BENCH_NVIDIA_HEAP_ACTIVE_MB') {
+        $value = [Environment]::GetEnvironmentVariable($name)
+        if ($null -eq $value -or $value.Trim() -eq '') { continue }
+        if ($value -notmatch '^\d{1,5}$') { throw "$name must be a number." }
+        $forward[$name] = $value
+    }
+    $allowNoEtw = [Environment]::GetEnvironmentVariable('BENCH_ALLOW_NO_ETW')
+    if ($null -ne $allowNoEtw -and $allowNoEtw.Trim() -ne '') {
+        if ($allowNoEtw -notin @('0','1')) { throw 'BENCH_ALLOW_NO_ETW must be 0 or 1.' }
+        $forward['BENCH_ALLOW_NO_ETW'] = $allowNoEtw
+    }
+    $argv = @()
+    foreach ($name in 'Code','Only') {
+        $value = Get-Variable -Name $name -ValueOnly
+        if ($value) { $argv += "-$name"; $argv += [string]$value }
+    }
+    $kitNow = & $HoldKit $dir
+    $payload = @{ kit=$kitNow.Digest; root=$dir; exe=$psExe; script=$PSCommandPath; log=$elevLog; done=$donePath; env=$forward; argv=$argv } | ConvertTo-Json -Compress
+    $data = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($payload))
     $wrapper = @"
 `$ErrorActionPreference = 'Stop'
+`$env:PSModulePath = Join-Path `$PSHOME 'Modules'
+`$HoldKit = {$HoldKit}
 `$ProgressPreference = 'SilentlyContinue'
-$envAssignmentText
+`$d = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('$data')) | ConvertFrom-Json
+foreach (`$name in @([Environment]::GetEnvironmentVariables().Keys | Where-Object { `$_ -like 'BENCH_*' })) { [Environment]::SetEnvironmentVariable(`$name, `$null) }
+foreach (`$pair in `$d.env.PSObject.Properties) { [Environment]::SetEnvironmentVariable(`$pair.Name, `$pair.Value) }
+foreach (`$targetPath in @(`$d.log, `$d.done)) {
+    for (`$part = [IO.Path]::GetFullPath(`$targetPath); `$part; `$part = [IO.Path]::GetDirectoryName(`$part)) {
+        `$attrs = `$null
+        try { `$attrs = [IO.File]::GetAttributes(`$part) } catch [IO.FileNotFoundException] { } catch [IO.DirectoryNotFoundException] { }
+        if (`$null -ne `$attrs -and (`$attrs -band [IO.FileAttributes]::ReparsePoint)) { throw "Refusing reparse point: `$part" }
+    }
+}
+`$argv = @(`$d.argv)
 `$rc = 1
 try {
-    & '$psExeEsc' -NoProfile -ExecutionPolicy Bypass -File '$scriptEsc'$argLine *>> '$logEsc'
+    `$held = & `$HoldKit `$d.root
+    if (`$held.Digest -ne `$d.kit) { throw 'STOP: the files of the kit changed while Windows asked for administrator rights, so nothing was started.' }
+    & `$d.exe -NoProfile -ExecutionPolicy Bypass -File `$d.script @argv *>> `$d.log
     `$rc = `$LASTEXITCODE
     if (`$null -eq `$rc) { `$rc = 0 }
 } catch {
-    Add-Content -LiteralPath '$logEsc' -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
+    Add-Content -LiteralPath `$d.log -Value ("ERROR: " + `$_.Exception.Message) -Encoding Unicode
     `$rc = 1
 }
-Set-Content -LiteralPath '$doneEsc' -Value `$rc -Encoding ascii
+Set-Content -LiteralPath `$d.done -Value `$rc -Encoding ascii
 exit `$rc
 "@
     $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($wrapper))
@@ -238,7 +324,7 @@ exit `$rc
 $orphans = Clear-OrphanBenchEtwSessions
 "$(Get-Date -Format HH:mm:ss) ETW orphan cleanup: stopped $orphans leaked Bench_* session(s)"
 
-# Gate 2: PresentMon. Must be the bundled Intel PresentMon 2.x (SHA256 or banner check), not NVIDIA FrameView 1.9.
+# Gate 2: PresentMon. Must be the bundled Intel PresentMon 2.6.1 (SHA256), not NVIDIA FrameView 1.9.
 $pmPath = if ($PresentMonPath) { $PresentMonPath } else { $BenchPresentMon }
 if ($PresentMonPath -and -not $env:BENCH_PRESENTMON) { $env:BENCH_PRESENTMON = $PresentMonPath }
 try { $pmv = Assert-PresentMon -Path $pmPath }
@@ -248,6 +334,25 @@ catch {
     exit 1
 }
 "$(Get-Date -Format HH:mm:ss) PresentMon OK: $pmPath ($($pmv.Reason))"
+if ($isAdmin) {
+    # The tools that run with administrator rights, as copies that no build can change or put a DLL beside.
+    $global:BenchToolsFolder = New-ProtectedFolder
+    $global:BenchPresentMonCopy = Join-Path $global:BenchToolsFolder 'PresentMon.exe'
+    Copy-Item -LiteralPath $pmPath -Destination $global:BenchPresentMonCopy
+    $null = Assert-PresentMon -Path $global:BenchPresentMonCopy
+    $global:BenchNvidiaInspector = ''
+    $npi = foreach ($tools in (Join-Path $dir 'tools'), (Join-Path $dir '..\..\tools')) {
+        if (Test-Path -LiteralPath $tools -PathType Container) { Get-ChildItem -LiteralPath $tools -Recurse -Depth 2 -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue }
+    }
+    $npi = @($npi)[0]
+    if ($npi) {
+        $npiFolder = Join-Path $global:BenchToolsFolder 'inspector'
+        $null = New-Item -ItemType Directory -Path $npiFolder
+        Get-ChildItem -LiteralPath $npi.DirectoryName -File | Where-Object { $_.Name -eq $npi.Name -or $_.Name -eq "$($npi.Name).config" -or $_.Extension -eq '.xml' } |
+            Copy-Item -Destination $npiFolder
+        $global:BenchNvidiaInspector = Join-Path $npiFolder $npi.Name
+    }
+}
 
 # Gate 3: switches.json. Parse and validate the fair set before pass 1; abort on any drift.
 $swPath = if ($SwitchesPath) { $SwitchesPath } else { Join-Path $dir 'fair\switches.json' }
@@ -276,6 +381,11 @@ function Restore-Switches {
 $resultsDir = if ($env:BENCH_RESULTS_DIR) { $env:BENCH_RESULTS_DIR } else { Join-Path $dir 'results' }
 New-Item -ItemType Directory -Force $resultsDir, "$dir\zips", "$dir\gamelogs" | Out-Null
 $envBuildSlug = if ($env:BENCH_BUILD_SLUG) { $env:BENCH_BUILD_SLUG.Trim() } else { '' }
+# The name gets into folders, into queue.txt and into the launcher below.
+if ($envBuildSlug -and $envBuildSlug -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') {
+    "STOP: the build's name '$envBuildSlug' cannot be used for files (letters, digits, '.', '_' and '-' only)."
+    exit 1
+}
 # The game's output goes to gamelogs\<slug>\play.log; the first generated launchers did not create that folder.
 if ($envBuildSlug) { New-Item -ItemType Directory -Force -Path (Join-Path $dir "gamelogs\$envBuildSlug") | Out-Null }
 if ($envBuildSlug) {
@@ -353,7 +463,7 @@ $p.WaitForExit()
     }
     # An exe added by hand: its --help names its settings (<NAME>_DATA_DIR), so the fair switches reach it.
     if (-not $biNow -or (-not $biNow.ready -and -not @($biNow.prefixes | Where-Object { $_ }).Count)) {
-        $help = Invoke-HiddenProcess -FilePath $env:BENCH_BUILD_EXE -Arguments @('--help') -TimeoutMs 15000
+        $help = Invoke-BuildProcess -FilePath $env:BENCH_BUILD_EXE -Arguments @('--help') -TimeoutMs 15000
         $biPfx = if ($help -and "$($help.StdOut)`n$($help.StdErr)" -cmatch '\b([A-Z][A-Z0-9]*)_DATA_DIR\b') { $Matches[1] } else { '' }
         [ordered]@{ name = $envBuildSlug; display = $env:BENCH_BUILD_NAME; slug = $envBuildSlug; exe = (Split-Path -Leaf $env:BENCH_BUILD_EXE); commit = $env:BENCH_COMMIT_ID; family = 'larp'; envPrefix = $biPfx; prefixes = @($biPfx | Where-Object { $_ }) } |
             ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $biPath -Encoding ascii
@@ -365,7 +475,7 @@ $consoles = if ($env:BENCH_PROFILE -in 'series-s','series-x') { @($env:BENCH_PRO
     ConvertTo-Json | Set-Content "$resultsDir\run-info.json" -Encoding ascii
 $games = 'victory', 'larp', 'MiniXS', 'shadder', 'dilih', 'game_scarlett_master'
 # Plus every program in the queue (builds added in Setup run under their own names).
-$games = @($games + @(Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] }) | Select-Object -Unique)
+$games = @($games + @(Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') } | ForEach-Object { ($_ -split '\|')[2] } | Where-Object { $_ -match '\A[\w .()+-]+\z' }) | Select-Object -Unique)   # a "*" would end every program
 function Resolve-Kit([string]$p) { if (-not $p) { return $p }; if ([IO.Path]::IsPathRooted($p)) { $p } else { Join-Path $dir $p } }
 try {
     $sessionDone = @()
@@ -376,6 +486,7 @@ try {
         $runs = foreach ($l in (Get-Content "$dir\queue.txt" | Where-Object { $_ -and -not $_.StartsWith('#') })) {
             $f = $l -split '\|'
             if ($Only -and $f[0] -ne $Only) { continue }
+            if ($f[0] -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { Write-Host "queue.txt: '$($f[0])' is left out, its name cannot be used for files."; continue }
             foreach ($c in $consoles) {
                 $n = "$($f[0])-$(if ($c -eq 'series-s') { 'ss' } else { 'sx' })"
                 if ($n -notin $done) { [pscustomobject]@{ Name = $n; Console = $c; F = $f } }
@@ -412,6 +523,7 @@ try {
 } finally {
     Restore-Switches
     Clear-OrphanBenchEtwSessions | Out-Null
+    if ($global:BenchToolsFolder) { Remove-Item -LiteralPath $global:BenchToolsFolder -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path "$dir\memguard.alive") { New-Item -ItemType File -Force "$dir\memguard.quit" | Out-Null }   # the memory watchdog ends
 }
 # The bench came to its end. scripts\run.ps1 reads this number: without it, it would be the exit code of the last

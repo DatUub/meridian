@@ -27,7 +27,7 @@ Prints one line of JSON. `flight run` and `kit run` print it when the run starts
 `flight run` flies Freecam once. `kit run` does the whole Activity Kit (Series S and Series X by default,
 or one console) and leaves a results ZIP. On Windows, `kit run` prompts for admin rights (UAC) when started
 from a non-admin shell so frame times and NVIDIA/RTSS/Process Lasso settings apply; pass --no-elevate to skip.
---track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-city.
+--track is for this flight only: the name of a track or route as the Freecam page shows it, such as meridian-kit.
 Without it the flight uses the one chosen in the app. Only flights along the same track or route can be compared.
 `verify` checks a results ZIP from anyone: whether files were changed, and whether the results follow from the raw frames.
 It ends with 1 when a check fails.
@@ -232,9 +232,14 @@ fn answer_to(reply_file: Option<&Path>, result: Result<Value, Refusal>) -> i32 {
     let (exit, value) = match result { Ok(value) => (0, value), Err(Refusal(exit, value)) => (exit, value) };
     let line = value.to_string();
     if let Some(path) = reply_file {
-        let tmp = path.with_extension("tmp");
-        if fs::write(&tmp, format!("{exit}\n{line}\n")).is_ok() {
-            let _ = fs::rename(&tmp, path);
+        // This has administrator rights and the folder is the user's: a link there must not choose what is written.
+        let tmp = path.with_extension(format!("{}-{}.tmp", std::process::id(), next_id()));
+        let in_link = path.parent().is_some_and(safe_names::is_link);
+        let file = if in_link { None } else { fs::OpenOptions::new().write(true).create_new(true).open(&tmp).ok() };
+        if let Some(mut file) = file {
+            let written = file.write_all(format!("{exit}\n{line}\n").as_bytes());
+            drop(file);
+            if written.and_then(|()| fs::rename(&tmp, path)).is_err() { let _ = fs::remove_file(&tmp); }
         }
     }
     let mut out = std::io::stdout().lock();
@@ -247,7 +252,12 @@ fn without_paths(text: &str) -> String {
     static PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r#"(?i)(?:\b[a-z]:[\\/]|\\\\[^\\\s])[^"'<>|\r\n:;,*?()]*(?:<user>[^"'<>|\r\n:;,*?()]*)*"#).expect("fixed pattern")
     });
-    PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned()
+    // The same on Linux. It needs two parts, or "3 /6" would be one.
+    static POSIX: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(^|[\s"'(=\[])/(?:<user>|[^"'<>|\s:;,*?()/]+)(?:/(?:<user>|[^"'<>|\r\n:;,*?()/])*)+"#).expect("fixed pattern")
+    });
+    let text = PATH.replace_all(&issue_report::clean_copy(text), "<path>").into_owned();
+    POSIX.replace_all(&text, "$1<path>").into_owned()
 }
 
 fn clean_strings(value: &mut Value) {
@@ -462,7 +472,7 @@ fn run_kit_elevated(build: &str, console: CliKitConsole, mcp: bool) -> i32 {
         .collect::<Vec<_>>()
         .join(" ");
 
-    let mut launcher = std::process::Command::new("powershell.exe");
+    let mut launcher = std::process::Command::new(hw_meta::windows_tool("powershell"));
     launcher
         .args([
             "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
@@ -895,6 +905,13 @@ mod tests {
         assert_eq!(lines.next(), Some("0"));
         let parsed: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
         assert_eq!((&parsed["run_id"], &parsed["console"]), (&json!("r1"), &json!("both")));
+        // A file with the name that was fixed before is not touched.
+        let other = dir.0.join("out.tmp");
+        fs::write(&other, "mine").unwrap();
+        answer_to(Some(&reply), Ok(started("r2", "slug", "Name", "both")));
+        assert_eq!(fs::read_to_string(&other).unwrap(), "mine");
+        assert!(fs::read_to_string(&reply).unwrap().contains("r2"));
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2, "no temporary file is left");
     }
 
     /// From a shell without administrator rights an elevated copy does the kit run. The command that was typed
@@ -956,6 +973,8 @@ mod tests {
         assert_eq!(without_paths(r"Could not read D:\Game DEV\x\run.json: Access denied"), "Could not read <path>: Access denied");
         assert_eq!(without_paths(r#"at "\\server\share\a b", then"#), r#"at "<path>", then"#);
         assert_eq!(without_paths("zone 3/6 at 10:30, 59.9 fps"), "zone 3/6 at 10:30, 59.9 fps");
+        assert_eq!(without_paths("Could not read /home/someone/my kits/run.json: Permission denied"), "Could not read <path>: Permission denied");
+        assert_eq!(without_paths(r#"at "/mnt/games/x", see https://example.test/a/b"#), r#"at "<path>", see https://example.test/a/b"#);
         assert!(!without_paths(r"no C:\Users\someone here\AppData\x.log").contains("someone"));
     }
 

@@ -243,32 +243,32 @@ fn added_theme_seeds() -> [(&'static str, Value); 3] {
             "author": "ScikuVRC",
             "style": "macabre",
             "vars": {
-                "--bg-base": "#151311",
-                "--bg-panel": "#241f1b",
-                "--bg-sidebar": "#1b1815",
-                "--bg-field": "#1a1614",
-                "--border-subtle": "#584735",
-                "--text": "#f5e8d2",
-                "--muted": "#c9bba7",
-                "--dim": "#a09282",
-                "--accent": "#d8b784",
-                "--accent-soft": "rgba(216, 183, 132, 0.16)",
-                "--accent-bright": "#ecd3a6",
+                "--bg-base": "#0e0b09",
+                "--bg-panel": "#14100d",
+                "--bg-sidebar": "#0a0807",
+                "--bg-field": "#110d0a",
+                "--border-subtle": "#3a2f25",
+                "--text": "#efe3cc",
+                "--muted": "#b3a48c",
+                "--dim": "#958870",
+                "--accent": "#d8b676",
+                "--accent-soft": "rgba(216, 182, 118, 0.16)",
+                "--accent-bright": "#e6c88c",
                 "--accent-2": "#c2685a",
                 "--accent-3": "#dcb0bd",
-                "--glow-1": "rgba(134, 55, 46, 0.22)",
-                "--glow-2": "rgba(216, 183, 132, 0.08)",
-                "--cta-gradient": "linear-gradient(135deg, #86372e, #6f2a23)",
-                "--cta-solid": "#86372e",
-                "--cta-hover": "#a2493d",
-                "--cta-pressed": "#6f2a23",
+                "--glow-1": "rgba(176, 31, 31, 0.18)",
+                "--glow-2": "rgba(216, 182, 118, 0.08)",
+                "--cta-gradient": "linear-gradient(135deg, #b01f1f, #8c1717)",
+                "--cta-solid": "#b01f1f",
+                "--cta-hover": "#c92c2c",
+                "--cta-pressed": "#8c1717",
                 "--cta-text": "#fff2df",
                 "--green": "#bcccb0",
                 "--amber": "#eac18a",
-                "--red": "#ffb3a8",
+                "--red": "#ff8b7a",
                 "--info": "#adbbd6",
                 "--violet": "#dcb0bd",
-                "--frames-a": "#e08675",
+                "--frames-a": "#e2503f",
                 "--frames-b": "#adbbd6"
             }
         })),
@@ -317,6 +317,14 @@ fn added_theme_seeds() -> [(&'static str, Value); 3] {
     ]
 }
 
+/// The Crimson Macabre file as the app wrote it before its colours became darker. Nobody changed one like this.
+const FIRST_MACABRE_SHA256: &str = "0216797b09edb24898385dbad257899595d84add9052234944dd86d4622ade21";
+
+fn is_first_macabre(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else { return false };
+    format!("{:x}", Sha256::digest(text.replace("\r\n", "\n"))) == FIRST_MACABRE_SHA256
+}
+
 fn write_theme(path: &Path, theme: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(theme).map_err(|e| e.to_string())?;
     fs::write(path, text + "\n").map_err(|e| e.to_string())
@@ -327,10 +335,10 @@ fn seed_theme_files(dir: &Path) -> Result<(), String> {
     let has_json = fs::read_dir(dir).map_err(|e| e.to_string())?
         .flatten()
         .any(|entry| entry.path().extension().and_then(|s| s.to_str()).map(|s| s.eq_ignore_ascii_case("json")).unwrap_or(false));
-    // Folders from before these themes get them too. A file that is there stays as it is.
+    // Folders from before these themes get them too. A file that is there stays as it is, unless it is an old one of the app.
     for (filename, theme) in added_theme_seeds() {
         let path = dir.join(filename);
-        if !path.exists() { write_theme(&path, &theme)?; }
+        if !path.exists() || is_first_macabre(&path) { write_theme(&path, &theme)?; }
     }
     if has_json {
         return Ok(());
@@ -8471,6 +8479,28 @@ mod tests {
         seed_theme_files(&dir).unwrap();
         assert_eq!(files(&dir), ["crimson-macabre.json", "nova-blue.json", "orchid.json", "seafoam.json"]);
         assert_eq!(fs::read_to_string(dir.join("seafoam.json")).unwrap(), "mine");
+
+        // The first Crimson Macabre gets the new colours, but not when somebody changed it.
+        let file = dir.join("crimson-macabre.json");
+        let new = fs::read_to_string(&file).unwrap();
+        let mut first = new.clone();
+        for (now, before) in [
+            ("--bg-base\": \"#0e0b09", "--bg-base\": \"#151311"), ("--bg-panel\": \"#14100d", "--bg-panel\": \"#241f1b"),
+            ("--bg-sidebar\": \"#0a0807", "--bg-sidebar\": \"#1b1815"), ("--bg-field\": \"#110d0a", "--bg-field\": \"#1a1614"),
+            ("#3a2f25", "#584735"), ("#efe3cc", "#f5e8d2"), ("#b3a48c", "#c9bba7"), ("#958870", "#a09282"), ("#d8b676", "#d8b784"),
+            ("216, 182, 118", "216, 183, 132"), ("#e6c88c", "#ecd3a6"), ("rgba(176, 31, 31, 0.18)", "rgba(134, 55, 46, 0.22)"),
+            ("#b01f1f", "#86372e"), ("#c92c2c", "#a2493d"), ("#8c1717", "#6f2a23"), ("#ff8b7a", "#ffb3a8"), ("#e2503f", "#e08675"),
+        ] {
+            assert!(first.contains(now), "{now}");
+            first = first.replace(now, before);
+        }
+        fs::write(&file, first.replace('\n', "\r\n")).unwrap();
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), new);
+        let changed = first.replace("#151311", "#151312");
+        fs::write(&file, &changed).unwrap();
+        seed_theme_files(&dir).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
         let _ = fs::remove_dir_all(&dir);
     }
 

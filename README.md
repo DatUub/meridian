@@ -36,7 +36,7 @@ Macabre Bench Tool runs on **Windows and Linux** and has two kits. They keep sep
 **Windows**
 1. Get `Macabre-Bench-Tool-<version>-win-x64.zip` from the [releases](https://github.com/ScikuVRC/Macabre-Bench-Tool/releases). You can also [build it from source](#build-from-source) and [pack it](#versioning-and-releases). The [releases of Meridian](https://github.com/ERROR890/meridian/releases) are the original app, without the changes made here.
 2. Extract the archive and start `Meridian.exe`. Both kits need the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
-3. Add or select a build in **Benchmarks**, then click **Run Selected**.
+3. In **Benchmarks**, choose the build, the test and the console, then click **Start the test**. To run several builds, use **Run Queue** below.
 4. Inspect completed results and gate/parity warnings in **Results**: **Gates** there shows every gate of the build and run you choose.
 
 **Linux**
@@ -87,8 +87,8 @@ Desktop support is experimental. Use [Activity Kit through Proton](assets/activi
 
 **Linux AppImage (from v0.4.0-rc2, not tested on a real Linux PC yet):** `Meridian-<version>-linux-x86_64.AppImage` is the desktop app for glibc 2.35 or newer (Ubuntu 22.04, Fedora 36). Make it executable and start it. It keeps its data and the Activity Kit in `~/.local/share/benchmark-studio`. Setup, Freecam and in-app updates are Windows only: copy the builds from a Windows PC and download new versions by hand. The workflow `linux-appimage` builds it.
 
-On Benchmarks, **Queue console** applies to selected and queued runs in the current project. Pick Series S or Series X
-to override the defaults. Reset to defaults for Freecam Series S and the Activity Kit's configured profiles.
+On Benchmarks, **Console** applies to the test and to all queued runs in the current project. Pick Series S or Series X
+to override the defaults: Series S for Freecam, and the Activity Kit's configured profiles (**As the kit says**).
 The separate Freecam page and CLI keep their own selections. The startup checklist checks local tools and files.
 A successful first pass is still needed to verify frame capture.
 

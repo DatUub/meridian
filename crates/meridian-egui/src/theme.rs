@@ -298,9 +298,10 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Inter SemiBold".into()))
 }
 
-/// The font of titles: a serif face in the Macabre style.
+/// The font of titles: a serif face in the Macabre style, and a lighter one where it is large.
 pub fn title(p: &Palette, size: f32) -> FontId {
-    if p.macabre { FontId::new(size, FontFamily::Name("Title Serif".into())) } else { semibold(size) }
+    let face = if size < 18.0 { "Title Serif" } else { "Display Serif" };
+    if p.macabre { FontId::new(size, FontFamily::Name(face.into())) } else { semibold(size) }
 }
 
 pub fn regular(size: f32) -> FontId {
@@ -322,13 +323,15 @@ pub fn setup_fonts(ctx: &Context) {
     }
     // A serif face of the PC, so none has to come with the app. Without one the titles stay as in the other themes.
     let windows = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap_or_default());
-    let faces = [windows.join("Fonts/georgiab.ttf"), "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf".into()];
-    let mut serif = fonts.families[&semibold(13.0).family].clone();
-    if let Some(bytes) = faces.iter().find_map(|face| std::fs::read(face).ok()) {
-        fonts.font_data.insert("Title Serif".into(), Arc::new(FontData::from_owned(bytes)));
-        serif.insert(0, "Title Serif".into());
+    for (name, of_windows, of_linux) in [("Title Serif", "georgiab.ttf", "DejaVuSerif-Bold.ttf"), ("Display Serif", "georgia.ttf", "DejaVuSerif.ttf")] {
+        let faces = [windows.join("Fonts").join(of_windows), std::path::Path::new("/usr/share/fonts/truetype/dejavu").join(of_linux)];
+        let mut serif = fonts.families[&semibold(13.0).family].clone();
+        if let Some(bytes) = faces.iter().find_map(|face| std::fs::read(face).ok()) {
+            fonts.font_data.insert(name.into(), Arc::new(FontData::from_owned(bytes)));
+            serif.insert(0, name.into());
+        }
+        fonts.families.insert(FontFamily::Name(name.into()), serif);
     }
-    fonts.families.insert(FontFamily::Name("Title Serif".into()), serif);
     ctx.set_fonts(fonts);
 }
 
@@ -390,6 +393,16 @@ impl Palette {
         if let (ButtonKind::Primary, Some((fills, text))) = (kind, self.cta) {
             return ActionColors { fill: fills[step], border: mix(fills[step], self.accent, [0.40, 0.62, 0.80][step]), text };
         }
+        if self.macabre && matches!(kind, ButtonKind::Secondary | ButtonKind::Ghost) {
+            // Only a thin edge, and none for a link.
+            let fill = mix(self.card, self.text, [0.0, 0.07, 0.03][step]);
+            let ghost = kind == ButtonKind::Ghost;
+            return ActionColors {
+                fill,
+                border: if ghost { fill } else { mix(self.card, self.accent, [0.32, 0.6, 0.8][step]) },
+                text: if ghost { self.accent_text } else { self.text },
+            };
+        }
         let fill = mix(self.card, tint, strengths[step]);
         let edge = if kind == ButtonKind::Danger { self.red } else { self.accent };
         ActionColors {
@@ -434,16 +447,18 @@ pub fn apply_style(ctx: &Context, p: &Palette) {
     ] {
         let mut colors = p.action(ButtonKind::Secondary, state);
         if p.macabre {
-            // Lists and sliders beside the painted plates of the small buttons.
+            // Lists and sliders lie a little lower than the buttons.
             colors.fill = mix(p.field, colors.fill, [0.0, 0.5, 0.25, 0.0][state as usize]);
         }
         widget.bg_fill = colors.fill;
         widget.weak_bg_fill = colors.fill;
         widget.bg_stroke = Stroke::new(1.0_f32, colors.border);
         widget.fg_stroke = Stroke::new(1.0_f32, colors.text);
-        widget.corner_radius = egui::CornerRadius::same(if p.macabre { 2 } else { 6 });
+        widget.corner_radius = egui::CornerRadius::same(if p.macabre { 4 } else { 6 });
         widget.expansion = 0.0;
     }
+    // The rail of a slider, which would vanish on a card.
+    if p.macabre { visuals.widgets.inactive.bg_fill = p.border; }
     ctx.set_visuals(visuals.clone());
 
     let mut text_styles: BTreeMap<TextStyle, FontId> = BTreeMap::new();

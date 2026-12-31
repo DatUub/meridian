@@ -44,7 +44,7 @@ fn native_windows_build_has_a_complete_runner_bundle() {
         "meridian-runner.exe",
         "runner_camera.dll",
         "tools/PresentMon.exe",
-        "routes/meridian-city.json",
+        "routes/meridian-kit.json",
     ] {
         let file = runner.join(name);
         assert!(file.is_file(), "Missing {}", file.display());

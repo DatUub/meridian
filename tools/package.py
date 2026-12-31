@@ -38,8 +38,8 @@ TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
 RUNNER = REPO / "runner"
 RUNNER_BUILD = RUNNER / "target" / "release"
 RUNNER_PROGRAMS = ("meridian-runner.exe", "runner_camera.dll")
-# The runner refuses this track: its scene (riots, gang war, attackers) has no safe way in the game yet.
-UNSHIPPED_ROUTES = ("meridian-riot.json", "riot-shootout.json")
+# Only the 7-track kit routes remain in runner/routes/.
+UNSHIPPED_ROUTES = ()
 # The licenses of the program and of the fonts in it, and whose work it has.
 NOTICES = [REPO / "LICENSE", REPO / "CREDITS.md",
            *(REPO / "crates" / "meridian-egui" / "fonts" / name for name in ("OFL-Inter.txt", "OFL-JetBrainsMono.txt"))]

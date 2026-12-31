@@ -139,8 +139,15 @@ fn main() {
     for entry in fs::read_dir(runner.join("routes")).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
-        if name.ends_with(".json") && !matches!(name, "meridian-riot.json" | "riot-shootout.json") {
+        if name.ends_with(".json") {
             stage(&path, &bundle.join("routes").join(name));
+        }
+    }
+    // A route that is no longer in the source must not stay beside the program.
+    for entry in fs::read_dir(bundle.join("routes")).unwrap() {
+        let path = entry.unwrap().path();
+        if !runner.join("routes").join(path.file_name().unwrap()).is_file() {
+            fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         }
     }
     for name in ["PresentMon.exe", "PresentMon-LICENSE.txt"] {

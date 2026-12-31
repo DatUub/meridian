@@ -1,7 +1,9 @@
 # No elevation, third-party execution or signing credentials required.
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-. (Join-Path $repo 'src-tauri/src/safe_tree.ps1')
+$starter = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'assets/activity-kit/Start-Bench.ps1'), [ref]$null, [ref]$null)
+$walk = $starter.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-SafeTree' }, $true)
+. ([scriptblock]::Create($walk.Extent.Text))
 $config = Join-Path $repo 'assets/activity-kit/config.ps1'
 $ast = [Management.Automation.Language.Parser]::ParseFile($config, [ref]$null, [ref]$null)
 $check = $ast.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-IntelPresentMon' }, $true)

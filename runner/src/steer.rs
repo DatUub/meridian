@@ -277,7 +277,7 @@ mod tests {
     /// Our own flown route glides forward for its first 20 s.
     #[test]
     fn forward_is_where_the_title_looks() {
-        let route = include_str!("../routes/station-pan.json");
+        let route = include_str!("../tests/routes/station-pan.json");
         let path = crate::route::Route::parse(route).unwrap().path;
         let (a, b) = (path.pose(0.0), path.pose(15.0));
         let way = after(a.yaw, key::FORWARD, 1.0);

@@ -7,9 +7,9 @@ use crate::{
 use eframe::egui::{self, Label, RichText, Ui};
 use serde_json::{json, Value};
 
-/// The native egui front end has no Tauri updater runtime. Keep that visible instead of
-/// omitting the App Updates controls that the Tauri front end shows.
-const NATIVE_UPDATES_UNAVAILABLE: &str = "In-app updates are disabled in this window. Download the latest ZIP of Macabre Bench Tool from GitHub Releases and replace this folder by hand.";
+/// The app does not look for updates or install them.
+const UPDATES_BY_HAND: &str = "Macabre Bench Tool does not update itself. Download the latest ZIP from its releases page and replace this folder by hand.";
+const RELEASES: &str = "https://github.com/ScikuVRC/Macabre-Bench-Tool/releases";
 
 #[derive(Default)]
 pub(crate) struct SettingsUi {
@@ -363,11 +363,8 @@ impl MeridianApp {
         widgets::card(ui, p, |ui| {
             widgets::heading(ui, p, "App Updates", 14.);
             ui.label(format!("Installed version: v{}", s(&self.snapshot, "version")));
-            widgets::muted(ui, p, NATIVE_UPDATES_UNAVAILABLE, 12.);
-            ui.horizontal(|ui| {
-                let _ = widgets::small_button(ui, p, "Check for updates", ButtonKind::Secondary, false);
-                let _ = widgets::small_button(ui, p, "Install update and restart", ButtonKind::Secondary, false);
-            });
+            widgets::muted(ui, p, UPDATES_BY_HAND, 12.);
+            ui.hyperlink_to("Open the releases page", RELEASES);
         });
         if previous_theme != draft["theme"] {
             let preview = json!({"settings":{"theme":draft["theme"]},"themes":self.snapshot["themes"]});
@@ -411,7 +408,7 @@ fn changing_a_path_does_not_change_consent_or_disk_guard() {
 }
 
 #[test]
-fn native_app_updates_are_explicitly_disabled() {
-    assert!(NATIVE_UPDATES_UNAVAILABLE.contains("disabled"));
-    assert!(NATIVE_UPDATES_UNAVAILABLE.contains("GitHub Releases"));
+fn updates_come_from_our_own_releases() {
+    assert!(UPDATES_BY_HAND.contains("by hand"));
+    assert!(RELEASES.starts_with("https://github.com/ScikuVRC/Macabre-Bench-Tool/"));
 }

@@ -1,7 +1,7 @@
 //! The start screen: which build, which test, which console, and one button. While something runs, how far it is.
 //! Below it the last flight.
 use crate::app::{MeridianApp, ResultsTab, View};
-use crate::data::{active_kit, arr, bool_at, build_has_exe, first_text, flight_id, flight_name, fps_text, num, obj, pretty_name, s, short_date};
+use crate::data::{active_kit, arr, bool_at, build_has_exe, first_text, flight_id, flight_name, fps_text, num, obj, pretty_name, s, short_date, shown_track};
 use crate::frames::fps_by_second;
 use crate::theme::{self, ActionState, Palette, Tone};
 use crate::widgets::{self, ButtonKind};
@@ -296,7 +296,7 @@ fn build_note(card: &Value, history: &[Value]) -> String {
 }
 
 fn route_name(route: &Value) -> String {
-    let name = pretty_name(s(route, "name"));
+    let name = pretty_name(&shown_track(s(route, "name")));
     match num(route, "zones") {
         Some(zones) if bool_at(route, "track") => format!("{name}, {zones:.0} scenes"),
         _ => name,
@@ -524,6 +524,7 @@ mod tests {
         assert_eq!(build_note(&json!({"slug": "b", "installed": true}), history), "No result yet");
         assert!(build_note(&json!({"slug": "a"}), history).starts_with("Not built"));
         assert_eq!(route_name(&state["freecam"]["routes"][0]), "City Kit, 7 scenes");
+        assert_eq!(route_name(&json!({"name": "meridian-kit"})), "Macabre Kit");
         assert_eq!((scene_name("kit-plane-crash"), scene_name("city")), ("Plane Crash".to_string(), "City".to_string()));
         assert!(length_words(Some(366.0)).starts_with("Two passes of 6 minutes"));
         assert!(console_note("series-x", true, 12.0).contains("crash") && !console_note("series-x", true, 15.9).contains("crash"));

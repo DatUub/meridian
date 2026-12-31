@@ -104,8 +104,10 @@ try {
     New-Item -ItemType Directory -Force -Path $Target | Out-Null
     # A program that is still open cannot be replaced. This is found out before any file changes: an update that
     # stops in the middle leaves the new kit and runner beside the old Meridian.exe.
-    $locked = @(Get-ChildItem -LiteralPath $payload -Recurse -File | Where-Object { $_.Extension -in ".exe", ".dll" } |
-        ForEach-Object { Join-Path $Target $_.FullName.Substring($payload.Length).TrimStart("\") } | Where-Object { Test-Path -LiteralPath $_ })
+    # GetFiles keeps $payload as it is written. Get-ChildItem writes a short name such as RUNNER~1 out, and the rest of
+    # the path is then cut at the wrong place.
+    $locked = @([IO.Directory]::GetFiles($payload, "*", "AllDirectories") | Where-Object { [IO.Path]::GetExtension($_) -in ".exe", ".dll" } |
+        ForEach-Object { Join-Path $Target $_.Substring($payload.Length).TrimStart("\") } | Where-Object { Test-Path -LiteralPath $_ })
     for ($waited = 0; $locked; $waited++) {
         $locked = @($locked | Where-Object { try { [IO.File]::Open($_, "Open", "ReadWrite", "None").Close(); $false } catch [IO.IOException] { $true } catch { $false } })
         if (-not $locked) { break }
@@ -733,6 +735,20 @@ mod tests {
         dir
     }
 
+    /// The path with the short names that Windows gives long ones, as the TEMP of some accounts has them. A drive
+    /// without short names gives the same path back.
+    #[cfg(windows)]
+    fn short_path(path: &Path) -> PathBuf {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        #[link(name = "kernel32")]
+        extern "system" { fn GetShortPathNameW(long: *const u16, short: *mut u16, units: u32) -> u32; }
+        let long: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = [0u16; 1024];
+        let units = unsafe { GetShortPathNameW(long.as_ptr(), short.as_mut_ptr(), short.len() as u32) } as usize;
+        assert!(units > 0 && units < short.len(), "{}", path.display());
+        PathBuf::from(std::ffi::OsString::from_wide(&short[..units]))
+    }
+
     /// `in_use`: a file of the installed folder that another program has open during the update.
     #[cfg(windows)]
     fn run_update(archive: &[(&str, &str)], installed: &[(&str, &str)], in_use: Option<&str>) -> (crate::build_repairs::ScratchFolder, std::process::ExitStatus) {
@@ -742,6 +758,7 @@ mod tests {
         fs::create_dir_all(&target).unwrap();
         for (name, body) in installed { fs::write(target.join(name), body).unwrap(); }
         let (stage, digest) = stage_with_archive(&dir, archive);
+        let stage = short_path(&stage);
         let _open = in_use.map(|name| fs::OpenOptions::new().read(true).share_mode(0).open(target.join(name)).unwrap());
         // No process has this id.
         let status = helper_command(&test_helper(1), &stage, &digest, &target, &target.join("Dora-Bench.exe"), 999_999_999, &dir.0.join("log.txt"), false, &[])

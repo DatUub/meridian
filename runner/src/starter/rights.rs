@@ -32,7 +32,10 @@ use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW,
-    GetCurrentProcess, OpenProcessToken, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOW,
+    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    InitializeProcThreadAttributeList, OpenProcessToken, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    UpdateProcThreadAttribute,
 };
 
 use super::game::last_error;
@@ -299,8 +302,49 @@ fn environment(changes: &[(String, Option<String>)]) -> Vec<u16> {
     block
 }
 
+/// Says which handles a new program gets. Without it the program gets all that can be handed on, and the pipes
+/// that the app reads our answers from are among them.
+struct HandleList<'a> {
+    memory: Vec<usize>,
+    _handles: &'a [HANDLE],
+}
+
+impl<'a> HandleList<'a> {
+    /// `handles` has each handle once.
+    fn new(handles: &'a [HANDLE]) -> Result<HandleList<'a>, String> {
+        let said = || last_error("choosing the files of the build");
+        let mut size = 0;
+        // SAFETY: the first call only tells the size. The list points to `handles`, which outlives it.
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            let mut memory = vec![0usize; size.div_ceil(size_of::<usize>())];
+            if InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size) == 0 {
+                return Err(said());
+            }
+            let mut list = HandleList { memory, _handles: handles };
+            let which = PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize;
+            let (from, bytes) = (handles.as_ptr().cast(), size_of_val(handles));
+            if UpdateProcThreadAttribute(list.get(), 0, which, from, bytes, null_mut(), null()) == 0 {
+                return Err(said());
+            }
+            Ok(list)
+        }
+    }
+
+    fn get(&mut self) -> *mut c_void {
+        self.memory.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for HandleList<'_> {
+    fn drop(&mut self) {
+        // SAFETY: it was set up in `new`.
+        unsafe { DeleteProcThreadAttributeList(self.get()) };
+    }
+}
+
 /// Starts `exe` suspended and without administrator rights: its process and
-/// the ID of it.
+/// the ID of it. Of our open files it gets the three for its input and output.
 pub fn start_reduced(
     exe: &Path,
     args: &[String],
@@ -326,6 +370,10 @@ pub fn start_reduced(
     let path = |path: &Path| path.as_os_str().encode_wide().chain([0]).collect::<Vec<u16>>();
     let (exe, folder, block) = (path(&exe), path(&folder), environment(env));
     let files = [&input, output, errors].map(|file| file.as_raw_handle());
+    let mut given = files.to_vec();
+    given.sort_unstable();
+    given.dedup();
+    let mut list = HandleList::new(&given)?;
     // SAFETY: all buffers live until the call is over; the new handles are ours.
     unsafe {
         let inherit = |yes: bool| {
@@ -337,8 +385,10 @@ pub fn start_reduced(
         if !inherit(true) {
             return Err(last_error("giving the build its output files"));
         }
-        let mut how: STARTUPINFOW = zeroed();
-        how.cb = size_of::<STARTUPINFOW>() as u32;
+        let mut all: STARTUPINFOEXW = zeroed();
+        all.lpAttributeList = list.get();
+        let how = &mut all.StartupInfo;
+        how.cb = size_of::<STARTUPINFOEXW>() as u32;
         how.dwFlags = STARTF_USESTDHANDLES;
         [how.hStdInput, how.hStdOutput, how.hStdError] = files;
         let mut made: PROCESS_INFORMATION = zeroed();
@@ -349,10 +399,13 @@ pub fn start_reduced(
             null(),
             null(),
             1,
-            CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_NO_WINDOW
+                | CREATE_SUSPENDED
+                | CREATE_UNICODE_ENVIRONMENT
+                | EXTENDED_STARTUPINFO_PRESENT,
             block.as_ptr().cast(),
             folder.as_ptr(),
-            &how,
+            (&raw const all).cast::<STARTUPINFOW>(),
             &mut made,
         );
         let error = GetLastError();
@@ -467,6 +520,42 @@ mod tests {
         ];
         let args = ["/d", "/c", "echo", "%RUNNER_RIGHTS%,%SystemDrive%,%SystemRoot:~1,1%"];
         assert_eq!(run("cmd.exe", &args, &env).trim(), "a b,%SystemDrive%,:");
+    }
+
+    #[test]
+    fn a_reduced_program_gets_no_other_open_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let file = |name: &str| {
+            std::env::temp_dir().join(format!("runner-handles-{}-{name}.txt", std::process::id()))
+        };
+        let (secret, out) = (file("secret"), file("out"));
+        let mut alone = std::fs::OpenOptions::new();
+        alone.write(true).create(true).share_mode(0);
+        let ours = alone.open(&secret).unwrap();
+        // SAFETY: our own handle.
+        let set = unsafe {
+            SetHandleInformation(ours.as_raw_handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT)
+        };
+        assert!(set != 0 && alone.open(&secret).is_err());
+        let output = std::fs::File::create(&out).unwrap();
+        // It stays suspended, and has its handles from the start.
+        let folder = std::env::temp_dir();
+        let (process, _) =
+            start_reduced(&system("whoami.exe"), &[], &[], &folder, &output, &output).unwrap();
+        drop(ours);
+        // Other tests start programs too, which get it for the moment that they run.
+        let free = (0..100).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            alone.open(&secret).is_ok()
+        });
+        // SAFETY: a valid handle.
+        unsafe {
+            windows_sys::Win32::System::Threading::TerminateProcess(process.as_raw_handle(), 1);
+            WaitForSingleObject(process.as_raw_handle(), INFINITE);
+        }
+        drop(output);
+        let _ = (std::fs::remove_file(&secret), std::fs::remove_file(&out));
+        assert!(free, "the build has a file of ours that is not for it");
     }
 
     /// The same as the standard library makes of them.

@@ -329,7 +329,7 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     if ($null -eq $Restore) { $Restore = @($restored) }
     Start-MemGuard | Out-Host; Remove-Item $oomFile -ErrorAction SilentlyContinue
     $dd = "$out\data_$($tag -replace '-probe\d+$', '')"
-    $null = Invoke-HiddenProcess -FilePath 'robocopy' -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
+    $null = Invoke-HiddenProcess -FilePath (Get-WindowsTool 'robocopy.exe') -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
     Remove-WithoutLinks "$out\shots_$tag"
     $saveRoot = Get-ChildItem -LiteralPath $dd -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($script:own) { if ($saveRoot) { Remove-Item (Join-Path $saveRoot.FullName 'settings.ini') -ErrorAction SilentlyContinue } }

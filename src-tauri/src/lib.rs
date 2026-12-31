@@ -10156,6 +10156,15 @@ $t = Get-Date
 "SLOW [$(Invoke-BuildProcess 'ping.exe' @('-n', '30', '127.0.0.1') 500)] $(((Get-Date) - $t).TotalSeconds -lt 15)"
 "NONE [$(Invoke-BuildProcess (Join-Path $Folder 'no.exe'))]"
 "ADMIN $(Test-HasAdmin)"
+# Of the open files here it gets only its own three, whatever else could be handed on.
+$secret = "$Folder\secret.txt"
+$ours = New-Object IO.FileStream $secret, 'Create', 'Write', 'Inheritable'
+$p = [BenchRights]::Start(('"' + (Get-WindowsTool 'ping.exe') + '" -n 30 127.0.0.1'), $Folder, "$Folder\o2.txt", "$Folder\e2.txt")
+$ours.Dispose()
+$free = try { [IO.File]::Open($secret, 'Open', 'Write', 'None').Dispose(); 'free' } catch { 'held' }
+"FILES $free $($p.HasExited)"
+$p.Kill(); $p.WaitForExit()
+"TOOLS $(@('taskkill.exe', 'robocopy.exe' | Where-Object { Test-Path -LiteralPath (Get-WindowsTool $_) }).Count)"
 "#).unwrap();
         let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(&kit).arg(&folder).output().unwrap();
         let said = String::from_utf8_lossy(&done.stdout).into_owned() + &String::from_utf8_lossy(&done.stderr);
@@ -10165,6 +10174,7 @@ $t = Get-Date
         assert!(asked.contains("arg=x y") && asked.contains("ERR to stderr") && asked.contains("S-1-16-8192") && !asked.contains("S-1-16-12288"), "{said}");
         assert_eq!(asked.contains("git=C:/some/source"), line("ADMIN ") == "ADMIN True", "{said}");
         assert_eq!((line("LEFT").as_str(), line("SLOW").as_str(), line("NONE").as_str()), ("LEFT []", "SLOW [] True", "NONE []"));
+        assert_eq!((line("FILES").as_str(), line("TOOLS").as_str()), ("FILES free False", "TOOLS 2"), "{said}");
         // And it is what the kit uses.
         let text = |file: &str| fs::read_to_string(kit.join(file)).unwrap();
         for (file, start) in [("scripts/bench.ps1", "$launcher = Start-BuildProcess "), ("scripts/run_bench.ps1", "$preRes = Invoke-BuildProcess "),

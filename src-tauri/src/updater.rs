@@ -72,7 +72,7 @@ try {
         if ($waited -ge $LockWait) { throw ("nothing was changed, because these are still in use: " + ($locked -join ", ")) }
         Start-Sleep -Seconds 1
     }
-    & robocopy.exe $payload $Target /E /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
+    & "$env:SystemRoot\System32\robocopy.exe" $payload $Target /E /XJ /IS /IT /XF "Dora-Bench.exe" /R:2 /W:1 /NJH /NJS /NP | Out-Null
     $code = $LASTEXITCODE
     if ($code -ge 8) { throw "robocopy failed with exit code $code" }
     # Shortcuts to the old name must not start an old version.
@@ -179,7 +179,7 @@ fn staging_folder(app_data: &Path, behind_elevation: bool, own_local: Option<&Pa
 
 /// The start of the update helper. The app and the test share it, so that the test covers the real flags.
 fn helper_command(script: &Path, zip: &Path, target: &Path, exe: &Path, wait_pid: u32, log: &Path) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::new(crate::hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"));
     command
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File"])
         .arg(script)
@@ -342,6 +342,12 @@ mod tests {
         assert!(!endpoints.is_empty());
         for url in endpoints { assert!(url.as_str().unwrap().ends_with("/updater/meridian-latest.json"), "{url}"); }
         assert!(include_str!("../../tools/package.py").contains("MANIFEST = \"meridian-latest.json\""), "package.py writes another file");
+    }
+
+    #[test]
+    fn update_helper_uses_system32_robocopy_with_xj() {
+        assert!(UPDATE_HELPER.contains(r#"& "$env:SystemRoot\System32\robocopy.exe" $payload $Target /E /XJ /IS /IT"#));
+        assert!(!UPDATE_HELPER.contains("& robocopy.exe "));
     }
 
     #[test]

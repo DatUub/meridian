@@ -1906,9 +1906,9 @@ fn utf16le_base64(text: &str) -> String {
 fn elevated_repair_grant_line(account: Option<&str>) -> String {
     match account {
         Some(user) if !user.trim().is_empty() => {
-            format!("icacls $p /grant {} /T /C /Q 2>&1 | Out-Null", powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
+            format!("icacls $p /grant {} /T /C /L /Q 2>&1 | Out-Null", powershell_quoted(&format!("{}:(OI)(CI)F", user.trim())))
         }
-        _ => "icacls $p /reset /T /C /Q 2>&1 | Out-Null".to_string(),
+        _ => "icacls $p /reset /T /C /L /Q 2>&1 | Out-Null".to_string(),
     }
 }
 
@@ -2136,7 +2136,7 @@ const PROMPT_CANCELLED: i32 = 1223;
 #[cfg_attr(not(windows), allow(dead_code))]
 fn ask_windows_script(script: &str) -> String {
     format!(
-        "try {{ $p = Start-Process powershell -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
+        "try {{ $p = Start-Process \"$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{}'; exit $p.ExitCode }} catch {{ exit {} }}",
         utf16le_base64(script), PROMPT_CANCELLED
     )
 }
@@ -2155,7 +2155,7 @@ async fn allow_without_admin() -> Value {
             return json!({"ok": false, "message": "Windows did not say which account you use, so nothing was changed."});
         };
         let outer = ask_windows_script(&add_log_user_script(&sid));
-        let done = no_window(&mut Command::new("powershell")).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
+        let done = no_window(&mut Command::new(hw_meta::system_binary(r"WindowsPowerShell\v1.0\powershell.exe"))).args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command"]).arg(&outer)
             .stdin(std::process::Stdio::null()).output();
         let (ok, message) = match done.map(|out| out.status.code()) {
             Ok(Some(0)) => (true, "Done. Sign out of Windows and back in, then Macabre Bench Tool can run benchmarks without administrator rights."),
@@ -4949,7 +4949,7 @@ const RESET_KIT_PERMISSIONS_PS: &str = r#"function Reset-KitPermissions([string[
             }
             $global:LASTEXITCODE = $code
         }
-        icacls  = { icacls.exe $folder /reset /T /C /Q }
+        icacls  = { icacls.exe $folder /reset /T /C /L /Q }
     }
     foreach ($folder in $Paths) {
         if (-not $folder -or -not (Test-Path -LiteralPath $folder)) { continue }
@@ -9431,7 +9431,9 @@ mod tests {
         assert_eq!(adding("Write-Error 'no' -ErrorId 'AccessDenied'"), (Some(3), named));
         let ask = ask_windows_script(&add);
         let asking = |then: &str| run(&format!("function Start-Process {{ [CmdletBinding()] param($FilePath, $Verb, [switch]$Wait, [switch]$PassThru, $WindowStyle, $ArgumentList) [Console]::Out.Write(\"$FilePath $Verb $Wait \" + [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($ArgumentList[-1]))); {then} }}"), &ask);
-        let asked = format!("powershell RunAs True {add}");
+        let root = std::env::var("SystemRoot").unwrap_or_default();
+        let ps = format!("{}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", root.trim_end_matches(['\\', '/']));
+        let asked = format!("{ps} RunAs True {add}");
         for code in [0, 3, 10] {
             assert_eq!(asking(&format!("[pscustomobject]@{{ ExitCode = {code} }}")), (Some(code), asked.clone()));
         }
@@ -9557,17 +9559,17 @@ mod tests {
         let script = elevated_repair_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = elevated_repair_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
 
         // An account with an apostrophe must stay a valid single-quoted PowerShell string.
         let odd = elevated_repair_script(&paths, Some("O'BRIEN\\user"));
-        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /Q"), "escaped account: {}", odd);
+        assert!(odd.contains("icacls $p /grant 'O''BRIEN\\user:(OI)(CI)F' /T /C /L /Q"), "escaped account: {}", odd);
     }
 
     #[test]
@@ -9576,12 +9578,12 @@ mod tests {
         let script = reset_kit_permissions_script(&paths, Some(r"DESKTOP\tester"));
         assert!(script.contains("takeown /F $p /R /D Y"), "takeown must run without /A: {}", script);
         assert!(!script.contains("/R /A"), "the Administrators group must not take ownership: {}", script);
-        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /Q"), "the interactive user must get an explicit grant: {}", script);
+        assert!(script.contains(r"icacls $p /grant 'DESKTOP\tester:(OI)(CI)F' /T /C /L /Q"), "the interactive user must get an explicit grant: {}", script);
         assert!(!script.contains("/reset"), "a plain inherited-ACL reset must not be used when the account is known: {}", script);
 
         // Without an account (no USERNAME env), the script falls back to the old reset.
         let fallback = reset_kit_permissions_script(&paths, None);
-        assert!(fallback.contains("icacls $p /reset /T /C /Q"), "fallback: {}", fallback);
+        assert!(fallback.contains("icacls $p /reset /T /C /L /Q"), "fallback: {}", fallback);
         assert!(fallback.contains("takeown /F $p /R /D Y"), "fallback takeown: {}", fallback);
     }
 
@@ -9626,13 +9628,13 @@ mod tests {
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "repair", &repair);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /D Y"), format!("takeown /F {folder} /R /D J"),
-            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /Q"),
+            format!(r"icacls {folder} /grant DESKTOP\tester:(OI)(CI)F /T /C /L /Q"),
         ], "{said}");
         assert!(!said.contains("takeown failed"), "{said}");
         let (calls, said) = with_a_takeown_that_wants('J', 'J', "kit", &kit);
         assert_eq!(calls, [
             format!("takeown /F {folder} /R /A /D Y"), format!("takeown /F {folder} /R /A /D J"),
-            format!("icacls {folder} /reset /T /C /Q"),
+            format!("icacls {folder} /reset /T /C /L /Q"),
         ], "{said}");
         assert!(!said.contains("did not work"), "{said}");
 

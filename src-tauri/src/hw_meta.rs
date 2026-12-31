@@ -55,6 +55,20 @@ fn search_path_for(dir_var: &OsStr) -> Option<PathBuf> {
     None
 }
 
+/// Returns a full path under `%SystemRoot%\System32` on Windows, avoiding PATH hijacking.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn system_binary(relative: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let root = env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+        PathBuf::from(root).join("System32").join(relative)
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(relative)
+    }
+}
+
 /// First `nvidia-smi.exe` found on PATH, else the System32 copy when present.
 pub fn nvidia_smi_path() -> Option<PathBuf> {
     if let Some(path_var) = env::var_os("PATH") {

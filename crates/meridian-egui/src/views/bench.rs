@@ -1,9 +1,10 @@
-//! Benchmarks view: hardware strip, run setup, live status, live console and queue.
+//! Benchmarks view below the start screen: queue, live console and hardware strip.
 use crate::app::{MeridianApp, View};
 use crate::data::{
-    active_kit, arr, bool_at, first_text, kit_description, num, obj, queue_label, s,
+    arr, bool_at, first_text, num, obj, queue_label, s,
 };
 use crate::theme::{Palette, Tone};
+use crate::views::start::EDGE;
 use crate::widgets::{self, cell, ButtonKind};
 use eframe::egui::{self, Align, Frame, Label, Layout, Margin, RichText, ScrollArea, Ui, Vec2};
 use meridian_lib::egui_bridge as bridge;
@@ -149,39 +150,26 @@ impl BenchUi {
 }
 
 impl MeridianApp {
-    pub(crate) fn sidebar_console(&mut self, ui: &mut Ui) {
-        let kit = active_kit(&self.snapshot);
-        let current = s(&self.snapshot["project"], "benchmarkConsole");
-        let default = if kit.key == "freecam" { "Default (Series S)" } else { "Kit defaults" };
-        let choices = [("", default), ("series-s", "Series S"), ("series-x", "Series X")];
-        let mut new_console = None;
-        widgets::inset(ui, &self.palette, |ui| {
-            widgets::section_label(ui, &self.palette, "QUEUE CONSOLE");
-            egui::ComboBox::from_id_salt("bench_console")
-                .width(ui.available_width())
-                .selected_text(choices.iter().find(|(id,_)| *id == current).map_or(default, |c| c.1))
-                .show_ui(ui, |ui| {
-                    for (id, label) in choices {
-                        if ui.selectable_label(current == id, label).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && id != current {
-                            new_console = Some(id.to_owned());
-                        }
-                    }
-                }).response.on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(console_hint(current, &kit.label));
-        });
-        if let Some(value) = new_console {
-            match bridge::set_benchmark_console(&value) {
-                Ok(snapshot) => {
-                    self.snapshot = snapshot;
-                    self.sync_defaults();
-                    self.set_notice("Queue console updated.", Tone::Green);
-                }
-                Err(err) => self.set_notice(err, Tone::Red),
-            }
+    pub(crate) fn view_benchmarks(&mut self, ui: &mut Ui) {
+        if self.notice.is_some() {
+            ui.add_space(14.0);
+            ui.vertical(|ui| {
+                ui.set_max_width(ui.available_width() - EDGE);
+                self.show_notice_bar(ui);
+            });
         }
+        if self.start_screen(ui) {
+            self.console_open = true;
+            self.bench_ui.start_following();
+        }
+        ui.vertical(|ui| {
+            ui.set_max_width(ui.available_width() - EDGE);
+            if self.snapshot["live"]["running"] != true { self.last_result(ui); }
+            self.queue_and_console(ui);
+        });
     }
 
-    pub(crate) fn view_benchmarks(&mut self, ui: &mut Ui) {
+    fn queue_and_console(&mut self, ui: &mut Ui) {
         let p = self.palette.clone();
         let live_hint = bool_at(obj(&self.snapshot, "live"), "running");
         if self.bench_ui.should_poll(live_hint) {
@@ -209,102 +197,6 @@ impl MeridianApp {
 
         let mut run_clicked: Option<Vec<String>> = None;
         let needs_repair = !presentmon.is_empty() && queue.iter().any(needs_presentmon);
-        if p.macabre {
-            let (title, detail) = next_words(&live, queue.len(), &active_kit(&self.snapshot).label);
-            let blocked = if running { Some("A run is active.") }
-                else if queue.is_empty() { Some("The queue is empty.") }
-                else { needs_repair.then_some(presentmon.as_str()) };
-            let part = |key: &str| live[key].as_f64().or_else(|| live[key].as_str()?.trim().parse().ok()).map(|number| number as f32);
-            let scene = if running { crate::macabre::Scene::Running { fps: part("fps"), done: part("progress") } }
-                else if queue.is_empty() { crate::macabre::Scene::Idle }
-                else { crate::macabre::Scene::Ready };
-            if crate::macabre::hero(ui, &p, &title, &detail, scene, blocked) {
-                run_clicked = Some(Vec::new());
-            }
-            ui.add_space(4.0);
-        }
-
-        hardware_strip(ui, &p, &spec, platform);
-        ui.add_space(4.0);
-
-        live_strip(ui, &p, &live);
-        ui.add_space(4.0);
-
-        // Live Console card, directly under the live status strip.
-        widgets::card(ui, &p, |ui| {
-            ui.horizontal(|ui| {
-                widgets::heading(ui, &p, "Live Console", 14.0);
-                ui.add_space(2.0);
-                widgets::mono(ui, &p, "run:log", p.dim);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if widgets::link_button(ui, &p, "View Results", true).clicked() {
-                        view_action = Some(View::Results);
-                    }
-                    ui.add_space(2.0);
-                    if widgets::link_button(ui, &p, if console_open { "Hide" } else { "Show" }, true)
-                        .on_hover_text(if console_open { "Collapse live output" } else { "Expand live output" })
-                        .clicked()
-                    {
-                        console_open = !console_open;
-                    }
-                });
-            });
-            if console_open {
-                ui.add_space(6.0);
-                let body_h = console_body_height(running, ui.ctx().screen_rect().height());
-                let empty = log_text.trim().is_empty();
-                Frame::new()
-                    .fill(p.field)
-                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
-                    .corner_radius(egui::CornerRadius::same(6))
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        let width = ui.available_width();
-                        ui.set_min_width(width);
-                        ScrollArea::vertical()
-                            .id_salt("bench_live_console")
-                            .max_height(body_h)
-                            .min_scrolled_height(body_h)
-                            .auto_shrink([false, false])
-                            .stick_to_bottom(running)
-                            .show(ui, |ui| {
-                                if empty {
-                                    if running {
-                                        widgets::muted(ui, &p, "Waiting for runner output...", 12.0);
-                                    } else {
-                                        widgets::muted(ui, &p, "Runner output will stream here.", 12.0);
-                                    }
-                                } else {
-                                    ui.add(
-                                        Label::new(
-                                            RichText::new(log_text.clone())
-                                                .size(12.0)
-                                                .monospace()
-                                                .color(p.text),
-                                        )
-                                        .wrap()
-                                        .selectable(true),
-                                    );
-                                }
-                            });
-                    });
-            } else {
-                ui.add_space(2.0);
-                widgets::muted(
-                    ui,
-                    &p,
-                    if running {
-                        "Live console hidden while a run is active."
-                    } else {
-                        "Idle · Select rows to run or start the full queue."
-                    },
-                    12.0,
-                );
-            }
-        });
-        self.console_open = console_open;
-        ui.add_space(4.0);
-
         // Queue card.
         let mut queue_selected = self.queue_selected.clone();
         let mut open_errors = self.open_errors.clone();
@@ -554,7 +446,7 @@ impl MeridianApp {
                                 Err(message) => (message,Tone::Red),
                             });
                         }
-                        if widgets::small_button(ui, &p, "Run Queue", ButtonKind::Primary, run_enabled)
+                        if widgets::small_button(ui, &p, "Run Queue", ButtonKind::Secondary, run_enabled)
                             .on_disabled_hover_text(if show_presentmon { presentmon.as_str() } else { "The queue is empty." })
                             .clicked()
                         {
@@ -574,6 +466,85 @@ impl MeridianApp {
                 }
             }
         });
+        ui.add_space(10.0);
+
+        // Live Console card.
+        widgets::card(ui, &p, |ui| {
+            ui.horizontal(|ui| {
+                widgets::heading(ui, &p, "Live Console", 14.0);
+                ui.add_space(2.0);
+                widgets::mono(ui, &p, "run:log", p.dim);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::link_button(ui, &p, "View Results", true).clicked() {
+                        view_action = Some(View::Results);
+                    }
+                    ui.add_space(2.0);
+                    if widgets::link_button(ui, &p, if console_open { "Hide" } else { "Show" }, true)
+                        .on_hover_text(if console_open { "Collapse live output" } else { "Expand live output" })
+                        .clicked()
+                    {
+                        console_open = !console_open;
+                    }
+                });
+            });
+            if console_open {
+                ui.add_space(6.0);
+                let body_h = console_body_height(running, ui.ctx().screen_rect().height());
+                let empty = log_text.trim().is_empty();
+                Frame::new()
+                    .fill(p.field)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_soft))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        let width = ui.available_width();
+                        ui.set_min_width(width);
+                        ScrollArea::vertical()
+                            .id_salt("bench_live_console")
+                            .max_height(body_h)
+                            .min_scrolled_height(body_h)
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(running)
+                            .show(ui, |ui| {
+                                if empty {
+                                    if running {
+                                        widgets::muted(ui, &p, "Waiting for runner output...", 12.0);
+                                    } else {
+                                        widgets::muted(ui, &p, "Runner output will stream here.", 12.0);
+                                    }
+                                } else {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(log_text.clone())
+                                                .size(12.0)
+                                                .monospace()
+                                                .color(p.text),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                }
+                            });
+                    });
+            } else {
+                ui.add_space(2.0);
+                widgets::muted(
+                    ui,
+                    &p,
+                    if running {
+                        "Live console hidden while a run is active."
+                    } else {
+                        "Idle · Select rows to run or start the full queue."
+                    },
+                    12.0,
+                );
+            }
+        });
+        self.console_open = console_open;
+        ui.add_space(10.0);
+
+        hardware_strip(ui, &p, &spec, platform);
+
         if let Some(ids) = run_clicked {
             match bridge::flights::start_queue(&ids) {
                 Ok(()) => {
@@ -750,19 +721,6 @@ fn queue_done_message(action: &str, count: usize) -> String {
     }
 }
 
-/// What the banner says: what runs now, or what the button would start.
-fn next_words(live: &Value, queued: usize, kit: &str) -> (String, String) {
-    if bool_at(live, "running") {
-        let label = s(live, "label");
-        return (if label.is_empty() { "Running" } else { label }.to_string(), live_summary(live).1);
-    }
-    match queued {
-        0 => ("Nothing queued".to_string(), "Queue a build on the Builds page.".to_string()),
-        1 => ("Ready to benchmark".to_string(), format!("1 build in the queue, {kit}")),
-        count => ("Ready to benchmark".to_string(), format!("{count} builds in the queue, {kit}")),
-    }
-}
-
 fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
     let missing = if bool_at(spec, "pending") { "Reading..." } else { "Unavailable" };
     let cpu = {
@@ -807,14 +765,7 @@ fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
                     .map_or(short, |(name, _)| name);
                 widgets::stack(ui, width * share, |ui| {
                     ui.set_width(width * share);
-                    if p.macabre {
-                        ui.horizontal(|ui| {
-                            crate::macabre::part_icon(ui, label);
-                            widgets::section_label(ui, p, label);
-                        });
-                    } else {
-                        widgets::section_label(ui, p, label);
-                    }
+                    widgets::section_label(ui, p, label);
                     ui.add(Label::new(RichText::new(model).size(13.0).color(p.text))
                         .wrap().selectable(false)).on_hover_text(&value);
                 });
@@ -823,7 +774,7 @@ fn hardware_strip(ui: &mut Ui, p: &Palette, spec: &Value, platform: &str) {
     });
 }
 
-fn live_summary(live: &Value) -> (&str, String, String) {
+pub(super) fn live_summary(live: &Value) -> (&str, String, String) {
     let running = bool_at(live, "running") && !s(live, "state").eq_ignore_ascii_case("idle");
     let state = match (running, s(live, "state")) {
         (false, _) => "IDLE",
@@ -848,7 +799,6 @@ pub(super) fn live_strip(ui: &mut Ui, p: &Palette, live: &Value) {
     widgets::card(ui, p, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
-            if p.macabre { crate::macabre::live_sign(ui, state != "IDLE"); }
             widgets::section_label(ui, p, "LIVE RUN STATUS");
             ui.add_space(4.0);
             widgets::status_badge(ui, p, state, tone, true);
@@ -862,14 +812,6 @@ pub(super) fn live_strip(ui: &mut Ui, p: &Palette, live: &Value) {
             ui.add(Label::new(RichText::new(summary).font(font).color(p.muted)).selectable(false));
         });
     });
-}
-
-fn console_hint(value: &str, kit_label: &str) -> String {
-    match value {
-        "series-x" => "All queued runs use Series X. 16 GB VRAM recommended. With 12 GB or less the game can crash.".to_string(),
-        "series-s" => "All queued runs use Series S. 12 GB VRAM recommended.".to_string(),
-        _ => kit_description(if kit_label.to_ascii_lowercase().starts_with("freecam") { "freecam" } else { "activity-kit" }).to_string(),
-    }
 }
 
 fn muted_presentmon(ui: &mut Ui, p: &Palette, message: &str) {

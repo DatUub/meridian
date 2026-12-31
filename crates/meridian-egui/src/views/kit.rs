@@ -384,8 +384,9 @@ impl MeridianApp {
 }
 
 fn kv_row(ui: &mut Ui, p: &Palette, key: &str, value: &str, mono: bool) {
-    ui.horizontal(|ui| {
-        ui.allocate_ui_with_layout(Vec2::new(128.0, 20.0), Layout::left_to_right(Align::Center), |ui| {
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(Vec2::new(128.0, 20.0), Layout::left_to_right(Align::Min), |ui| {
+            ui.set_min_width(128.0);
             ui.add(Label::new(RichText::new(key).size(12.0).color(p.muted)).selectable(false));
         });
         let width = ui.available_width().max(80.0);

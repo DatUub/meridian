@@ -399,9 +399,7 @@ impl MeridianApp {
                 .selectable(false),
             );
             ui.add_space(6.0);
-            widgets::checkbox(
-                ui,
-                &p,
+            ui.checkbox(
                 &mut fc.skip_warmup,
                 RichText::new("Skip the warm-up flight").size(12.5),
             );
@@ -416,9 +414,7 @@ impl MeridianApp {
                 .wrap()
                 .selectable(false),
             );
-            widgets::checkbox(
-                ui,
-                &p,
+            ui.checkbox(
                 &mut fc.wait_idle,
                 RichText::new("Wait until other programs are quiet before each flight").size(12.5),
             );

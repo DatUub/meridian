@@ -20,7 +20,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "Meridian",
+        "Macabre Bench Tool",
         options,
         Box::new(|cc| Ok(Box::new(app::MeridianApp::new(cc)))),
     )

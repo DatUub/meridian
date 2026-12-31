@@ -4,7 +4,7 @@ Dora Bench and Meridian used a port of VIrage by **The VIrage Team** (GPL-3.0-or
 
 ## Downloads and saved results
 
-We retired the v0.2 and v0.3 GitHub releases, attached downloads and tags, including betas and release candidates. For new runs, [download the current release](https://github.com/ERROR890/meridian/releases/latest) and install it in a new folder.
+We retired the v0.2 and v0.3 GitHub releases, attached downloads and tags, including betas and release candidates. For new runs, [download the current release](https://github.com/ScikuVRC/Macabre-Bench-Tool/releases) and install it in a new folder.
 
 Macabre Bench Tool can still open and check legacy results. Keep those results separate from native flights. The routes and measurement methods differ, so a change in FPS across runners cannot by itself establish a performance gain or regression.
 

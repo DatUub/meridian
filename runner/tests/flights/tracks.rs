@@ -339,6 +339,26 @@ fn the_explosions_of_a_scene_are_set_off_on_the_route() {
     assert!(line.contains(" explosions=4 "), "{line}");
 }
 
+/// The files that ship, not ones made up for a test: every sample of the fast
+/// flight and every explosion of the plaza goes through the DLL and the judge.
+#[test]
+#[ignore = "five minutes: flies all of meridian-heavy in the stand-in game"]
+fn the_shipped_heavy_track_passes_in_the_stand_in_game() {
+    let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes");
+    let track = Track::load(&routes.join("meridian-heavy.json")).unwrap();
+    let f = Test::new("track-heavy", &["life=600"]).fly_track(&track);
+    f.ends(0, Status::Ok, "");
+    f.track_all_given_back();
+    let zones = f.report.zones.as_ref().unwrap();
+    assert!(zones.iter().all(|z| z.status == Some(Status::Ok)), "{zones:?}");
+    let tlog = f.track_log();
+    let set_off: Vec<usize> = tlog.zones.iter().map(|z| z.log.explosions.len()).collect();
+    assert_eq!(set_off, [0, 76, 0]);
+    let stdout = std::fs::read_to_string(f.out.join("game-stdout.txt")).unwrap();
+    let line = stdout.lines().find(|l| l.starts_with("scene_summary ")).unwrap_or("");
+    assert!(line.contains(" explosions=76 "), "{line}");
+}
+
 #[test]
 fn a_game_without_the_explosion_command_fails_the_zone() {
     let t = Test::new("track-blast-none", &["noscene=1"]);

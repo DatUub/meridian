@@ -84,7 +84,7 @@ pub(crate) fn page(flight: &Value, quality: &Value, zones: &[Zone]) -> Option<St
 <h1>{build}</h1><p>{console}, track {track}, frame rate cap {cap}, {started}</p><p><b>{label}</b></p>{reason}<dl>{tiles}</dl>\
 <h2>Zones</h2><p>Frame time in ms, lower is better. The graphs end at {top:.0} ms.</p>{blocks}\
 <h2>Checks</h2><table>{checks}</table>{taken}\
-<footer>Made by Meridian {version} from the raw frames in this ZIP. <code>meridian-cli verify --zip &lt;file&gt;</code> checks them again.</footer></main></body></html>\n",
+<footer>Made by Macabre Bench Tool {version} from the raw frames in this ZIP. <code>meridian-cli verify --zip &lt;file&gt;</code> checks them again.</footer></main></body></html>\n",
         build = text("build"), console = text("console_label"), track = text("track"), cap = shown(&flight["fps_cap"]), started = text("started_utc"), label = escape(outcome["label"].as_str().unwrap_or("Unknown")),
         tiles = tiles.concat(), checks = checks.concat(), taken = if points.is_empty() { String::new() } else { format!("<h2>Fidelity points taken off</h2><ul>{points}</ul>") }, version = env!("CARGO_PKG_VERSION")))
 }

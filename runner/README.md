@@ -13,20 +13,7 @@ One flight (`fly --route <file.json>` or `fly --track <file.json>`):
 
 ## Tracks and routes
 
-`routes\meridian-city.json` (6 zones) and `routes\meridian-riot.json` (1 zone) fly camera paths that ERROR890 and BZRK made for Meridian's Activity Kit. `meridian-city` runs with no unsupported scene controls; `meridian-riot` is kept as a valid track file and refused before game start, so releases leave it out, because `riot`, `gang_war` and `enemies` have no safe implementation on title build 1.0.2.1.
-
-Meridian moved the zones of `meridian-city` to real streets and renamed them:
-
-| Zone | What it shows | Speed | Light and weather |
-|---|---|---|---|
-| `waterfront-towers` | around the towers at the waterfront | 22 m/s | noon, night from the middle on; clear |
-| `beach-boulevard` | the boulevard behind the beach | 15 m/s | night, rain |
-| `stadium-blocks` | small city blocks beside the stadium | 16 m/s | noon, rain |
-| `canal-district` | a low district beside a canal | 16 m/s | night, noon from the middle on; clear |
-| `high-rise-street` | very slowly along one high-rise | 2 m/s | noon, clear |
-| `river-motorway` | **the fast zone**: over the river on the elevated motorway, down its ramp and along the city avenues | up to 45 m/s, 40 m/s or more for 61 % of the time | noon, night from the middle on; clear |
-
-The camera is about 5 m above the street. The map behind the paths has no trees, lamps or signs.
+Tracks that ask for `riot`, `gang_war` or `enemies` are refused before the game starts: they have no safe implementation on title build 1.0.2.1.
 
 `routes\meridian-heavy.json` (3 zones) is the heavy track. **It has not been flown in the game yet**: its two new paths were made from numbers (`tools\heavy_routes.py`).
 
@@ -34,7 +21,7 @@ The camera is about 5 m above the street. The map behind the paths has no trees,
 |---|---|---|---|
 | `sky-run` | a flight like a plane's over the whole city, 250 to 310 m high, 12 km | 81 m/s | noon, night from the middle on; clear |
 | `blast-plaza` | one turn around a plaza with full traffic, while 76 explosions go off around the player, one every 0.7 s | 3 m/s | noon, night from the middle on; clear |
-| `river-motorway` | the fast zone of `meridian-city`, unchanged | up to 45 m/s | noon, night from the middle on; clear |
+| `river-motorway` | over the river on the elevated motorway, down its ramp and along the city avenues; a camera path by ERROR890 and BZRK for Meridian | up to 45 m/s | noon, night from the middle on; clear |
 
 The player cannot die and is not wanted in the first two zones. If the game does not have the explosion command, `blast-plaza` fails and says so; nothing is measured as if it had worked.
 
@@ -78,6 +65,7 @@ Pass `--config` rather than setting `RUSTFLAGS`, because `RUSTFLAGS` replaces th
 ## Good to know
 
 - Capturing needs the Windows group "Performance Log Users". The runner never asks for administrator rights.
+  If it has them anyway, the build it starts does not get them.
 - The runner uses no network and installs nothing. It does not end a build by force that is the game itself, unless the runner is killed before the title is loaded. If the build starts the game as a second process, no process of both stays behind: what does not close is ended by force.
 - `report.txt` says which process is the game.
 - `camera.log` holds every frame of the camera; `src\log.rs` describes its lines.

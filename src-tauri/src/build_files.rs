@@ -52,8 +52,10 @@ pub struct BuildFiles {
 
 impl BuildFiles {
     pub fn open(base: &Path, id: &str) -> Self {
+        // Every path here is made with the id, so one that is no plain name gets one that no build has.
+        let id = safe_names::for_path(id).into_owned();
         let record = read_json(&base.join("build-info").join(format!("{id}.json"))).unwrap_or_default();
-        Self { id: id.to_owned(), base: base.to_owned(), record }
+        Self { id, base: base.to_owned(), record }
     }
 
     pub fn base(&self) -> &Path {
@@ -81,9 +83,9 @@ impl BuildFiles {
     /// Where the program can be, the copy in the run folder first.
     fn programs(&self) -> impl Iterator<Item = PathBuf> {
         let run = Some(self.field("runExe")).filter(|name| !name.is_empty())
-            .map(|name| self.base.join(format!("{}-run", self.id)).join(name));
+            .and_then(|name| safe_names::inside(&self.base.join(format!("{}-run", self.id)), name));
         let compiled = Some(self.field("exe")).filter(|name| !name.is_empty())
-            .map(|name| self.source().join(name));
+            .and_then(|name| safe_names::inside(&self.source(), name));
         run.into_iter().chain(compiled)
     }
 
@@ -153,6 +155,7 @@ mod tests {
         assert!(!files.is_installed());
         for id in ["", "-demo", "../demo", "Demo"] {
             assert!(!BuildFiles::open(&dir.0, id).is_installed(), "{id}");
+            assert_eq!(BuildFiles::open(&dir.0, id).source().parent(), Some(dir.0.as_path()), "{id}");
         }
     }
 

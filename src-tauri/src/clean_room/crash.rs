@@ -71,13 +71,14 @@ pub fn strip_ansi(text: &str) -> String {
 
 pub fn scrub_pii(text: &str) -> String {
     let mut out = text.to_string();
-    for marker in ["\\Users\\", "/home/", "/Users/"] {
-        if let Some(at) = out.find(marker) {
-            let rest = &out[at + marker.len()..];
-            let end = rest
-                .find(['\\', '/', ' ', '\n'])
-                .unwrap_or(rest.len());
-            out.replace_range(at + marker.len()..at + marker.len() + end, "<user>");
+    for marker in ["\\Users\\", "/home/", "\\home\\", "/Users/"] {
+        // Every place, not only the first one of each kind.
+        let mut from = 0;
+        while let Some(at) = out[from..].find(marker) {
+            let start = from + at + marker.len();
+            let end = out[start..].find(['\\', '/', ' ', '\n']).map_or(out.len(), |end| start + end);
+            out.replace_range(start..end, "<user>");
+            from = start + "<user>".len();
         }
     }
     out

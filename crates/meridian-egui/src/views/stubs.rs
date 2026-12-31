@@ -145,7 +145,7 @@ impl MeridianApp {
                 widgets::muted(
                     ui,
                     &p,
-                    "meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it next to Meridian.exe.",
+                    "meridian-mcp is a separate program and not in the release ZIP. Build it once from github.com/ERROR890/meridian-mcp, then copy it next to Macabre-Bench-Tool.exe.",
                     11.5,
                 );
             }

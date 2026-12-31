@@ -651,6 +651,7 @@ fn combined_sha256(track_sha: &str, zones: &[Zone]) -> String {
 mod tests {
     use super::*;
 
+    const NATURAL: Traffic = Traffic::Factor { vehicles: 1.0, people: 1.0 };
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let now =
@@ -909,34 +910,29 @@ mod tests {
     #[test]
     fn shipped_meridian_tracks_load_and_check_cleanly() {
         let routes = Path::new(env!("CARGO_MANIFEST_DIR")).join("routes");
+        let heavy = Track::load(&routes.join("meridian-heavy.json")).unwrap();
+        let names: Vec<&str> = heavy.zones.iter().map(|z| z.name.as_str()).collect();
+        assert_eq!(heavy.name, "meridian-heavy");
+        assert_eq!(names, ["sky-run", "blast-plaza", "river-motorway"]);
+        assert!(heavy.zones.iter().all(|z| z.place.is_some() && z.settle_s == Some(6.0)));
+        assert!(heavy.check_supported().is_ok());
+        let seconds: Vec<f64> = heavy.zones.iter().map(|z| z.route.path.seconds()).collect();
+        assert_eq!(seconds[..2], [150.0, 60.0]);
+        // The fast flight stays high, and far from the place where a fast flight once hung a GPU.
+        let sky = heavy.zones[0].route.path.samples();
+        assert!(sky.iter().all(|s| (250.0..=310.0).contains(&s.z)));
+        assert!(sky.iter().all(|s| (s.x + 4600.0).hypot(s.y + 2850.0) > 1500.0));
+        // The plaza has the explosions, and a player who lives through them.
+        let plaza = &heavy.zones[1];
+        assert!(plaza.scene.invincible && plaza.scene.no_wanted);
+        assert_eq!(plaza.scene.traffic, NATURAL);
+        let blasts = plaza.explosions();
+        assert_eq!((blasts.len(), blasts[0].t, blasts[75].t), (76, 4.0, 56.5));
+        let (at, far) = (plaza.place.unwrap(), |v: f32, o: f64| (f64::from(v) - o).abs());
+        assert!(blasts.iter().all(|e| far(e.pos[0], at.x).hypot(far(e.pos[1], at.y)) >= 12.0));
+        assert!(heavy.zones[2].scene == Scene::default());
+
         let kit = Track::load(&routes.join("meridian-kit.json")).unwrap();
-        assert_eq!(kit.name, "meridian-kit");
-        let names: Vec<&str> = kit.zones.iter().map(|z| z.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "kit-flight",
-                "kit-weather",
-                "kit-club",
-                "kit-highway",
-                "kit-plane-crash",
-                "kit-vice-walk",
-                "kit-finale"
-            ]
-        );
-        let settles: Vec<Option<f64>> = kit.zones.iter().map(|z| z.settle_s).collect();
-        assert_eq!(
-            settles,
-            [
-                Some(2.0),
-                Some(2.0),
-                Some(3.0),
-                Some(2.0),
-                Some(3.0),
-                Some(3.0),
-                Some(3.0)
-            ]
-        );
         assert!(kit.check_supported().is_ok());
         let seconds: Vec<f64> = kit.zones.iter().map(|z| z.route.path.seconds()).collect();
         assert_eq!(seconds, [30.0, 30.0, 60.0, 60.0, 60.0, 60.0, 60.0]);

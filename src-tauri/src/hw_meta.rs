@@ -85,10 +85,7 @@ fn search_path_for(dir_var: &OsStr, file: &str) -> Option<PathBuf> {
 
 /// A program that is no part of Windows, such as git: the one that PATH names, never one beside this exe.
 pub fn installed_tool(name: &str) -> Option<PathBuf> {
-    if !cfg!(windows) {
-        return Some(PathBuf::from(name));
-    }
-    search_path_for(&env::var_os("PATH")?, &format!("{name}.exe"))
+    search_path_for(&env::var_os("PATH")?, &format!("{name}{}", env::consts::EXE_SUFFIX))
 }
 
 /// The `nvidia-smi.exe` that the driver puts into System32, else the one of an old driver, which is on PATH.
@@ -681,7 +678,7 @@ mod tests {
             assert!(path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .map(|name| name.eq_ignore_ascii_case("nvidia-smi.exe"))
+                .map(|name| name.eq_ignore_ascii_case(&format!("nvidia-smi{}", env::consts::EXE_SUFFIX)))
                 .unwrap_or(false));
         }
     }

@@ -322,7 +322,10 @@ $extra = @(foreach ($e in $ExtraEnv) { $k, $v = $e -split '=', 2; if ($k) { Set-
 # The same again for launchers that clear their own variables first: launch_env.ps1 applies these last.
 if ($ExtraEnv.Count) { $env:BENCH_ENV = $ExtraEnv -join ';'; $extra += 'BENCH_ENV' }
 if ($Console) { $env:BENCH_CONSOLE = $Console; $extra += 'BENCH_CONSOLE' }
-$launcher = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $Play + '"') `
+if ($Play -match '["\r\n\0]') { throw "Invalid character in launcher script path: $Play" }
+$powershellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+$taskkillExe = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+$launcher = Start-Process $powershellExe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', ('"' + $Play + '"') `
     -RedirectStandardOutput "$Out\$Tag.stdout.log" -RedirectStandardError "$Out\$Tag.stderr.log" -PassThru -WindowStyle Hidden
 $null = $launcher.Handle   # keeps ExitCode readable after the launcher exits
 Remove-Item "Env:$DataEnv"
@@ -345,7 +348,7 @@ while (-not $p -and ((Get-Date) - $start).TotalSeconds -lt $StartTimeout) {
 }
 if (-not $p) {
     # (12-09) close the launcher and anything it started, so a late game start can't run on into the next bench.
-    if (-not $launcher.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$launcher.Id, '/T', '/F') -TimeoutMs 5000 }
+    if (-not $launcher.HasExited) { $null = Invoke-HiddenProcess -FilePath $taskkillExe -Arguments @('/PID', [string]$launcher.Id, '/T', '/F') -TimeoutMs 5000 }
     Get-Process $Proc -ErrorAction SilentlyContinue | Stop-Process -Force
     Clear-OrphanBenchEtwSessions | Out-Null
     # The launcher's window is hidden, so print what it wrote: this output reaches Dora's live console.
@@ -367,7 +370,7 @@ function Set-WatchedGame($g) {
     Set-Content (Join-Path $Kit 'memguard.pid') "$($g.Id) $($g.ProcessName)" -Encoding ascii
     if (-not $env:BENCH_RUN_CODE) { return }
     Stop-CodeOverlay
-    $script:ov = Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $g.Id -WindowStyle Hidden -PassThru
+    $script:ov = Start-Process $powershellExe -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$PSScriptRoot\code_overlay.ps1`"", '-Code', $env:BENCH_RUN_CODE, '-GamePid', $g.Id -WindowStyle Hidden -PassThru
 }
 Set-WatchedGame $p
 $rows = New-Object Collections.Generic.List[string]; $rows.Add('t,fps,draws')
@@ -386,7 +389,7 @@ $watched = $p.ProcessName   # Windows no longer gives the name once the process 
 function Stop-BenchGame {
     if ($wDown) { Key 0x57 $false }
     # The launcher goes first, with everything it started: one that is still running could start the game again.
-    if ($stub -and -not $stub.HasExited) { $null = Invoke-HiddenProcess -FilePath 'taskkill' -Arguments @('/PID', [string]$stub.Id, '/T', '/F') -TimeoutMs 5000 }
+    if ($stub -and -not $stub.HasExited) { $null = Invoke-HiddenProcess -FilePath $taskkillExe -Arguments @('/PID', [string]$stub.Id, '/T', '/F') -TimeoutMs 5000 }
     if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; [void]$p.WaitForExit(15000) }
     if (-not $launcher.HasExited) { Stop-Process -Id $launcher.Id -Force -ErrorAction SilentlyContinue }
     Stop-CodeOverlay

@@ -789,5 +789,33 @@ class FullQueue(Folder):
         self.assertFalse([n for n in names if n.startswith(("data_", "mangohud_"))])
 
 
+class SecurityHardening(unittest.TestCase):
+    def test_cmd_quote_rejects_control_chars_and_quotes(self):
+        self.assertEqual(linux_run._cmd_quote("C:\\Games\\build-1.exe"), "C:\\Games\\build-1.exe")
+        self.assertEqual(linux_run._cmd_quote("path with spaces"), '"path with spaces"')
+        for bad in ("a\nb", "a\rb", "a\x00b", 'a"b'):
+            with self.assertRaises(ValueError):
+                linux_run._cmd_quote(bad)
+
+    def test_find_npi_stays_inside_kit_tools_without_reparse_points(self):
+        text = (KIT / "scripts" / "run_bench.ps1").read_text(encoding="utf-8")
+        start = text.index("function Find-NvidiaProfileInspector {")
+        end = text.index("\nfunction Invoke-NvidiaProfileImport", start)
+        body = text[start:end]
+        for forbidden in ("BENCH_NPI_EXE", r"..\..\tools", r"..\..\..\tools", "Get-Command"):
+            self.assertNotIn(forbidden, body)
+        self.assertIn("ReparsePoint", body)
+        self.assertIn("Queue[string]", body)
+        self.assertIn("StartsWith($prefix", body)
+
+    def test_bench_ps1_qualifies_system32_binaries_and_validates_play(self):
+        text = (KIT / "scripts" / "bench.ps1").read_text(encoding="utf-8")
+        self.assertIn("if ($Play -match '[", text)
+        self.assertIn(r"System32\WindowsPowerShell\v1.0\powershell.exe", text)
+        self.assertIn(r"System32\taskkill.exe", text)
+        self.assertNotIn("Start-Process powershell ", text)
+        self.assertNotIn("-FilePath 'taskkill'", text)
+
+
 if __name__ == "__main__":
     unittest.main()

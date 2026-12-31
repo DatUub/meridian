@@ -124,27 +124,38 @@ function Test-NvidiaGpuPresent {
     return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
 }
 function Find-NvidiaProfileInspector {
-    $candidates = @()
-    if ($env:BENCH_NPI_EXE) { $candidates += $env:BENCH_NPI_EXE }
-    $candidates += @(
-        (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
-        (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
-        (Join-Path $Kit 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
-        (Join-Path $Kit 'tools\NPI\nvidiaProfileInspector.exe'),
-        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector.exe'),
-        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
-        (Join-Path $PSScriptRoot '..\..\..\tools\nvidiaProfileInspector.exe')
-    )
-    foreach ($c in $candidates) {
-        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path }
-    }
     $toolsDir = Join-Path $Kit 'tools'
-    if (Test-Path -LiteralPath $toolsDir -PathType Container) {
-        $found = Get-ChildItem -LiteralPath $toolsDir -Recurse -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($found) { return $found.FullName }
+    if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) { return $null }
+    try {
+        $toolsItem = Get-Item -LiteralPath $toolsDir -Force -ErrorAction Stop
+        if (($toolsItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        $toolsRoot = [IO.Path]::GetFullPath($toolsItem.FullName).TrimEnd('\', '/')
+    } catch { return $null }
+    $prefix = $toolsRoot + [IO.Path]::DirectorySeparatorChar
+    $checkParent = Split-Path -Parent $toolsRoot
+    while ($checkParent -and $checkParent -ne [IO.Path]::GetPathRoot($checkParent)) {
+        try {
+            $parentItem = Get-Item -LiteralPath $checkParent -Force -ErrorAction Stop
+            if (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
+        } catch { return $null }
+        $checkParent = Split-Path -Parent $checkParent
     }
-    $cmd = Get-Command 'nvidiaProfileInspector.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd -and $cmd.Source) { return $cmd.Source }
+    $queue = New-Object 'System.Collections.Generic.Queue[string]'
+    $queue.Enqueue($toolsRoot)
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        try { $entries = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch { continue }
+        foreach ($entry in $entries) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            $full = [IO.Path]::GetFullPath($entry.FullName)
+            if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
+            if ($entry.PSIsContainer) {
+                $queue.Enqueue($full)
+            } elseif ($entry.Name -ieq 'nvidiaProfileInspector.exe') {
+                return $full
+            }
+        }
+    }
     return $null
 }
 function Invoke-NvidiaProfileImport {

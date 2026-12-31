@@ -24,7 +24,12 @@ jobs:
         run: |
           $sep = [char]0x1f
           $env:CARGO_ENCODED_RUSTFLAGS = "-C${sep}target-feature=+crt-static${sep}--remap-path-prefix=$env:GITHUB_WORKSPACE=.${sep}--remap-path-prefix=$env:USERPROFILE\.cargo\registry\src=cargo"
-          cargo build --release --locked --manifest-path runner/Cargo.toml
+          cargo build --release --locked --manifest-path runner/Cargo.toml --lib
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The runner refuses every other DLL than this one.
+          $env:MERIDIAN_RUNNER_DLL_SHA256 = (Get-FileHash runner\target\release\runner_camera.dll -Algorithm SHA256).Hash.ToLowerInvariant()
+          cargo build --release --locked --manifest-path runner/Cargo.toml --bin meridian-runner
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path runner-bundle\routes -Force | Out-Null
           Copy-Item runner\target\release\meridian-runner.exe runner-bundle\ -Force
           Copy-Item runner\target\release\runner_camera.dll runner-bundle\ -Force
@@ -74,7 +79,18 @@ jobs:
           git -C "$RUNNER_TEMP/demo" add .
           git -C "$RUNNER_TEMP/demo" -c user.name=CI -c user.email=ci@example.org commit -m fixture
           git config --global url."file://$RUNNER_TEMP/demo".insteadOf https://example.org/demo
-          python3 src-tauri/src/native_build.py "$RUNNER_TEMP/work folder" demo https://example.org/demo HEAD larp Demo
+          # The build asks first, and Git may only use HTTPS. There is no window here and the fixture is a local
+          # folder, so this step answers the question and lets its own Git read the folder.
+          mkdir "$RUNNER_TEMP/fixture-tools"
+          printf '#!/bin/sh\nexit "$FIXTURE_ANSWER"\n' > "$RUNNER_TEMP/fixture-tools/zenity"
+          printf '#!/bin/sh\nGIT_ALLOW_PROTOCOL=https:file exec %s "$@"\n' "$(command -v git)" > "$RUNNER_TEMP/fixture-tools/git"
+          chmod +x "$RUNNER_TEMP/fixture-tools/zenity" "$RUNNER_TEMP/fixture-tools/git"
+          build() {
+            FIXTURE_ANSWER=$1 PATH="$RUNNER_TEMP/fixture-tools:$PATH" python3 src-tauri/src/native_build.py "$RUNNER_TEMP/work folder" demo https://example.org/demo HEAD larp Demo
+          }
+          if build 1; then echo "a declined build ran"; exit 1; fi
+          test ! -e "$RUNNER_TEMP/work folder"
+          build 0
           python3 - <<'PY'
           import json, os, pathlib, subprocess, sys
           sys.path.insert(0, 'assets/activity-kit/universal')
@@ -109,6 +125,7 @@ jobs:
           version=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
           mkdir out
           cp target/release/bundle/appimage/*.AppImage "out/Meridian-$version-linux-x86_64.AppImage"
+          cp LICENSE CREDITS.md crates/meridian-egui/fonts/OFL-Inter.txt crates/meridian-egui/fonts/OFL-JetBrainsMono.txt out/
           (cd out && sha256sum *.AppImage | tee SHA256SUMS.txt)
 
       - name: Start it

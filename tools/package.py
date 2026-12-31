@@ -33,8 +33,8 @@ ASSETS = REPO / "assets"
 KIT = "activity-kit"
 # The command line programs beside Meridian.exe. cargo build --release builds them too.
 TOOLS = ("meridian-cli.exe", "meridian-audit.exe")
-# Freecam's flight program. Its source is in runner/, and it is a workspace of its own: build it with
-# cargo build --release --locked --manifest-path runner/Cargo.toml
+# Freecam's flight program. Its source is in runner/, a workspace of its own. The build of meridian-egui builds it too,
+# in two steps, so that the program knows the SHA-256 of its camera DLL.
 RUNNER = REPO / "runner"
 RUNNER_BUILD = RUNNER / "target" / "release"
 RUNNER_PROGRAMS = ("meridian-runner.exe", "runner_camera.dll")
@@ -126,6 +126,11 @@ def build_release(exe, outdir, commit=None):
         if re.search(rb"[A-Za-z]:[\\/]Users[\\/]", program.read_bytes(), re.I):
             sys.exit(f"{program.name} contains a home folder path. Build it with "
                      'RUSTFLAGS="--remap-path-prefix <home>\\.cargo=cargo".')
+    # The runner refuses every other camera DLL, but only if it was built after it (crates/meridian-egui/build.rs).
+    runner, camera = ((RUNNER_BUILD / name).read_bytes() for name in RUNNER_PROGRAMS)
+    if hashlib.sha256(camera).hexdigest().encode() not in runner:
+        sys.exit("meridian-runner.exe does not know the SHA-256 of runner_camera.dll. "
+                 "Build both with cargo build --release --locked -p meridian-egui -p meridian --bins.")
     version = json.loads((REPO / "src-tauri" / "tauri.conf.json").read_text("utf-8"))["version"]
     outdir.mkdir(parents=True, exist_ok=True)
     if commit:

@@ -86,7 +86,7 @@ fn find_protons() -> std::collections::HashSet<std::path::PathBuf> {
         } else {
             path
         };
-        if file.is_file() {
+        if file.is_file() && crate::is_steam_proton(&file, &root) {
             candidates.insert(file);
         }
     } else {

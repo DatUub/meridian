@@ -4,3 +4,5 @@
 assets/activity-kit/** -text whitespace=cr-at-eol
 # The SHA-256 of a track is over its bytes, and results are compared by it.
 runner/routes/** text eol=lf
+# Compiled into the app and compared with what is in a script.
+src-tauri/src/*.ps1 text eol=lf

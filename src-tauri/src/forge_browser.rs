@@ -16,23 +16,32 @@ const FORGE_TIMEOUT: &str = "30";
 /// What one repo row answers: fetched once, until the list is loaded again. An answer with a failed request is not in it.
 static DETAILS_CACHE: LazyLock<Mutex<HashMap<String, Value>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn curl_program() -> &'static str {
-    if cfg!(windows) { "curl.exe" } else { "curl" }
-}
+/// More than any answer of the site.
+const MOST_BYTES: u64 = 32 << 20;
 
 fn curl_bytes(url: &str, extra: &[&str]) -> Result<Vec<u8>, String> {
-    let mut command = Command::new(curl_program());
+    let mut command = Command::new(hw_meta::windows_tool("curl"));
     {
         let cmd = no_window(&mut command);
-        cmd.args(["--silent", "--show-error", "--fail", "--location", "--proto", "=https", "--proto-redir", "=https"]);
-        cmd.args(["--retry", "2", "--connect-timeout", "15", "--max-time", FORGE_TIMEOUT]);
+        // No redirects: the answer is the API's own, from the host that was asked.
+        cmd.args(["--silent", "--show-error", "--fail", "--proto", "=https"]);
+        cmd.args(["--retry", "2", "--connect-timeout", "15", "--max-time", FORGE_TIMEOUT, "--max-filesize", &MOST_BYTES.to_string()]);
         cmd.args(extra);
         cmd.args(["--url", url]);
-        cmd.stdin(std::process::Stdio::null());
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     }
-    let output = command.output().map_err(|err| format!("Could not start curl: {err}"))?;
+    let mut child = command.spawn().map_err(|err| format!("Could not start curl: {err}"))?;
+    // An older curl checks the size only when the server tells it in advance, so it is counted here as well.
+    let mut body = Vec::new();
+    let read = child.stdout.take().map_or(Ok(0), |out| std::io::Read::read_to_end(&mut std::io::Read::take(out, MOST_BYTES + 1), &mut body));
+    if read.is_err() || body.len() as u64 > MOST_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("The answer could not be read, or it is far too large.".to_string());
+    }
+    let output = child.wait_with_output().map_err(|err| format!("curl stopped: {err}"))?;
     if output.status.success() {
-        return Ok(output.stdout);
+        return Ok(body);
     }
     let detail = String::from_utf8_lossy(&output.stderr).trim().to_string();
     Err(if detail.is_empty() { "git.gtahub.st did not answer".to_string() } else { detail })
@@ -145,6 +154,8 @@ fn safe_full_name(full_name: &str) -> Result<String, String> {
     let parts: Vec<&str> = trimmed.split('/').collect();
     let valid = parts.len() == 2 && parts.iter().all(|part| {
         !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('.')
             && part != &"."
             && part != &".."
             && part.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
@@ -179,7 +190,7 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
         if family_name == "unknown" { continue; }
         let clone_url = repo.get("clone_url").and_then(Value::as_str).unwrap_or("").trim();
         let html_url = repo.get("html_url").and_then(Value::as_str).unwrap_or("").trim();
-        if clone_url.is_empty() { continue; }
+        if !valid_source(clone_url.trim_end_matches('/'), "") { continue; }
         let owner = repo.get("owner").and_then(|value| value.get("login")).and_then(Value::as_str).unwrap_or("");
         let mut in_meridian = false;
         let mut installed = false;
@@ -207,6 +218,7 @@ fn browse_forge_builds_blocking() -> Result<Value, String> {
             "owner": owner,
             "description": description,
             "cloneUrl": clone_url,
+            "trusted": false,
             "htmlUrl": html_url,
             "family": family_name,
             "os": os,
@@ -322,6 +334,9 @@ mod tests {
         assert_eq!(safe_full_name("Mandy/Mandy").unwrap(), "Mandy/Mandy");
         assert!(safe_full_name("Mandy/Mandy?x=1").is_err());
         assert!(safe_full_name("../etc").is_err());
+        for name in ["-owner/repo", "owner/-repo", "owner/repo.", "owner/repo/extra"] {
+            assert!(safe_full_name(name).is_err());
+        }
     }
 
     #[test]
@@ -383,4 +398,31 @@ mod tests {
         assert_eq!(read(Err("curl: (22) The requested URL returned error: 503".to_string()), list("[]"), missing()), (String::new(), false));
         assert_eq!(read(list("<html>Sign in</html>"), list("[]"), missing()), (String::new(), false));
     }
+}
+
+/// Repository discovery is not an endorsement. Check both catalog entries and direct input.
+pub(crate) fn valid_source(url: &str, reference: &str) -> bool {
+    let Some((host, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/')) else { return false };
+    let ordinary = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    host.split('.').all(|part| !part.is_empty() && !part.starts_with('-') && !part.ends_with('-')
+        && part.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+        // "rad:" is how the addresses of Radicle name a repository.
+        && path.split('/').map(|part| part.strip_prefix("rad:").unwrap_or(part))
+            .all(|part| !part.is_empty() && part != "." && part != ".." && part.chars().all(ordinary))
+        && (reference.is_empty() || (!reference.starts_with('-') && !reference.contains("..")
+            && !reference.ends_with('.') && reference != "@"
+            && reference.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock")
+                && part.chars().all(|c| ordinary(c) || matches!(c, '+' | '@')))))
+}
+
+#[test]
+fn restricted_build_inputs() {
+    for url in ["-option", "file:///repo", "ssh://host/repo", "http://host/a", "https://user@host/a", "https://host/../x", "https://host/a:b", "https://host/rad:"] {
+        assert!(!valid_source(url, ""));
+    }
+    for tag in ["-flag", "bad..ref", "refs//x", "a.lock", "a b", ".hidden"] {
+        assert!(!valid_source("https://host/a", tag));
+    }
+    assert!(valid_source("https://git.gtahub.st/team/repo.git", "refs/tags/v1.2"));
+    assert!(valid_source("https://radicle.network/nodes/oak.radicle.garden/rad:z4Xabc", ""));
 }

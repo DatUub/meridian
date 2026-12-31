@@ -11,7 +11,9 @@
 use std::mem::size_of;
 
 use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY, VirtualQuery,
 };
 
 const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -158,7 +160,25 @@ pub fn scan_section(section: &[u8], section_rva: usize, want: &[u64]) -> Vec<(u6
     out
 }
 
+fn readable_protect(protect: u32) -> bool {
+    if (protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 {
+        return false;
+    }
+    matches!(
+        protect & 0xFF,
+        PAGE_READONLY
+            | PAGE_READWRITE
+            | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ
+            | PAGE_EXECUTE_READWRITE
+            | PAGE_EXECUTE_WRITECOPY
+    )
+}
+
 fn readable_range(base: usize, len: usize) -> bool {
+    if len == 0 {
+        return false;
+    }
     let end = match base.checked_add(len) {
         Some(e) => e,
         None => return false,
@@ -172,7 +192,7 @@ fn readable_range(base: usize, len: usize) -> bool {
         };
         if got == 0
             || mi.State != MEM_COMMIT
-            || (mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0
+            || !readable_protect(mi.Protect)
             || mi.RegionSize == 0
         {
             return false;
@@ -189,20 +209,42 @@ fn readable_range(base: usize, len: usize) -> bool {
 /// # Safety
 /// `base` is the checked PE image of the title.
 pub unsafe fn resolve_in_image(base: usize, want: &[u64]) -> Vec<Option<usize>> {
+    const MAX_PE_SECTIONS: usize = 96;
+    const MAX_E_LFANEW: usize = 0x1_0000;
     let mut counts = vec![0usize; want.len()];
     let mut rvas = vec![0usize; want.len()];
-    // SAFETY: `base` was verified by `check_image` to have a valid PE64 header.
+    if base == 0 || want.is_empty() || !readable_range(base, 0x40) {
+        return vec![None; want.len()];
+    }
+    // SAFETY: every header slice is verified readable before dereferencing.
     unsafe {
         let u16_at = |at: usize| (at as *const u16).read_unaligned();
         let u32_at = |at: usize| (at as *const u32).read_unaligned();
-        let pe = base + u32_at(base + 0x3c) as usize;
-        if u32_at(pe) != 0x4550 {
+        if u16_at(base) != 0x5A4D {
+            return vec![None; want.len()];
+        }
+        let e_lfanew = u32_at(base + 0x3c) as usize;
+        if e_lfanew < 0x40 || e_lfanew > MAX_E_LFANEW || (e_lfanew & 3) != 0 {
+            return vec![None; want.len()];
+        }
+        let Some(pe) = base.checked_add(e_lfanew) else {
+            return vec![None; want.len()];
+        };
+        if !readable_range(pe, 0x58) || u32_at(pe) != 0x4550 || u16_at(pe + 24) != 0x20b {
             return vec![None; want.len()];
         }
         let num_sections = u16_at(pe + 6) as usize;
         let opt_size = u16_at(pe + 20) as usize;
+        if num_sections == 0 || num_sections > MAX_PE_SECTIONS || opt_size < 0x70 || opt_size > 0x1000 {
+            return vec![None; want.len()];
+        }
         let image_size = u32_at(pe + 0x50) as usize;
-        let first_sec = pe + 24 + opt_size;
+        let Some(first_sec) = pe.checked_add(24).and_then(|p| p.checked_add(opt_size)) else {
+            return vec![None; want.len()];
+        };
+        if !readable_range(first_sec, num_sections * 40) {
+            return vec![None; want.len()];
+        }
         for i in 0..num_sections {
             let sec = first_sec + i * 40;
             let vsize = u32_at(sec + 8) as usize;
@@ -211,10 +253,12 @@ pub unsafe fn resolve_in_image(base: usize, want: &[u64]) -> Vec<Option<usize>> 
             if (chars & IMAGE_SCN_MEM_EXECUTE) == 0 || vsize == 0 {
                 continue;
             }
-            if vaddr.saturating_add(vsize) > image_size {
+            if vaddr.checked_add(vsize).is_none_or(|end| end > image_size) {
                 continue;
             }
-            let addr = base + vaddr;
+            let Some(addr) = base.checked_add(vaddr) else {
+                continue;
+            };
             if !readable_range(addr, vsize) {
                 continue;
             }
@@ -274,5 +318,20 @@ mod tests {
         sec[0x180..0x180 + s1.len()].copy_from_slice(&s1);
         let found = scan_section(&sec, 0x1000, &[h1]);
         assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn resolve_rejects_bad_pe_headers_and_execute_only_protection() {
+        use windows_sys::Win32::System::Memory::PAGE_EXECUTE;
+        assert!(!readable_protect(PAGE_EXECUTE));
+        assert!(!readable_protect(PAGE_NOACCESS));
+        assert!(!readable_protect(PAGE_READONLY | PAGE_GUARD));
+        assert!(readable_protect(PAGE_EXECUTE_READ));
+        // Bad DOS/PE header with out-of-bounds e_lfanew returns None without faulting.
+        let mut fake = vec![0u8; 128];
+        fake[0..2].copy_from_slice(b"MZ");
+        fake[0x3c..0x40].copy_from_slice(&0x00FF_FFFFu32.to_le_bytes());
+        let res = unsafe { resolve_in_image(fake.as_ptr() as usize, &[0x1234]) };
+        assert_eq!(res, vec![None]);
     }
 }

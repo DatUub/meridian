@@ -78,6 +78,7 @@ Pass `--config` rather than setting `RUSTFLAGS`, because `RUSTFLAGS` replaces th
 ## Good to know
 
 - Capturing needs the Windows group "Performance Log Users". The runner never asks for administrator rights.
+  If it has them anyway, the build it starts does not get them.
 - The runner uses no network and installs nothing. It does not end a build by force that is the game itself, unless the runner is killed before the title is loaded. If the build starts the game as a second process, no process of both stays behind: what does not close is ended by force.
 - `report.txt` says which process is the game.
 - `camera.log` holds every frame of the camera; `src\log.rs` describes its lines.

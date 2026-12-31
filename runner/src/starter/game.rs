@@ -7,7 +7,7 @@ use std::ffi::c_void;
 use std::mem::{size_of, transmute, zeroed};
 use std::ops::Deref;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, FreeLibrary, GetLastError,
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, FILETIME, GetLastError,
     HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W,
     Process32FirstW, Process32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, MEM_RELEASE,
     MEM_RESERVE, MEMORY_BASIC_INFORMATION, MapViewOfFile, PAGE_GUARD, PAGE_NOACCESS,
@@ -35,7 +35,8 @@ use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateRemoteThread, GetCurrentProcess, GetExitCodeProcess,
     GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenProcess, PROCESS_CREATE_THREAD,
     PROCESS_DUP_HANDLE, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_OPERATION,
-    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, WaitForSingleObject,
+    PROCESS_VM_READ, PROCESS_VM_WRITE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GW_OWNER, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -160,10 +161,41 @@ impl Deref for Game {
 }
 
 impl Game {
-    /// Starts the build in the folder `out`, with its output going there too.
+    /// Starts the build in the folder `out`, with its output going there too,
+    /// and never with administrator rights: it is a program from anybody.
     pub fn start(target: &Target, out: &Path) -> Result<Game, String> {
         let file =
             |name: &str| std::fs::File::create(out.join(name)).map_err(|e| format!("{name}: {e}"));
+        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
+        let (output, errors) = (file(STDOUT)?, file(STDERR)?);
+        let admin = super::rights::has_admin().map_err(failed)?;
+        let (process, pid) = if admin {
+            let (exe, args, env) = (&target.exe, &target.args, &target.env);
+            super::rights::start_reduced(exe, args, env, out, &output, &errors).map_err(failed)?
+        } else {
+            Self::start_plain(target, out, output, errors).map_err(failed)?
+        };
+        let started = Tree::of(&process, pid);
+        match started {
+            Ok(tree) => {
+                let members = vec![Member::new(process, pid)];
+                Ok(Game { tree, members, looked: 0, game: None })
+            }
+            Err(e) => {
+                // SAFETY: a valid handle of the process that was just started.
+                unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+                Err(failed(e))
+            }
+        }
+    }
+
+    /// Starts it suspended, with the same rights as the runner.
+    fn start_plain(
+        target: &Target,
+        out: &Path,
+        output: std::fs::File,
+        errors: std::fs::File,
+    ) -> Result<(OwnedHandle, u32), String> {
         let mut c = std::process::Command::new(&target.exe);
         c.args(&target.args).current_dir(out);
         for (name, value) in &target.env {
@@ -173,23 +205,13 @@ impl Game {
             };
         }
         c.stdin(std::process::Stdio::null());
-        c.stdout(file(STDOUT)?).stderr(file(STDERR)?);
+        c.stdout(output).stderr(errors);
         // Its own hidden console: a Ctrl+C for the runner is not one for it.
         // It runs only once it is in the job, so that no child is missed.
         c.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-        let failed = |e: String| format!("{} did not start: {e}", target.exe.display());
-        let mut child = c.spawn().map_err(|e| failed(e.to_string()))?;
-        let started = Tree::of(&child).and_then(|tree| {
-            let handle = child.as_handle().try_clone_to_owned().map_err(|e| e.to_string())?;
-            Ok((tree, Member::new(handle, child.id())))
-        });
-        match started {
-            Ok((tree, member)) => Ok(Game { tree, members: vec![member], looked: 0, game: None }),
-            Err(e) => {
-                let _ = child.kill();
-                Err(failed(e))
-            }
-        }
+        let child = c.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id();
+        Ok((OwnedHandle::from(child), pid))
     }
 
     /// The build has started other processes, and none of them all is known as
@@ -340,10 +362,16 @@ impl Member {
     }
 
     fn is_from_windows(&self) -> bool {
-        let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
+        let mut buf = [0u16; 260];
+        let len = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let sysdir = if len > 0 && len < buf.len() {
+            String::from_utf16_lossy(&buf[..len])
+        } else {
+            r"C:\Windows\System32".into()
+        };
         ["conhost.exe", "WerFault.exe"]
             .iter()
-            .any(|name| self.path.eq_ignore_ascii_case(&format!(r"{root}\System32\{name}")))
+            .any(|name| self.path.eq_ignore_ascii_case(&format!(r"{sysdir}\{name}")))
     }
 
     /// The file name of its program.
@@ -588,8 +616,57 @@ impl Game {
         Ok(modules.into_iter().find(|m| m.name.eq_ignore_ascii_case(DLL_NAME)))
     }
 
-    /// Loads the DLL and finds it in the module list.
+    /// Finds the loaded module matching the canonical full path of `expected`.
+    pub fn dll_at(&self, expected: &Path) -> Result<Option<Module>, String> {
+        let want = std::fs::canonicalize(expected)
+            .map_err(|e| format!("{} can't be resolved: {e}", expected.display()))?;
+        let want_lower = want.to_string_lossy().to_ascii_lowercase();
+        // SAFETY: the snapshot is closed; the entry has its size set.
+        unsafe {
+            let snapshot = (0..50)
+                .find_map(|_| {
+                    let s = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, self.pid);
+                    if s != INVALID_HANDLE_VALUE {
+                        return Some(s);
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                    None
+                })
+                .ok_or_else(|| last_error("the module list can't be read"))?;
+            let mut e: MODULEENTRY32W = zeroed();
+            e.dwSize = size_of::<MODULEENTRY32W>() as u32;
+            let mut more = Module32FirstW(snapshot, &mut e);
+            let mut matched = None;
+            while more != 0 {
+                let exe_path = text(&e.szExePath);
+                let canon = std::fs::canonicalize(&exe_path)
+                    .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                    .unwrap_or_else(|_| exe_path.to_ascii_lowercase());
+                if canon == want_lower {
+                    matched = Some(Module {
+                        name: text(&e.szModule),
+                        base: e.modBaseAddr as u64,
+                        size: u64::from(e.modBaseSize),
+                    });
+                    break;
+                }
+                more = Module32NextW(snapshot, &mut e);
+            }
+            CloseHandle(snapshot);
+            Ok(matched)
+        }
+    }
+
+    /// Loads the DLL and finds it in the module list by canonical path.
     pub fn load(&self, dll: &Path) -> Result<Module, String> {
+        // Open until the game has loaded it: nobody can put another file in its place after the check.
+        use std::os::windows::fs::OpenOptionsExt;
+        let _held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(dll)
+            .map_err(|e| format!("{} can't be opened: {e}", dll.display()))?;
+        verify_dll_hash(dll)?;
         let path: Vec<u8> = wide(dll.as_os_str()).iter().flat_map(|c| c.to_le_bytes()).collect();
         let what = "loading the DLL";
         let answer = self.call(
@@ -598,10 +675,17 @@ impl Game {
             &path,
             Duration::from_secs(30),
         )?;
-        match self.dll()? {
+        if answer == 0 {
+            return Err(
+                "LoadLibraryW returned 0 (failed to load runner_camera.dll). If security software \
+                 has reported something, tell the user and add no exception"
+                    .into(),
+            );
+        }
+        match self.dll_at(dll)? {
             Some(m) if answer == m.base as u32 => Ok(m),
             found => Err(format!(
-                "LoadLibraryW answered {answer:#x} and the module list shows {found:?}. If \
+                "LoadLibraryW answered {answer:#x} and the canonical module check shows {found:?}. If \
                  security software has reported something, tell the user and add no exception"
             )),
         }
@@ -682,23 +766,115 @@ pub fn exports(dll: &Path) -> Result<[u64; 2], String> {
     Ok([start, stop])
 }
 
-/// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`.
-pub fn exports_all(dll: &Path) -> Result<[u64; 4], String> {
-    // SAFETY: our own DLL.
-    unsafe {
-        let module = LoadLibraryW(wide(dll.as_os_str()).as_ptr());
-        if module.is_null() {
-            return Err(last_error(&format!("{} can't be loaded", dll.display())));
-        }
-        let mut offsets = [0; 4];
-        for (o, name) in offsets.iter_mut().zip([c"start", c"stop", c"begin_zone", c"end_zone"]) {
-            let f = GetProcAddress(module, name.as_ptr().cast())
-                .ok_or_else(|| last_error("the DLL has no such function"))?;
-            *o = (f as usize - module as usize) as u64;
-        }
-        FreeLibrary(module);
-        Ok(offsets)
+/// The SHA-256 of the DLL that was built with this program. The program sets it, not this library: the library is
+/// the DLL too, so a digest in it would change the DLL that it is the digest of.
+pub static BUILT_WITH: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// Verifies `runner_camera.dll` against the build-time embedded SHA-256 digest when present.
+pub fn verify_dll_hash(dll: &Path) -> Result<(), String> {
+    if let Some(expected) = BUILT_WITH.get() {
+        verify_dll_hash_against(dll, expected)?;
     }
+    Ok(())
+}
+
+/// Verifies `dll` bytes match the expected 64-character hex SHA-256 digest.
+pub fn verify_dll_hash_against(dll: &Path, expected_hex: &str) -> Result<(), String> {
+    use sha2::{Digest as _, Sha256};
+    let bytes = std::fs::read(dll).map_err(|e| format!("{} can't be read: {e}", dll.display()))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let actual: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
+        return Err(format!(
+            "{} SHA-256 mismatch (expected {}, got {})",
+            dll.display(),
+            expected_hex.trim(),
+            actual
+        ));
+    }
+    Ok(())
+}
+
+/// All four DLL exports: `start`, `stop`, `begin_zone`, `end_zone`, parsed directly from the
+/// PE32+ export table on disk without loading or executing the DLL in this process.
+pub fn exports_all(dll: &Path) -> Result<[u64; 4], String> {
+    let bytes = std::fs::read(dll).map_err(|e| format!("{} can't be read: {e}", dll.display()))?;
+    pe64_export_rvas(&bytes, &["start", "stop", "begin_zone", "end_zone"])
+        .map_err(|e| format!("{}: {e}", dll.display()))
+}
+
+fn pe64_export_rvas<const N: usize>(bytes: &[u8], wanted: &[&str; N]) -> Result<[u64; N], String> {
+    let u16_at = |off: usize| -> Result<u16, String> {
+        let s = bytes.get(off..off + 2).ok_or("truncated PE header")?;
+        Ok(u16::from_le_bytes([s[0], s[1]]))
+    };
+    let u32_at = |off: usize| -> Result<u32, String> {
+        let s = bytes.get(off..off + 4).ok_or("truncated PE header")?;
+        Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    if bytes.get(0..2) != Some(b"MZ") { return Err("not a PE file".into()); }
+    let pe = u32_at(0x3c)? as usize;
+    if bytes.get(pe..pe + 4) != Some(b"PE\0\0") { return Err("missing PE signature".into()); }
+    let nsec = u16_at(pe + 6)? as usize;
+    let opt_size = u16_at(pe + 20)? as usize;
+    let opt = pe + 24;
+    if u16_at(opt)? != 0x20b { return Err("not a 64-bit PE32+ DLL".into()); }
+    let export_rva = u32_at(opt + 112)?;
+    let export_size = u32_at(opt + 116)?;
+    if export_rva == 0 || export_size == 0 { return Err("DLL has no export table".into()); }
+
+    let sec_table = opt + opt_size;
+    let mut sections = Vec::with_capacity(nsec);
+    for i in 0..nsec {
+        let s = sec_table + i * 40;
+        let v_size = u32_at(s + 8)?;
+        let v_addr = u32_at(s + 12)?;
+        let raw_size = u32_at(s + 16)?;
+        let raw_ptr = u32_at(s + 20)?;
+        sections.push((v_addr, v_size.max(raw_size), raw_ptr, raw_size));
+    }
+    let rva_to_off = |rva: u32| -> Result<usize, String> {
+        for &(va, span, raw, raw_sz) in &sections {
+            if rva >= va && rva < va.saturating_add(span) {
+                let delta = rva - va;
+                if delta < raw_sz {
+                    return Ok(raw.saturating_add(delta) as usize);
+                }
+            }
+        }
+        Err(format!("RVA {rva:#x} outside PE sections"))
+    };
+
+    let exp = rva_to_off(export_rva)?;
+    let num_funcs = u32_at(exp + 20)? as usize;
+    let num_names = u32_at(exp + 24)? as usize;
+    let funcs_off = rva_to_off(u32_at(exp + 28)?)?;
+    let names_off = rva_to_off(u32_at(exp + 32)?)?;
+    let ords_off = rva_to_off(u32_at(exp + 36)?)?;
+
+    let mut found = [None; N];
+    for i in 0..num_names {
+        let name_rva = u32_at(names_off + i * 4)?;
+        let name_off = rva_to_off(name_rva)?;
+        let tail = bytes.get(name_off..).ok_or("truncated export name")?;
+        let end = tail.iter().position(|&b| b == 0).ok_or("unterminated export name")?;
+        let Ok(name) = std::str::from_utf8(&tail[..end]) else { continue };
+        if let Some(slot) = wanted.iter().position(|&w| w == name) {
+            let ord = u16_at(ords_off + i * 2)? as usize;
+            if ord >= num_funcs { return Err("export ordinal out of bounds".into()); }
+            let fn_rva = u32_at(funcs_off + ord * 4)?;
+            if fn_rva >= export_rva && fn_rva < export_rva.saturating_add(export_size) {
+                return Err(format!("forwarded export '{name}' is not supported"));
+            }
+            found[slot] = Some(u64::from(fn_rva));
+        }
+    }
+    let mut out = [0u64; N];
+    for (i, slot) in found.into_iter().enumerate() {
+        out[i] = slot.ok_or_else(|| format!("the DLL has no '{}' export", wanted[i]))?;
+    }
+    Ok(out)
 }
 
 fn largest_window(pid: u32) -> Option<HWND> {

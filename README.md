@@ -15,7 +15,7 @@
 
 **Uniform benchmarking & parity verification.**
 
-Macabre Bench Tool is a modified version of [Meridian](https://github.com/ERROR890/meridian) by **ERROR890**, changed by **ScikuVRC** since December 2026. It is under `GPL-3.0-only`, as Meridian is. The program files keep the names they have in Meridian, such as `Meridian.exe`, `meridian-cli.exe` and `meridian-runner.exe`, so that saved data and scripts go on working.
+Macabre Bench Tool is a modified version of [Meridian](https://github.com/ERROR890/meridian) by **ERROR890**, changed by **ScikuVRC** since December 2026. It is under `GPL-3.0-only`, as Meridian is. It is a project of its own: ERROR890 does not maintain it, and its updates, support and releases come from this repository. The command line programs and the flight program keep their earlier names, such as `meridian-cli.exe` and `meridian-runner.exe`, so that saved data and scripts go on working.
 
 Macabre Bench Tool measures game builds under one published set of rules and checks from each build's own log that it followed them. It is a neutral, reproducible and open standard for the scene: the same route, the same settings and the same checks for every build, with nothing hidden and no favourites. The code, the rules and the checks are in this repository under `GPL-3.0-only`.
 
@@ -35,12 +35,12 @@ Macabre Bench Tool runs on **Windows and Linux** and has two kits. They keep sep
 
 **Windows**
 1. Get `Macabre-Bench-Tool-<version>-win-x64.zip` from the [releases](https://github.com/ScikuVRC/Macabre-Bench-Tool/releases). You can also [build it from source](#build-from-source) and [pack it](#versioning-and-releases). The [releases of Meridian](https://github.com/ERROR890/meridian/releases) are the original app, without the changes made here.
-2. Extract the archive and start `Meridian.exe`. Both kits need the right to record frame times: right-click `Meridian.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
-3. Add or select a build in **Benchmarks**, then click **Run Selected**.
+2. Extract the archive and start `Macabre-Bench-Tool.exe`. Both kits need the right to record frame times: right-click `Macabre-Bench-Tool.exe` and choose **Run as administrator**, or click **Allow without admin** in **Settings** once, which adds your account to **Performance Log Users**, and sign in to Windows again.
+3. In **Benchmarks**, choose the build, the test and the console, then click **Start the test**. To run several builds, use **Run Queue** below.
 4. Inspect completed results and gate/parity warnings in **Results**: **Gates** there shows every gate of the build and run you choose.
 
 **Linux**
-1. Get `Meridian-<version>-linux-x86_64.AppImage`, which the workflow `linux-appimage` of this repository builds. Make it executable (`chmod +x`), and launch it.
+1. Get `Macabre-Bench-Tool-<version>-linux-x86_64.AppImage`, which the workflow `linux-appimage` of this repository builds. Make it executable (`chmod +x`), and launch it.
 2. Ensure **MangoHud** and **Proton** (or a native Linux build with `run.sh` / ELF binary) are installed. See [assets/activity-kit/docs/LINUX.md](assets/activity-kit/docs/LINUX.md) for setup details.
 
 ## Architecture
@@ -59,7 +59,7 @@ flowchart TB
   CHECK --> UI
 ```
 
-`meridian-runner` is the app's own flight program. Its source is in [`runner`](runner), and the release has it in the folder `runner` beside `Meridian.exe`, with its camera DLL, PresentMon, the tracks and the routes. [runner/CONTRACT.md](runner/CONTRACT.md) describes everything that goes in and comes out.
+`meridian-runner` is the app's own flight program. Its source is in [`runner`](runner), and the release has it in the folder `runner` beside `Macabre-Bench-Tool.exe`, with its camera DLL, PresentMon, the tracks and the routes. [runner/CONTRACT.md](runner/CONTRACT.md) describes everything that goes in and comes out.
 
 The runner starts the build (if its program starts the game as a second process, it works with that process), loads `runner_camera.dll`, waits until the world is loaded and the frames are steady, and flies the camera along the route. PresentMon captures the same process into `frames.csv` (`MsBetweenPresents` and `MsGPUBusy`), and the runner writes `result.json`. `freecam_run.rs` saves `freecam.json` and `gate_receipt.json`.
 
@@ -69,7 +69,7 @@ Flights up to v0.3 were flown by another program, a port of VIrage. Meridian v0.
 
 The v3 gate rubric (G0-G6, updated 2026-12-28) and its scoring rules are in [docs/INTEGRITY.md](docs/INTEGRITY.md).
 
-`meridian-audit.exe` lies beside `Meridian.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
+`meridian-audit.exe` lies beside `Macabre-Bench-Tool.exe` (from v0.3.0-rc2 on) and verifies a run's receipts offline. It prints structured JSON on stdout and a readable gate summary on stderr. Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.
 
 ```powershell
 # meridian-runner receipt set
@@ -85,10 +85,10 @@ meridian-audit --receipt <gate_receipt.json> --fair <fair.json>
 On Linux, build the verifier alone with `cargo build --release --locked --manifest-path audit/Cargo.toml`.
 Desktop support is experimental. Use [Activity Kit through Proton](assets/activity-kit/docs/LINUX.md) on Linux. Freecam requires Windows.
 
-**Linux AppImage (from v0.4.0-rc2, not tested on a real Linux PC yet):** `Meridian-<version>-linux-x86_64.AppImage` is the desktop app for glibc 2.35 or newer (Ubuntu 22.04, Fedora 36). Make it executable and start it. It keeps its data and the Activity Kit in `~/.local/share/benchmark-studio`. Setup, Freecam and in-app updates are Windows only: copy the builds from a Windows PC and download new versions by hand. The workflow `linux-appimage` builds it.
+**Linux AppImage (from v0.4.0-rc2, not tested on a real Linux PC yet):** `Macabre-Bench-Tool-<version>-linux-x86_64.AppImage` is the desktop app for glibc 2.35 or newer (Ubuntu 22.04, Fedora 36). Make it executable and start it. It keeps its data and the Activity Kit in `~/.local/share/benchmark-studio`. Setup and Freecam are Windows only: copy the builds from a Windows PC and download new versions by hand. The workflow `linux-appimage` builds it.
 
-On Benchmarks, **Queue console** applies to selected and queued runs in the current project. Pick Series S or Series X
-to override the defaults. Reset to defaults for Freecam Series S and the Activity Kit's configured profiles.
+On Benchmarks, **Console** applies to the test and to all queued runs in the current project. Pick Series S or Series X
+to override the defaults: Series S for Freecam, and the Activity Kit's configured profiles (**As the kit says**).
 The separate Freecam page and CLI keep their own selections. The startup checklist checks local tools and files.
 A successful first pass is still needed to verify frame capture.
 
@@ -165,14 +165,14 @@ Without these rights the flight still starts, with the heap that is active. The 
 
 A route is a file that says where the camera flies, how fast, at what time of day and in what weather.
 
-- **Tracks** have several zones, flown one after another in the same start of the game. `meridian-city` is the default. Its six zones are `waterfront-towers`, `beach-boulevard`, `stadium-blocks`, `canal-district`, `high-rise-street` and the fast `river-motorway`. The camera flies about 5 m above city streets, with noon, night, changes between them during the flight, and rain in two zones. A result has the numbers of every zone and of the whole track. `meridian-heavy` is the heavy track, **not flown in the game yet**: `sky-run` flies like a plane over the whole city at 81 m/s, `blast-plaza` turns around a plaza with full traffic while 76 explosions go off, and `river-motorway` ends it. `meridian-kit` is the benchmark kit, 7 zones in 6 minutes: a flight over Downtown, a flight through a whole day and its weathers, a night club, the motorway with crashes and shootouts, a plaza that an aeroplane comes down on, a walk and flight along the beach, and a gang war at night in a thunderstorm. It puts people and vehicles into the game, the same ones in every flight.
-- **Routes** are single flights. `station-pan` comes with Macabre Bench Tool, and you can record your own on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination.
+- **Tracks** have several zones, flown one after another in the same start of the game. A result has the numbers of every zone and of the whole track. `meridian-heavy` is the heavy track, **not flown in the game yet**: `sky-run` flies like a plane over the whole city at 81 m/s, `blast-plaza` turns around a plaza with full traffic while 76 explosions go off, and `river-motorway` ends it. `meridian-kit`, which the app shows as Macabre Kit, is the default and the benchmark kit, 7 zones in 6 minutes: a flight over Downtown, a flight through a whole day and its weathers, a night club, the motorway with crashes and shootouts, a plaza that an aeroplane comes down on, a walk and flight along the beach, and a gang war at night in a thunderstorm. It puts people and vehicles into the game, the same ones in every flight.
+- **Routes** are single flights. `sky-run`, `blast-plaza`, `river-motorway` and the seven scenes of the kit come with Macabre Bench Tool, and you can record your own on the **Freecam** page. Recorded routes are saved in `freecam\routes` in your build destination.
 
 The choice also counts for flights from the queue. Every result records the SHA-256 of its track or route, and results of different ones are never compared with each other.
 
 ## Command line
 
-`meridian-cli.exe` lies beside `Meridian.exe` and uses the same builds, settings and results. It prints one line of JSON on stdout. Log lines go to stderr: read them or send them to a file, because a full pipe stops the run.
+`meridian-cli.exe` lies beside `Macabre-Bench-Tool.exe` and uses the same builds, settings and results. It prints one line of JSON on stdout. Log lines go to stderr: read them or send them to a file, because a full pipe stops the run.
 
 ```powershell
 meridian-cli flight run --build <slug or name> --console series-s [--track <track or route>] [--repeat <1 to 10>] [--wait-idle] --json
@@ -336,8 +336,8 @@ Reading states and reports works right away. An assistant can start flights and 
 
 ## Coming from Dora Bench
 
-- **Your data stays.** When `%LOCALAPPDATA%\Benchmark Studio` exists, the app goes on using it, with your settings, builds, kits and results. Nothing is moved or copied. New users get `%LOCALAPPDATA%\Meridian`. Freecam results stay in `freecam` in your build destination.
-- **Install the new version by hand.** The in-app update of Dora Bench v0.2.0-rc3 and v0.2.0-rc3a, and of Meridian v0.3.0-beta, closes the app without installing anything. Unzip the new version into a new folder. The old copy is not damaged.
+- **Your data stays.** When `%LOCALAPPDATA%\Benchmark Studio` exists, the app goes on using it, with your settings, builds, kits and results. Nothing is moved or copied. The same goes for `%LOCALAPPDATA%\Meridian`. New users get `%LOCALAPPDATA%\Macabre Bench Tool`. An original Meridian on the same PC can use the same old folder: the two programs then share their settings. Freecam results stay in `freecam` in your build destination.
+- **Install the new version by hand.** The in-app update of Meridian and Dora Bench installs Meridian, not this program. Unzip the new version into a new folder.
 - **Results stay comparable.** The rules, the route and the result files are the same. The name of the app is in none of the comparisons.
 
 ## Build from Source
@@ -352,8 +352,7 @@ cargo test --locked
 node --check ui/app.js
 node --check ui/frames.js
 cargo test --locked --manifest-path runner/Cargo.toml
-cargo build --release --locked -p meridian
-cargo build --release --locked --manifest-path runner/Cargo.toml
+cargo build --release --locked -p meridian-egui -p meridian --bins
 ```
 
 For a development launch without the Tauri CLI, run `cargo run -p meridian`. The frontend is plain static HTML/CSS/JS in `ui/`, embedded through `frontendDist` in `src-tauri/tauri.conf.json`; there is no npm build step. To fly from such a build, put the folder `runner` with `meridian-runner.exe`, `runner_camera.dll`, `tools`, `tracks` and `routes` beside the program. [docs/architecture.md](docs/architecture.md) shows how the parts fit together.
@@ -364,27 +363,13 @@ Pre-release test builds keep the upcoming stable release number and advance only
 
 Build the native Windows UI and companion tools with `cargo build --release --locked -p meridian-egui -p meridian --bins`.
 
-`python tools/package.py release target/release/meridian-egui.exe out` makes two zips with the same program. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
+`python tools/package.py release target/release/meridian-egui.exe out` makes the download. It stops when `assets/activity-kit` has changes that are not committed, so that no paths of your PC get into a release:
 
-- `Meridian-<version>-win-x64.zip` is the download. The releases of Macabre Bench Tool have it under the name `Macabre-Bench-Tool-<version>-win-x64.zip`.
-- `Meridian-<version>-update-win-x64.zip` is what the in-app updater installs. It keeps the `Dora Bench/Dora-Bench.exe` layout, because the updater of v0.2.0-rc3a refuses any other.
+- `Macabre-Bench-Tool-<version>-win-x64.zip` has the folder `Macabre Bench Tool` with `Macabre-Bench-Tool.exe`.
 
-## In-app updates
+## Updates
 
-**Settings > App Updates** has a manual **Check for updates** button and an opt-in **Receive beta updates** toggle. The updates are the releases of Meridian by ERROR890: installing one replaces Macabre Bench Tool with the original app. Macabre Bench Tool makes no update request on startup or in the background. Pressing the button downloads `meridian-latest.json` (or `meridian-beta.json` when **Receive beta updates** is on) from the `updater` branch of the Meridian repository, checks the signed update archive, and offers **Install update and restart**. Installing waits until no run or build is active, replaces the files in the app's folder, and restarts the app.
-
-The signing key is the one of Dora Bench (ID `941DA758C5244BE8`), so installed copies accept Meridian. The private key stays out of the repository and outside release zips. After building a release:
-
-```powershell
-npx --yes @tauri-apps/cli@2 signer sign --private-key-path <private-key-path> --app-version <version> Meridian-<version>-update-win-x64.zip
-python tools/package.py manifest Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
-# For opt-in beta channel releases:
-python tools/package.py manifest --beta Meridian-<version>-update-win-x64.zip Meridian-<version>-update-win-x64.zip.sig out
-```
-
-Attach both zips and the `.sig` to the tagged GitHub release, then put `meridian-latest.json` (or `meridian-beta.json` for beta builds) on the `updater` branch.
-
-Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-beta read it, and their updater closes the app without installing anything. The file stays on v0.2.0-rc3, the first version with an updater, so none of them is offered an update.
+Macabre Bench Tool does not look for updates and does not install them. Download the latest ZIP from [the releases of this repository](https://github.com/ScikuVRC/Macabre-Bench-Tool/releases) and replace the folder by hand.
 
 ## Troubleshooting & Notes
 
@@ -393,13 +378,13 @@ Do not change `latest.json` on that branch. v0.2.0-rc3, v0.2.0-rc3a and v0.3.0-b
 - **Console windows:** background telemetry helpers, preload scripts, and launcher wrappers are launched hidden; keep live logs visible in the app's **Live Console**.
 - **Failed runs:** **Results** lists runs that failed or were stopped, with the reason. The kit keeps their files in its `results/` folder. Check **Results**, **Gates** and the logs in `%TEMP%\DoraBench` (the folder keeps its earlier name, because the kit writes there too) for details.
 - **Privacy:** result ZIPs scrub Windows user-profile paths, account names, and machine names from packed logs and JSON before archiving.
-- **Report a problem:** **Report Issue** opens a pre-filled GitHub issue for the Meridian repository in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. The app sends nothing itself: read the text, then submit it on GitHub. Setup questions can also go to Meridian's maintainers on Discord. Vulnerabilities follow [SECURITY.md](SECURITY.md) and stay private.
+- **Report a problem:** **Report Issue** opens a pre-filled GitHub issue for this repository in your browser and copies the full log. User names, computer names, e-mail addresses and secrets are taken out. The app sends nothing itself: read the text, then submit it on GitHub. Vulnerabilities follow [SECURITY.md](SECURITY.md) and stay private.
 - **Kit scripts:** `assets/activity-kit` is the source of the Activity Kit. After a change in it, run `python tools/package.py kit` to rebuild `assets/activity-kit.zip`.
 - **Older kits:** the Activity Kit replaces the Save-Game Kit (`kit4`) and the Alternate Kit (`kit3`). Their folders stay on your PC, and the app still shows the results and zips in them. Don't compare results from different rules versions.
 
 ## License
 
-Copyright (C) 2026 ERROR890
+Copyright (C) 2026 ERROR890 and contributors. Upstream components retain their respective copyrights and license notices; see [CREDITS.md](CREDITS.md) and [runner/CREDITS.md](runner/CREDITS.md).
 
 Parts adapted from [Activity Workbench](https://github.com/DatUub/activity-workbench): Copyright (C) 2026 DatUub
 
@@ -409,8 +394,8 @@ Macabre Bench Tool is free software, as Meridian is: you can redistribute it and
 
 **ScikuVRC** created the original LUNA Benchmark Studio. Meridian, called Dora Bench until v0.2.0-rc3a, grew out of that app. Parts of the checks before a run, of the log audit, of the freecam settings and of the list of build families are adapted from [DatUub/activity-workbench](https://github.com/DatUub/activity-workbench) (GPL-3.0-or-later). [CREDITS.md](CREDITS.md) says which.
 
-The flight program `meridian-runner` was written for Meridian. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHookVI](https://github.com/nanoeray/ScriptHookVI) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The camera paths of `meridian-city` are by ERROR890 and BZRK.
+The flight program `meridian-runner` was written for Meridian. Its script hook, its camera and its addresses in the game build on QFV and VIctory (GPL-3.0-or-later), steenax and sandbar (GPL-3.0), and on the names of the game's script functions in the NativeDB of [ScriptHookVI](https://github.com/nanoeray/ScriptHookVI) (CC BY 4.0). [runner/CREDITS.md](runner/CREDITS.md) names everyone, and [runner/SOURCES.md](runner/SOURCES.md) says what comes from where. The street lines in `tools/streets` and the route `river-motorway` are by ERROR890 and BZRK; the scenes of `meridian-kit` follow them.
 
 Meridian v0.2 and v0.3 used a port of VIrage by The VIrage Team (GPL-3.0-or-later). Meridian v0.4.0 introduced our native flight runner. See [Legacy flights](docs/legacy-flights.md) for retired releases, historical source and guidance on comparing results.
 
-Bundled third-party files keep their own licenses: the Activity Kit files under `assets/activity-kit` that come from the actiVIty program's kit, including its save files, and Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation).
+Bundled third-party files keep their own licenses: Intel PresentMon (`assets/activity-kit/tools/PresentMon.exe`, MIT license, copyright Intel Corporation), the embedded UI fonts Inter (`crates/meridian-egui/fonts/OFL-Inter.txt`, SIL OFL 1.1) and JetBrains Mono (`crates/meridian-egui/fonts/OFL-JetBrainsMono.txt`, SIL OFL 1.1), and the Activity Kit files under `assets/activity-kit` derived from the actiVIty program's kit (including its save files).

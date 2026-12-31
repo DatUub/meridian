@@ -261,12 +261,18 @@ pub fn flight_frames(dir: &str) -> Value {
 pub fn save_settings(changes: Value) -> Result<(), String> {
     let _change = changing_state();
     let mut st = read_state();
-    apply_native_settings(&mut st, changes)?;
+    apply_native_settings(&mut st, changes, &app_data_dir().join("backgrounds"))?;
     write_state(&st)
 }
 
-fn apply_native_settings(st: &mut Value, mut changes: Value) -> Result<(), String> {
+fn apply_native_settings(st: &mut Value, mut changes: Value, backgrounds: &Path) -> Result<(), String> {
     let fields = changes.as_object_mut().ok_or("Invalid settings")?;
+    if let Some(value) = fields.remove("background_image") {
+        let path = value.as_str().ok_or("Expected a path")?;
+        let kept = if path.trim().is_empty() { String::new() } else { keep_background(path, backgrounds)?.to_string_lossy().into_owned() };
+        let index = active_index(st);
+        st["projects"][index]["background_image"] = json!(kept);
+    }
     for key in ["telemetry_enabled", "mcp_flights"] {
         if let Some(value) = fields.remove(key) {
             st[key] = json!(value.as_bool().ok_or("Expected an on/off setting")?);
@@ -293,7 +299,7 @@ mod tests {
             "theme": "nova-blue", "background_dim": 0.65,
             "background_blur": 8.0, "telemetry_enabled": true
         });
-        apply_native_settings(&mut state, patch.clone()).unwrap();
+        apply_native_settings(&mut state, patch.clone(), &dir.0).unwrap();
         write_state_to(&path, &state).unwrap();
         let mut saved = read_state_from(&path);
         let project = active_project(&saved);
@@ -315,8 +321,27 @@ mod tests {
             saved["theme"],
             resolve_theme_id("nova-blue", &load_themes())
         );
-        apply_native_settings(&mut saved, json!({"telemetry_enabled":false})).unwrap();
+        apply_native_settings(&mut saved, json!({"telemetry_enabled":false}), &dir.0).unwrap();
         assert!(!telemetry_enabled(&saved));
+    }
+
+    #[test]
+    fn a_background_chosen_in_the_window_is_kept() {
+        let dir = build_repairs::ScratchFolder::new("native-background").unwrap();
+        let (chosen, kept) = (dir.0.join("mine.PNG"), dir.0.join("backgrounds"));
+        fs::write(&chosen, "picture").unwrap();
+        let mut state = read_state_from(&dir.0.join("state.json"));
+        apply_native_settings(&mut state, json!({"background_image": chosen}), &kept).unwrap();
+        let saved = PathBuf::from(state["projects"][0]["background_image"].as_str().unwrap());
+        assert_eq!((saved.parent(), fs::read_to_string(&saved).unwrap()), (Some(kept.as_path()), "picture".to_string()));
+        // The kept one again, then one that cannot be used, then none.
+        apply_native_settings(&mut state, json!({"background_image": saved}), &kept).unwrap();
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "picture");
+        fs::write(dir.0.join("no.txt"), "x").unwrap();
+        assert!(apply_native_settings(&mut state, json!({"background_image": dir.0.join("no.txt")}), &kept).is_err());
+        assert_eq!(state["projects"][0]["background_image"], json!(saved));
+        apply_native_settings(&mut state, json!({"background_image": ""}), &kept).unwrap();
+        assert_eq!(state["projects"][0]["background_image"], "");
     }
 }
 

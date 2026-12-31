@@ -156,10 +156,12 @@ pub fn run(job: &Job, report: &mut Report) -> i32 {
     // The DLL's functions and the path of its log need nothing from the game.
     // An older DLL without all four functions, or a path that is too long,
     // used to fail the flight only after the game had loaded for minutes.
-    let started = game::exports_all(job.dll).and_then(|exports| {
-        params(&job.task, 0, 0, &job.times, &job.out.join(CAMERA_LOG))?;
-        Ok((exports, Game::start(job.target, job.out)?))
-    });
+    let started = game::verify_dll_hash(job.dll)
+        .and_then(|()| game::exports_all(job.dll))
+        .and_then(|exports| {
+            params(&job.task, 0, 0, &job.times, &job.out.join(CAMERA_LOG))?;
+            Ok((exports, Game::start(job.target, job.out)?))
+        });
     let (exports, game) = match started {
         Ok(started) => started,
         Err(e) => {

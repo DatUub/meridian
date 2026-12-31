@@ -3,6 +3,7 @@
 //! work out the statistics.
 
 use std::io::Read;
+#[cfg(test)]
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::thread::JoinHandle;
@@ -476,8 +477,16 @@ pub fn windows_error_report(pid: u32, since: Duration) -> Result<String, String>
          TimeCreated[timediff(@SystemTime) <= {ms}]]] and \
          *[EventData[Data[@Name='ProcessId']='{pid:#x}']]"
     );
-    let root = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into());
-    let mut tool = Command::new(Path::new(&root).join(r"System32\wevtutil.exe"));
+    let sysdir = {
+        let mut buf = [0u16; 260];
+        let len = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len > 0 && len < buf.len() {
+            std::path::PathBuf::from(String::from_utf16_lossy(&buf[..len]))
+        } else {
+            std::path::PathBuf::from(r"C:\Windows\System32")
+        }
+    };
+    let mut tool = Command::new(sysdir.join("wevtutil.exe"));
     tool.args(["qe", "Application", "/f:xml", "/c:3", &format!("/q:{query}")]);
     let out = output_within(&mut tool, EVENT_LOG_WAIT)?;
     if !out.status.success() {

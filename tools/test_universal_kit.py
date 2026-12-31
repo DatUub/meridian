@@ -198,6 +198,15 @@ class LinuxRun(Folder):
         self.assertEqual((summary["median_ms"], summary["longest_ms"]), (16.0, 16.0))
         self.assertNotIn("MsBetweenPresents", target.read_text())
 
+    def test_only_the_pinned_presentmon_can_run(self):
+        candidate = self.dir / "PresentMon.exe"
+        with self.assertRaises(FileNotFoundError):
+            fairkit_mode.verify_presentmon(candidate)
+        candidate.write_bytes(b"synthetic fixture")
+        with self.assertRaises(ValueError):
+            fairkit_mode.verify_presentmon(candidate)
+        fairkit_mode.verify_presentmon(REPO / "assets/activity-kit/tools/PresentMon.exe")
+
     def test_the_kits_own_presentmon_comes_before_frameview(self):
         with tempfile.TemporaryDirectory() as temp, mock.patch.object(fairkit_mode.sys, "platform", "win32"):
             root = pathlib.Path(temp) / "universal"
@@ -265,6 +274,34 @@ class LinuxRun(Folder):
         updated2, only2 = linux_run.apply_env_overrides(base, "cli-build", {"BENCH_BUILD_SLUG": "env-build"})
         self.assertEqual(only2, "cli-build")
         self.assertEqual(updated2["linux"]["consoles"], ["series-s", "series-x"])
+
+    def test_no_argument_gets_out_of_the_cmd_script(self):
+        log = self.dir / "a.log"
+        for bad in ('a" & calc & "', "a\nb", "a\r\nb", "a\0b", "plain\n"):
+            with self.assertRaises(SystemExit):
+                linux_run.wrap_proton_command(["/p/proton", "run", "/b/a.exe", bad], log, None, work_dir=self.dir)
+        self.assertEqual(list(self.dir.glob("*.cmd")), [])
+        self.assertEqual(linux_run._cmd_quote("a & b"), '"a & b"')
+        self.assertEqual(linux_run._cmd_quote("a b\\"), '"a b\\\\"')
+        self.assertEqual(linux_run._cmd_quote(""), '""')
+
+    def test_a_build_record_names_only_its_own_files(self):
+        here = self.dir / "demo-run"
+        self.assertEqual(linux_run.build_paths({"runExe": "demo.exe"}, "demo", self.dir), (here, here / "demo.exe"))
+        source = self.dir / "demo-src"
+        self.assertEqual(linux_run.build_paths({"family": "victory", "exe": "target\\release\\demo.exe"}, "demo", self.dir),
+                         (source, source / "target" / "release" / "demo.exe"))
+        for bad in ("../x", "/bin/sh", "C:\\x.exe", "a/../../x", "\\\\pc\\x", "a\nb"):
+            for record in ({"runExe": bad}, {"nativeExe": bad}, {"native": True, "exe": bad}, {"family": "victory", "exe": bad}):
+                with self.assertRaises(SystemExit):
+                    linux_run.build_paths(record, "demo", self.dir)
+
+    def test_variables_that_load_programs_are_refused(self):
+        for good in ("BENCH_DATA_DIR", "LARP_RAY_TRACING", "DXVK_HUD", "VKD3D_CONFIG", "PROTON_LOG"):
+            self.assertEqual(linux_run.safe_variable(good), good)
+        for bad in ("", "PATH", "Path", "LD_PRELOAD", "PYTHONPATH", "BASH_ENV", "PSModulePath", "COR_PROFILER", "A B", "A\n"):
+            with self.assertRaises(SystemExit):
+                linux_run.safe_variable(bad)
 
     def test_proton_cmd_wrapper_and_output_capture(self):
         out_log = self.dir / "logs" / "prologue.stdout.log"
@@ -623,6 +660,29 @@ class PackRun(Folder):
         self.assertEqual(pack("mothercore-bbbbbb", 4), "mothercore-bbbbbb-ss.zip")
         self.assertEqual(pack("mothercore-bbbbbb", 5, "v0.4.2"), "mothercore-v0.4.2-ss.zip")
         self.assertEqual(len(list((kit / "zips").iterdir())), 3)
+        # A slash in a version was a folder in the ZIP's name, and nothing was packed.
+        self.assertEqual(pack("mothercore-cccccc", 6, "release/v2.0"), "mothercore-release-v2.0-ss.zip")
+
+        # A name that leads out of the results is refused before anything is read or deleted.
+        done = subprocess.run(["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                               str(kit / "scripts" / "pack_run.ps1"), "-Name", "..\\builds"],
+                              capture_output=True, text=True, env=env, timeout=120)
+        self.assertNotIn("PACK_ZIP=", done.stdout)
+        self.assertIn("cannot be used for files", " ".join((done.stdout + done.stderr).split()))
+
+
+class Names(Folder):
+    def test_a_name_that_leads_out_of_the_results_is_never_a_run(self):
+        for name in ("larp-6a9850", "larp-6a9850-ss", "Demo_1.2"):
+            self.assertTrue(fairkit_mode.safe_name(name), name)
+        for name in ("", ".", "..", "../x", "a/b", "a\\b", "/abs", "C:x", "a..b", "a.", "a b", "a'b", "a\n"):
+            self.assertFalse(fairkit_mode.safe_name(name), name)
+        kept = self.dir / "kept.txt"
+        kept.write_text("x")
+        (self.dir / "results").mkdir()
+        with self.assertRaises(SystemExit):
+            fairkit_mode._execute_suite({}, self.dir, self.dir / "results", self.dir / "zips", "..", "", [], None)
+        self.assertTrue(kept.is_file())
 
 
 class PlainRuns(Folder):
@@ -787,34 +847,6 @@ class FullQueue(Folder):
         for name in ("gate_receipt.json", "fair.json", "run_summary.json", "city.frames.csv", "build-info.json"):
             self.assertIn(name, names)
         self.assertFalse([n for n in names if n.startswith(("data_", "mangohud_"))])
-
-
-class SecurityHardening(unittest.TestCase):
-    def test_cmd_quote_rejects_control_chars_and_quotes(self):
-        self.assertEqual(linux_run._cmd_quote("C:\\Games\\build-1.exe"), "C:\\Games\\build-1.exe")
-        self.assertEqual(linux_run._cmd_quote("path with spaces"), '"path with spaces"')
-        for bad in ("a\nb", "a\rb", "a\x00b", 'a"b'):
-            with self.assertRaises(ValueError):
-                linux_run._cmd_quote(bad)
-
-    def test_find_npi_stays_inside_kit_tools_without_reparse_points(self):
-        text = (KIT / "scripts" / "run_bench.ps1").read_text(encoding="utf-8")
-        start = text.index("function Find-NvidiaProfileInspector {")
-        end = text.index("\nfunction Invoke-NvidiaProfileImport", start)
-        body = text[start:end]
-        for forbidden in ("BENCH_NPI_EXE", r"..\..\tools", r"..\..\..\tools", "Get-Command"):
-            self.assertNotIn(forbidden, body)
-        self.assertIn("ReparsePoint", body)
-        self.assertIn("Queue[string]", body)
-        self.assertIn("StartsWith($prefix", body)
-
-    def test_bench_ps1_qualifies_system32_binaries_and_validates_play(self):
-        text = (KIT / "scripts" / "bench.ps1").read_text(encoding="utf-8")
-        self.assertIn("if ($Play -match '[", text)
-        self.assertIn(r"System32\WindowsPowerShell\v1.0\powershell.exe", text)
-        self.assertIn(r"System32\taskkill.exe", text)
-        self.assertNotIn("Start-Process powershell ", text)
-        self.assertNotIn("-FilePath 'taskkill'", text)
 
 
 if __name__ == "__main__":

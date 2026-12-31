@@ -25,6 +25,14 @@ enum Job {
 
 /// The runner in the `runner` folder beside Meridian, or in the folder of the setting `freecam_runner`.
 pub(crate) fn find_tool(project: &Value, program: Option<&Path>) -> Result<Tool, String> {
+    let tool = locate(project, program)?;
+    #[cfg(windows)]
+    if crate::session_user::is_admin() { hold_for_admin(&tool.exe)?; }
+    Ok(tool)
+}
+
+/// `find_tool` without keeping the files as they are.
+pub(crate) fn locate(project: &Value, program: Option<&Path>) -> Result<Tool, String> {
     let folder = match project["freecam_runner"].as_str().unwrap_or("").trim() {
         "" => program.and_then(Path::parent).map(|dir| dir.join("runner")).unwrap_or_default(),
         own => PathBuf::from(own),
@@ -42,6 +50,23 @@ pub(crate) fn find_tool(project: &Value, program: Option<&Path>) -> Result<Tool,
         if !needed.is_file() { return Err(format!("The app's own flight program is not complete: {} is missing.", display_path(needed))); }
     }
     Ok(Tool { exe, version: None, verified: false })
+}
+
+/// Keeps the flight program and its DLL as they are until Meridian ends. With administrator rights Meridian gives them
+/// to the flight program too, and a build of an earlier flight, which has none, could have changed it since.
+#[cfg(windows)]
+pub(crate) fn hold_for_admin(exe: &Path) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    static HELD: Mutex<std::collections::BTreeMap<PathBuf, fs::File>> = Mutex::new(std::collections::BTreeMap::new());
+    let mut held = HELD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for file in [exe.to_owned(), exe.with_file_name("runner_camera.dll")] {
+        if held.contains_key(&file) { continue; }
+        let open = fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&file)
+            .map_err(|err| format!("{} cannot be kept from changes: {}", display_path(&file), err))?;
+        held.insert(file, open);
+    }
+    Ok(())
 }
 
 impl Runner {
@@ -177,7 +202,7 @@ impl FlightBackend for Runner {
         #[cfg(target_os = "linux")]
         if !self.native() {
             use std::os::unix::fs::PermissionsExt;
-            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam.")?;
+            let proton = crate::linux_setup::proton_path().ok_or("Install Proton through Steam before starting Freecam. If linux.proton is set in the kit's config.linux.json, it has to be a Proton in a steamapps/common or compatibilitytools.d folder.")?;
             for path in [&proton, &self.tool.exe] {
                 if !path.is_file() { return Err(format!("Missing Freecam executable {}", path.display())); }
             }

@@ -27,7 +27,7 @@ Prints structured JSON on stdout and a readable gate summary on stderr.
 Exit codes: 0 PASS, 1 FAIL or REJECT, 2 HOLD, 3 N/A-CARD, 4 wrong arguments.";
 
 /// The gates every Activity Kit writes into `gate_receipt.json`. `Parity` came later.
-const KIT_GATES: [&str; 5] = ["G1", "G2", "G3", "G4", "Item5"];
+use crate::receipt::KIT_GATES;
 
 const GATES: [(&str, &str); 7] = [
     ("G0", "Provenance & Compliance"),
@@ -435,7 +435,7 @@ pub fn verify_kit_receipt(receipt_path: &Path, fair_path: &Path) -> KitReport {
             report.warnings.push(format!("native_16={value} in the game log [{}]: what the card can do, not what the shaders use", passes.join(", ")));
         }
     }
-    match receipt::parse_gate_receipt(&gate_receipt).and_then(|summary| summary.overall) {
+    match receipt::own_verdict(&gate_receipt) {
         Some(Verdict::Pass) => {}
         Some(Verdict::Reject) if report.reasons.is_empty() => report.reasons.push("the kit's own overall is REJECT".to_string()),
         Some(Verdict::Reject) => {}

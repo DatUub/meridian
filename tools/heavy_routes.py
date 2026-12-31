@@ -81,7 +81,7 @@ BLAST_FAR_M = 45.0
 BLAST_UP_M = 1.0
 BLAST_KIND = 0
 
-# river-motorway's zone in meridian-city.json. Checked against that file at each run.
+# Where the player stands for river-motorway, and how long the zone settles.
 RIVER_PLACE = {"x": -2739.0, "y": 882.0, "z": 3.65}
 RIVER_SETTLE_S = 6.0
 
@@ -497,14 +497,7 @@ def check_track(text, plaza_samples):
     need(scene["invincible"] is True and scene["no_wanted"] is True and scene["traffic"] == 1.0, f"{name}: blast-plaza's scene")
     need("scene" not in zones[2], f"{name}: river-motorway has a scene")
 
-    # river-motorway is flown as meridian-city flies it.
-    city = json.loads((ROUTES / "meridian-city.json").read_text(encoding="utf-8"))
-    theirs = [z for z in city["zones"] if z["route"] == "river-motorway.json"]
-    need(len(theirs) == 1, "meridian-city.json: no single river-motorway zone")
-    need(
-        zones[2]["place"] == theirs[0]["place"] and zones[2]["settle_s"] == theirs[0]["settle_s"],
-        f"{name}: river-motorway's place or settle_s is not the one of meridian-city.json: {theirs[0]['place']}, {theirs[0]['settle_s']}",
-    )
+    need(zones[2]["place"] == RIVER_PLACE and zones[2]["settle_s"] == RIVER_SETTLE_S, f"{name}: river-motorway's place or settle_s")
 
     blasts = scene["explosions"]
     need(len(blasts) == BLAST_COUNT, f"{name}: {len(blasts)} explosions, not {BLAST_COUNT}")

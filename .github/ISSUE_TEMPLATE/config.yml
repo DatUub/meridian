@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Security vulnerability
-    url: https://github.com/ERROR890/meridian/blob/main/SECURITY.md
+    url: https://github.com/ScikuVRC/Macabre-Bench-Tool/blob/main/SECURITY.md
     about: Contact the maintainers privately. Do not open a public issue.
-  - name: General discussion
-    url: https://github.com/ERROR890/meridian/issues
-    about: Ask setup questions with the maintainers on Discord, or open a GitHub issue if you cannot reach Discord.
+  - name: Help
+    url: https://github.com/ScikuVRC/Macabre-Bench-Tool/blob/main/SUPPORT.md
+    about: Read how to get help and what to include.

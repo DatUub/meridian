@@ -64,25 +64,61 @@ def wine_path(path) -> str:
     return "Z:" + str(path).replace("/", "\\")
 
 
-_CMD_SAFE = re.compile(r"^[A-Za-z0-9_./:\\-]+$")
+_CMD_SAFE = re.compile(r"[A-Za-z0-9_./:\\-]+")
+
+
+def _cmd_text(value) -> str:
+    """Refuses what no quoting keeps inside one argument of a .cmd script: cmd.exe starts a new command at a line
+    break and ends a quoted text at any quote, also at one with a backslash before it."""
+    text = str(value)
+    if any(sign in text for sign in '\r\n\0"'):
+        raise SystemExit(f"This path or argument has a quote or a line break in it and cannot be used: {text!r}")
+    return text
 
 
 def _cmd_quote(arg: str) -> str:
     """Quote an argument for a Windows .cmd script without altering simple flags or paths."""
-    text = str(arg)
-    if any(ch in text for ch in ("\r", "\n", "\x00", '"')):
-        raise ValueError(f"Unsupported control character or quote in Windows command argument: {text!r}")
-    if text and _CMD_SAFE.match(text):
+    text = _cmd_text(arg)
+    if _CMD_SAFE.fullmatch(text):
         return text
-    escaped = re.sub(r'(\\*)"', r'\1\1\\"', text)
-    escaped = re.sub(r'(\\+)$', r'\1\1', escaped)
+    escaped = re.sub(r'(\\+)$', r'\1\1', text)
     escaped = escaped.replace("%", "%%")
     return f'"{escaped}"'
 
 
 def _cmd_redirect_path(path: Path) -> str:
-    wpath = wine_path(Path(path).resolve()).replace("%", "%%")
+    wpath = _cmd_text(wine_path(Path(path).resolve())).replace("%", "%%")
     return f'"{wpath}"'
+
+
+# Variables that decide which programs, libraries or scripts get loaded. The same list as in scripts/launch_env.ps1.
+_LOADER_NAMES = frozenset((
+    "PATH", "PATHEXT", "COMSPEC", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "TEMP", "TMP", "TMPDIR", "HOME",
+    "HOMEDRIVE", "HOMEPATH", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "ALLUSERSPROFILE",
+    "PROGRAMFILES", "PROGRAMW6432", "COMMONPROGRAMFILES", "PSMODULEPATH", "SHELL", "IFS", "ENV", "PS4",
+    "SHELLOPTS", "BASHOPTS", "PROMPT_COMMAND", "NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB", "PERL5OPT",
+    "PERL5LIB", "PERL5DB", "CLASSPATH", "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "GCONV_PATH",
+    "VK_LAYER_PATH", "VK_ADD_LAYER_PATH", "__COMPAT_LAYER", "XR_RUNTIME_JSON"))
+_LOADER_STARTS = (
+    "LD_", "DYLD_", "PYTHON", "BASH_", "COR_", "CORECLR_", "COMPLUS_", "DOTNET_", "GIT_", "SSH_", "CARGO_",
+    "RUST", "MERIDIAN_")
+
+
+def safe_variable(name) -> str:
+    """The name of a variable that a queue line or a settings file sets: a switch of a build, never one of the above."""
+    text = str(name)
+    upper = text.upper()
+    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]*", text) or upper in _LOADER_NAMES or upper.startswith(_LOADER_STARTS):
+        raise SystemExit(f"{text!r} is no switch of a build and is not set.")
+    return text
+
+
+def inside(folder: Path, value, name: str) -> Path:
+    """The program that a build record names, below the build's own folder."""
+    parts = re.split(r"[\\/]", str(value))
+    if any(part in ("", ".", "..") for part in parts) or re.search(r"[:\x00-\x1f]", str(value)):
+        raise SystemExit(f"{name}: its record names no program of its own folder ({value!r}). Build it again.")
+    return folder.joinpath(*parts)
 
 
 def is_proton_run(command) -> bool:
@@ -243,21 +279,21 @@ def build_paths(info: dict, name: str, builds_dir: Path):
     if info.get("launcher") not in (None, "", "auto"):
         raise SystemExit(f"{name}: has a hand-made Windows launcher ({info['launcher']}), which the Linux run can't use yet.")
     if info.get("native") and info.get("exe") and not info.get("nativeExe"):
-        exe = builds_dir / f"{name}-src" / info["exe"]
+        exe = inside(builds_dir / f"{name}-src", info["exe"], name)
         return exe.parent, exe
     if info.get("family") == "victory":
         here = builds_dir / f"{name}-src"
-        return here, here / str(info.get("exe", "")).replace("\\", "/")
+        return here, inside(here, info["exe"], name) if info.get("exe") else here
     here = builds_dir / f"{name}-run"
     if info.get("nativeExe"):
-        return here, here / str(info["nativeExe"]).replace("\\", "/")
+        return here, inside(here, info["nativeExe"], name)
     if info.get("runExe"):
-        return here, here / str(info["runExe"]).replace("\\", "/")
+        return here, inside(here, info["runExe"], name)
     for rel in ("linux/run.sh", "run.sh"):
         cand = here / rel
         if cand.is_file():
             return here, cand
-    return here, here / str(info.get("runExe", ""))
+    return here, here
 
 
 def build_environment(info: dict, name: str, here: Path, builds_dir: Path, kit_root: Path, game_exe: Path,
@@ -265,6 +301,7 @@ def build_environment(info: dict, name: str, here: Path, builds_dir: Path, kit_r
     """The settings of larp-env.ps1 / victory-env.ps1. The fair test's own values come after and win."""
     fmt_path = (lambda p: str(p)) if native else wine_path
     prefix = info.get("envPrefix") or ("VICTORY" if info.get("family") == "victory" else "LARP")
+    safe_variable(f"{prefix}_DATA_DIR")
     runtimes = runtimes or builds_dir / "runtimes"
     cache = builds_dir / "cache" / name
     cache.mkdir(parents=True, exist_ok=True)
@@ -303,7 +340,7 @@ class Launch:
         self.mangohud = bool(options.get("mangohud", True))
         steam = options.get("steam_dir")
         self.steam = expand(steam) if steam else next(iter(steam_dirs()), Path.home() / ".steam" / "steam")
-        self.extra = {str(k): str(v) for k, v in (options.get("environment") or {}).items()}
+        self.extra = {safe_variable(k): str(v) for k, v in (options.get("environment") or {}).items()}
 
     def environment(self) -> dict:
         env = {**build_environment(self.info, self.name, self.here, self.builds_dir, self.kit_root, self.game_exe,

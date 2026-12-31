@@ -1,6 +1,8 @@
 # actiVIty bench kit: the friendly front of the bench. Double-click "2 - Run bench.cmd" to run this.
 # Checks that Setup is done, asks for your run code, reminds you what to close, then runs Start-Bench.ps1.
 $Kit = Split-Path -Parent $PSScriptRoot
+# Commands come from the modules of Windows only: this can have administrator rights.
+$env:PSModulePath = Join-Path $PSHOME 'Modules'
 . (Join-Path $Kit 'config.ps1')
 function Read-Line([string]$p) { $r = Read-Host $p; if ($null -eq $r) { '' } else { "$r" } }
 function Ok([string]$t) { Write-Host "   OK  $t" -ForegroundColor Green }

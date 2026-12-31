@@ -4,9 +4,11 @@ use crate::frames::FrameStore;
 use crate::theme::{self, Palette, Tone};
 use crate::widgets::{self, ButtonKind, NavIcon};
 use eframe::egui::{
-    self, Align, Align2, Context, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, SidePanel, Stroke, Ui, UiBuilder, Vec2,
+    self, Align, Align2, Context, CornerRadius, FontId, Frame, Layout, Margin, Response,
+    RichText, ScrollArea, Sense, SidePanel, Ui, Vec2,
 };
+#[cfg(test)]
+use eframe::egui::{Pos2, Rect};
 use meridian_lib::egui_bridge as bridge;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -120,17 +122,18 @@ pub(crate) struct QueueDrag {
     pub slot: usize,
 }
 
-/// What the NVIDIA driver holds for the chosen build. It takes a quarter of a second to say so, so a worker asks.
+/// What a worker reads for one thing, such as what the NVIDIA driver holds for the chosen build: that takes a quarter
+/// of a second.
 #[derive(Default)]
-pub(crate) struct HeapReading {
+pub(crate) struct Reading {
     slug: Option<String>,
     value: Value,
     asked: bool,
     answer: Option<std::sync::mpsc::Receiver<Value>>,
 }
 
-impl HeapReading {
-    /// Asks the driver again. The reading of before stays until its answer.
+impl Reading {
+    /// Reads it again. The reading of before stays until its answer.
     pub(crate) fn forget(&mut self) {
         self.asked = false;
     }
@@ -139,7 +142,7 @@ impl HeapReading {
         self.of_with(slug, ctx, bridge::builds::builds_heap_state)
     }
 
-    fn of_with(&mut self, slug: Option<&str>, ctx: &Context, read: impl FnOnce(&str) -> Value + Send + 'static) -> &Value {
+    pub(crate) fn of_with(&mut self, slug: Option<&str>, ctx: &Context, read: impl FnOnce(&str) -> Value + Send + 'static) -> &Value {
         if self.slug.as_deref() != slug {
             *self = Self { slug: slug.map(str::to_owned), ..Default::default() };
         }
@@ -193,7 +196,9 @@ pub struct MeridianApp {
     pub(crate) palette: Palette,
     pub(crate) notice: Option<Notice>,
     pub(crate) selected_build: Option<String>,
-    pub(crate) heap: HeapReading,
+    pub(crate) heap: Reading,
+    /// The frame rate over the time of the last flight.
+    pub(crate) last_flight: Reading,
     pub(crate) queue_drag: Option<QueueDrag>,
     pub(crate) queue_selected: HashSet<String>,
     pub(crate) open_errors: HashSet<String>,
@@ -236,12 +241,13 @@ impl MeridianApp {
             palette,
             notice: None,
             selected_build: None,
-            heap: HeapReading::default(),
+            heap: Reading::default(),
+            last_flight: Reading::default(),
             queue_drag: None,
             queue_selected: HashSet::new(),
             open_errors: HashSet::new(),
             bench_ui: Default::default(),
-            console_open: true,
+            console_open: false,
             add_kit_open: false,
             add_kit_path: String::new(),
             confirm_remove_kit: false,
@@ -394,22 +400,14 @@ impl MeridianApp {
             .show_separator_line(true)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                // What stands below the name takes about 640 points.
-                crate::macabre::wordmark(ui, &p, ui.available_height() - 720.0);
-                if !p.macabre {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::Label::new(RichText::new("Uniform benchmarking & parity verification.").size(11.5).color(p.muted))
-                            .wrap()
-                            .selectable(false),
-                    );
-                    ui.add_space(12.0);
-                }
+                // What stands below the mark takes about 540 points.
+                crate::macabre::wordmark(ui, &p, ui.available_height() - 540.0);
+                ui.add_space(14.0);
 
                 let mut clicked = None;
                 for view in View::ALL {
                     let active = self.view == view;
-                    if sidebar_nav_item(ui, &p, view.icon(), view.title(), active).clicked() {
+                    if sidebar_nav_item(ui, &p, view.title(), active).clicked() {
                         clicked = Some(view);
                     }
                 }
@@ -417,24 +415,11 @@ impl MeridianApp {
                     self.navigate(view);
                 }
 
-                ui.add_space(10.0);
-                self.sidebar_checks(ui);
-                self.sidebar_console(ui);
-
-                let remaining = ui.available_height();
-                if remaining > 54.0 {
-                    ui.add_space(remaining - 54.0);
-                }
-                let status = s(&self.snapshot, "status");
-                let version = s(&self.snapshot, "version");
-                widgets::inset(ui, &p, |ui| {
-                    ui.horizontal(|ui| {
-                        if p.macabre { crate::macabre::candle(ui); } else { widgets::dot(ui, p.green, 7.0); }
-                        ui.add(egui::Label::new(RichText::new(if status.is_empty() { "Ready" } else { status }).size(12.0).color(p.muted)).selectable(false));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.add(egui::Label::new(RichText::new(format!("v{version}")).size(11.0).monospace().color(p.dim)).selectable(false));
-                        });
-                    });
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    let version = format!("Version {}", s(&self.snapshot, "version"));
+                    ui.add(egui::Label::new(RichText::new(version).size(11.0).color(p.dim)).selectable(false));
+                    ui.add_space(6.0);
+                    ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), CHECKS_HEIGHT), Layout::top_down(Align::Min), |ui| self.sidebar_checks(ui));
                 });
             });
     }
@@ -463,16 +448,7 @@ impl MeridianApp {
         let game_row = if game.trim().is_empty() {
             ("Game".to_string(), "Set in Settings".to_string(), Tone::Amber, None)
         } else {
-            ("Game".to_string(), "Configured".to_string(), Tone::Green, None)
-        };
-        let build_row = match selected_card.as_ref() {
-            Some(card) if build_has_exe(card) => {
-                let name = if s(card, "name").is_empty() { s(card, "slug").to_string() } else { s(card, "name").to_string() };
-                ("Build".to_string(), name, Tone::Green, None)
-            }
-            Some(card) if crate::data::bool_at(card, "blocked") => ("Build".to_string(), "Blocked".to_string(), Tone::Red, None),
-            Some(card) => ("Build".to_string(), format!("{} · not built", if s(card, "name").is_empty() { s(card, "slug") } else { s(card, "name") }), Tone::Amber, None),
-            None => ("Build".to_string(), "None selected".to_string(), Tone::Neutral, None),
+            ("Game".to_string(), "Found".to_string(), Tone::Green, None)
         };
         let capture_row = if freecam {
             ("Capture".to_string(), "Freecam kit".to_string(), Tone::Info, None)
@@ -489,7 +465,9 @@ impl MeridianApp {
             ("Queue".to_string(), "Empty".to_string(), Tone::Neutral, None)
         };
         let (heap_value, heap_tone, heap_tooltip) = heap_check(selected_card.as_ref(), &heap);
-        let heap_row = ("Heap".to_string(), heap_value, heap_tone, Some(heap_tooltip));
+        // The row is narrow, and its colour says whether something is to do.
+        let heap_short = heap_value.rsplit(" · ").next().unwrap_or_default().to_string();
+        let heap_row = ("Driver heap".to_string(), heap_short, heap_tone, Some(format!("{heap_value}. {heap_tooltip}")));
         let (vr_label, vr_openxr) = self.vr.probe.readiness();
         let (vr_tone, vr_tooltip) = if vr_openxr {
             (Tone::Green, format!("OpenXR runtime detected: {}. The VR preview on the Kit page does not use it yet: its numbers are calculated.", self.vr.probe.label()))
@@ -497,41 +475,28 @@ impl MeridianApp {
             (Tone::Info, "No OpenXR runtime manifest was detected. The vr-openxr-v1 synthetic stereo fallback is active.".to_string())
         };
         let vr_row = ("VR".to_string(), vr_label, vr_tone, Some(vr_tooltip));
-        let rows: [(String, String, Tone, Option<String>); 6] =
-            [game_row, build_row, capture_row, queue_row, heap_row, vr_row];
+        let rows: [(String, String, Tone, Option<String>); 5] = [game_row, capture_row, heap_row, queue_row, vr_row];
 
-        widgets::inset(ui, p, |ui| {
-            ui.set_width(ui.available_width());
-            widgets::section_label(ui, p, "CHECKS");
-            ui.add_space(4.0);
-            for (label, value, tone, tooltip) in rows {
-                let response = ui.horizontal(|ui| {
-                    let color = match tone {
-                        Tone::Green => p.green,
-                        Tone::Amber => p.amber,
-                        Tone::Red => p.red,
-                        Tone::Accent => p.accent,
-                        Tone::Info => p.info,
-                        Tone::Violet => p.violet,
-                        Tone::Neutral => p.dim,
-                    };
-                    widgets::dot(ui, color, 6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.text)).selectable(false));
-                        ui.add(
-                            egui::Label::new(RichText::new(value).size(11.0).color(p.muted))
-                                .truncate()
-                                .selectable(false),
-                        );
-                    });
-                })
-                .response;
-                if let Some(tooltip) = tooltip {
-                    response.on_hover_text(tooltip);
-                }
+        ui.spacing_mut().item_spacing.y = 6.0;
+        ui.spacing_mut().interact_size.y = 18.0;
+        widgets::heading(ui, p, "Before you run", 13.0);
+        ui.add_space(2.0);
+        for (label, value, tone, tooltip) in rows {
+            let color = match tone {
+                Tone::Amber => p.amber,
+                Tone::Red => p.red,
+                _ => p.text,
+            };
+            let response = ui.horizontal(|ui| {
+                ui.add(egui::Label::new(RichText::new(label).size(12.0).color(p.muted)).selectable(false));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(value).size(12.0).color(color)).truncate().selectable(false));
+                });
+            }).response;
+            if let Some(tooltip) = tooltip {
+                response.on_hover_text(tooltip);
             }
-        });
+        }
     }
 
     fn show_topbar(&mut self, ui: &mut Ui) -> bool {
@@ -544,7 +509,7 @@ impl MeridianApp {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 ui.add(
-                    egui::Label::new(RichText::new(title).font(crate::theme::title(&p, 22.0)).color(if p.macabre { p.accent_text } else { p.text }))
+                    egui::Label::new(RichText::new(title).font(crate::theme::title(&p, 26.0)).color(p.text))
                         .selectable(false),
                 );
                 ui.add(
@@ -681,19 +646,22 @@ impl eframe::App for MeridianApp {
             self.refresh_snapshot(ctx);
         }
         let mut refresh = false;
-        let busy = self.snapshot["live"]["running"] == true || bridge::flights::busy();
-        crate::macabre::allow_motion(ctx, !busy && ctx.input(|i| i.focused));
         self.show_sidebar(ctx);
         let p = self.palette.clone();
+        // The painting of the start screen goes up to the edges of the window.
+        let start = self.view == View::Benchmarks;
+        let margin = if start { Margin { left: 28, ..Margin::ZERO } } else { Margin::symmetric(28, 20) };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(p.canvas).inner_margin(Margin::symmetric(22, 16)))
+            .frame(Frame::new().fill(p.canvas).inner_margin(margin))
             .show(ctx, |ui| {
                 if p.macabre && s(&self.snapshot["settings"], "background_image").is_empty() {
-                    crate::macabre::backdrop(ui.painter(), ui.max_rect().expand2(Vec2::new(22.0, 16.0)), self.view.icon());
+                    crate::macabre::backdrop(ui.painter(), ui.max_rect().expand2(Vec2::new(28.0, 20.0)), self.view.icon());
                 }
                 self.paint_backdrop(ui);
-                refresh = self.show_topbar(ui);
-                ui.add_space(10.0);
+                if !start {
+                    refresh = self.show_topbar(ui);
+                    ui.add_space(14.0);
+                }
                 if self.view == View::Kit {
                     self.kit_tabs(ui);
                     ui.add_space(4.0);
@@ -712,7 +680,7 @@ impl eframe::App for MeridianApp {
                     .id_salt(("view_scroll", self.view.title(), (self.view == View::Kit).then_some(self.kit_tab), self.view == View::Tools && self.show_mcp))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        self.show_notice_bar(ui);
+                        if !start { self.show_notice_bar(ui); }
                         match self.view {
                             View::Benchmarks => self.view_benchmarks(ui),
                             View::Builds => self.view_builds(ui),
@@ -748,14 +716,15 @@ fn running_words(live: &Value, build: &Value) -> String {
 
 fn preferred_build_slug(snapshot: &Value) -> Option<String> {
     let builds = arr(snapshot, "builds");
-    let unbuilt = builds
-        .iter()
-        .find(|card| !crate::data::bool_at(card, "blocked") && !build_has_exe(card));
-    let usable = builds.iter().find(|card| !crate::data::bool_at(card, "blocked"));
-    let first = builds.first();
-    unbuilt
-        .or(usable)
-        .or(first)
+    let usable = |card: &&Value| !crate::data::bool_at(card, "blocked");
+    // The one that is next in the queue, or that flew last, or one that can start at once.
+    let queued = arr(snapshot, "queue").iter().map(|row| s(row, "slug"));
+    let flown = arr(obj(snapshot, "freecam"), "history").iter().filter(|flight| !flight["imported"].is_object()).map(|flight| s(flight, "slug"));
+    queued.chain(flown).filter(|slug| !slug.is_empty())
+        .find_map(|slug| builds.iter().filter(usable).find(|card| s(card, "slug") == slug))
+        .or_else(|| builds.iter().filter(usable).find(|card| build_has_exe(card)))
+        .or_else(|| builds.iter().find(usable))
+        .or(builds.first())
         .map(|card| s(card, "slug").to_string())
         .filter(|slug| !slug.is_empty())
 }
@@ -870,43 +839,21 @@ fn heap_check(card: Option<&Value>, heap: &Value) -> (String, Tone, String) {
     }
 }
 
-fn sidebar_nav_item(ui: &mut Ui, p: &Palette, icon: NavIcon, label: &str, active: bool) -> Response {
-    let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    let state = theme::ActionState::of(&response);
-    if p.macabre {
-        if active || hovered || response.has_focus() {
-            crate::macabre::nav_bar(painter, rect, active, &response);
-        }
-    } else if active || hovered || response.is_pointer_button_down_on() {
+/// The height of the heading and the five rows of the checks in the sidebar.
+const CHECKS_HEIGHT: f32 = 156.0;
+
+fn sidebar_nav_item(ui: &mut Ui, p: &Palette, label: &str, active: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.0), Sense::click());
+    let lit = active || response.hovered() || response.has_focus();
+    if lit {
         let kind = if active { ButtonKind::Primary } else { ButtonKind::Ghost };
-        let colors = p.action(kind, state);
-        painter.rect_filled(rect, CornerRadius::same(6), colors.fill);
-        painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0_f32, colors.border), egui::StrokeKind::Inside);
+        let fill = p.action(kind, theme::ActionState::of(&response)).fill;
+        let fill = if active { theme::mix(p.sidebar, fill, 0.72) } else { fill };
+        ui.painter().rect_filled(rect, CornerRadius::same(4), fill);
     }
-    if active && !p.macabre {
-        let bar = Rect::from_min_size(Pos2::new(rect.left() + 1.0, rect.top() + 7.0), Vec2::new(2.5, rect.height() - 14.0));
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-    }
-    let icon_color = if active { p.accent } else if hovered { p.muted } else { p.dim };
-    // The ends of the painted bar are torn: the icon stands behind them.
-    let left = rect.left() + if p.macabre { 20.0 } else { 10.0 };
-    let icon_rect = Rect::from_min_size(Pos2::new(left, rect.center().y - 9.0), Vec2::splat(18.0));
-    ui.scope_builder(
-        UiBuilder::new().max_rect(icon_rect).layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            widgets::nav_icon(ui, p, icon, icon_color);
-        },
-    );
-    ui.painter().text(
-        Pos2::new(left + if p.macabre { 32.0 } else { 28.0 }, rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.5),
-        if active { p.text } else if hovered { p.text } else { p.muted },
-    );
+    let color = if lit { p.text } else { p.muted };
+    ui.painter().text(rect.left_center() + Vec2::new(14.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(14.0), color);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -983,16 +930,18 @@ fn each_entry_of_the_sidebar_opens_its_page() {
         app.view
     };
     frame(Vec::new());
-    let entries = [(153., View::Builds), (186., View::Kit), (219., View::Results), (252., View::Tools), (285., View::Settings), (120., View::Benchmarks)];
     for quick in [false, true] {
-        for (y, view) in entries {
-            let pos = Pos2::new(112., y);
+        let mut opened = vec![frame(Vec::new())];
+        for y in (60..460).step_by(12) {
+            let pos = Pos2::new(112., y as f32);
             let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
             let click = [Event::PointerMoved(pos), button(true), button(false)];
             // A quick tap has all three between two frames.
             let after = if quick { frame(click.to_vec()) } else { click.map(|event| frame(vec![event]))[2] };
-            assert!(after == view, "the entry at {y}, quick: {quick}");
+            if opened.last() != Some(&after) { opened.push(after); }
         }
+        // It begins where the one before ended.
+        assert!(opened.ends_with(&View::ALL), "quick: {quick}, {opened:?}");
     }
 }
 
@@ -1020,8 +969,8 @@ fn drawing_a_page_leaves_the_state_as_it_was() {
 fn the_heap_of_the_driver_is_read_beside_the_window() {
     use serde_json::json;
     let ctx = Context::default();
-    let mut heap = HeapReading::default();
-    let wait = |heap: &mut HeapReading, slug: &str, wanted: &Value| {
+    let mut heap = Reading::default();
+    let wait = |heap: &mut Reading, slug: &str, wanted: &Value| {
         for _ in 0..500 {
             if heap.of_with(Some(slug), &ctx, |_| panic!("asked already")) == wanted { return; }
             std::thread::sleep(Duration::from_millis(10));

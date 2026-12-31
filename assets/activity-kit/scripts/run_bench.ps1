@@ -16,7 +16,11 @@ param(
     [switch]$WipeShaderCache,  # opt-in: clear the driver shader caches before pass 0 (locked files are skipped, never abort)
     [ValidateSet(0, 1024, 2048)][int]$NvidiaHeapMb = 0   # NVIDIA DRS shader heap override via NPI: 0 = default/off, 1024 or 2048 MiB
 )
+# The name is a folder that is emptied below, and all programs with the process name are ended.
+if ($Name -cnotmatch '\A[A-Za-z0-9_-](?:\.?[A-Za-z0-9_-])*\z') { throw "The run's name '$Name' cannot be used for files (letters, digits, '.', '_' and '-' only)." }
+if ($Proc -notmatch '\A[\w .()+-]+\z') { throw "'$Proc' is not the name of a program." }
 . (Join-Path $PSScriptRoot '..\config.ps1')
+. (Join-Path $PSScriptRoot 'lower_rights.ps1')
 . (Join-Path $PSScriptRoot 'rt_profiles.ps1')
 . (Join-Path $Kit 'fair\fair.ps1')
 # The results root: Dora sends a user-owned folder (BENCH_RESULTS_DIR) when the kit's own
@@ -43,6 +47,19 @@ $script:own = $false
 $script:deviceRemovedHits = 0
 $script:failFast = $false
 $script:compileRetries = 0
+# Deletes a file or a folder with all in it. Windows PowerShell goes through a link to another folder and deletes what is
+# in there, so a link is only taken away itself.
+function Remove-WithoutLinks([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    try {
+        if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            if ($item.PSIsContainer) { foreach ($one in [IO.Directory]::GetFileSystemEntries($item.FullName)) { Remove-WithoutLinks $one } }
+            $item.Attributes = [IO.FileAttributes]::Normal
+        }
+        $item.Delete()
+    } catch { }   # in use: the caller sees what is left
+}
 function Reset-BenchAttemptState {
     $restored.Clear()
     $restores.Clear()
@@ -61,7 +78,7 @@ function Reset-BenchAttemptState {
         Get-ChildItem -LiteralPath $out -Force -ErrorAction SilentlyContinue |
             Where-Object { -not $_.PSIsContainer -or $_.Name -like 'shots_*' }
     }
-    & $earlier | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    foreach ($one in @(& $earlier)) { Remove-WithoutLinks $one.FullName }
     # What cannot be removed stays and is packed, such as the log of a game that an earlier try left running.
     $left = @(& $earlier | ForEach-Object { $_.Name })
     if ($left.Count -gt 0) {
@@ -72,7 +89,7 @@ function Pre {
     if ($Preload -and -not $script:oom) {
         Start-MemGuard; Remove-Item $oomFile -ErrorAction SilentlyContinue
         "$(Get-Date -Format HH:mm:ss) preload"
-        $preRes = Invoke-HiddenProcess -FilePath 'powershell' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
+        $preRes = Invoke-BuildProcess -FilePath (Get-WindowsPowerShell) -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', $Preload) -TimeoutMs 0
         if ($preRes) {
             @(($preRes.StdOut -split "`r?`n"); ($preRes.StdErr -split "`r?`n")) | Where-Object { $_.Trim() } | Select-Object -Last 3 | ForEach-Object { Write-Output $_ }
         }
@@ -124,37 +141,24 @@ function Test-NvidiaGpuPresent {
     return [bool](Get-Command 'nvidia-smi.exe' -ErrorAction SilentlyContinue)
 }
 function Find-NvidiaProfileInspector {
-    $toolsDir = Join-Path $Kit 'tools'
-    if (-not (Test-Path -LiteralPath $toolsDir -PathType Container)) { return $null }
-    try {
-        $toolsItem = Get-Item -LiteralPath $toolsDir -Force -ErrorAction Stop
-        if (($toolsItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-        $toolsRoot = [IO.Path]::GetFullPath($toolsItem.FullName).TrimEnd('\', '/')
-    } catch { return $null }
-    $prefix = $toolsRoot + [IO.Path]::DirectorySeparatorChar
-    $checkParent = Split-Path -Parent $toolsRoot
-    while ($checkParent -and $checkParent -ne [IO.Path]::GetPathRoot($checkParent)) {
-        try {
-            $parentItem = Get-Item -LiteralPath $checkParent -Force -ErrorAction Stop
-            if (($parentItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $null }
-        } catch { return $null }
-        $checkParent = Split-Path -Parent $checkParent
+    # With administrator rights only the copy that Start-Bench.ps1 made before the first build ran.
+    if ($null -ne $global:BenchNvidiaInspector) { return $(if ($global:BenchNvidiaInspector) { $global:BenchNvidiaInspector } else { $null }) }
+    $candidates = @(
+        (Join-Path $Kit 'tools\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\NVIDIA Profile Inspector\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit 'tools\NPI\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector.exe'),
+        (Join-Path $Kit '..\..\tools\nvidiaProfileInspector\nvidiaProfileInspector.exe'),
+        (Join-Path $PSScriptRoot '..\..\..\tools\nvidiaProfileInspector.exe')
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path }
     }
-    $queue = New-Object 'System.Collections.Generic.Queue[string]'
-    $queue.Enqueue($toolsRoot)
-    while ($queue.Count -gt 0) {
-        $dir = $queue.Dequeue()
-        try { $entries = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch { continue }
-        foreach ($entry in $entries) {
-            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
-            $full = [IO.Path]::GetFullPath($entry.FullName)
-            if (-not $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { continue }
-            if ($entry.PSIsContainer) {
-                $queue.Enqueue($full)
-            } elseif ($entry.Name -ieq 'nvidiaProfileInspector.exe') {
-                return $full
-            }
-        }
+    $toolsDir = Join-Path $Kit 'tools'
+    if (Test-Path -LiteralPath $toolsDir -PathType Container) {
+        $found = Get-ChildItem -LiteralPath $toolsDir -Recurse -Filter 'nvidiaProfileInspector.exe' -File -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($found) { return $found.FullName }
     }
     return $null
 }
@@ -292,7 +296,7 @@ $oomFile = Join-Path $Kit 'OOM-KILL'; $hb = Join-Path $Kit 'memguard.alive'
 function Test-MemGuard { (Test-Path $hb) -and ((Get-Date) - (Get-Item $hb).LastWriteTime).TotalSeconds -lt 10 }
 function Start-MemGuard {
     if (Test-MemGuard) { return }
-    Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memguard.ps1')`"", '-ParentPid', $PID
+    Start-Process (Get-WindowsPowerShell) -WindowStyle Hidden -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$(Join-Path $PSScriptRoot 'memguard.ps1')`"", '-ParentPid', $PID
     for ($i = 0; $i -lt 40 -and -not (Test-MemGuard); $i++) { Start-Sleep -Milliseconds 500 }
     if (-not (Test-MemGuard)) { throw 'The memory watchdog did not start, so the bench stops here: without it a build can freeze the PC.' }
     "$(Get-Date -Format HH:mm:ss) memory watchdog running"
@@ -325,8 +329,8 @@ function Bench([string]$src, [string]$tag, [int]$secs, [int]$shotEvery, [switch]
     if ($null -eq $Restore) { $Restore = @($restored) }
     Start-MemGuard | Out-Host; Remove-Item $oomFile -ErrorAction SilentlyContinue
     $dd = "$out\data_$($tag -replace '-probe\d+$', '')"
-    $null = Invoke-HiddenProcess -FilePath 'robocopy' -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
-    Remove-Item "$out\shots_$tag" -Recurse -Force -ErrorAction SilentlyContinue
+    $null = Invoke-HiddenProcess -FilePath (Get-WindowsTool 'robocopy.exe') -Arguments @($src, $dd, '/MIR', '/NJH', '/NJS', '/NFL', '/NDL') -TimeoutMs 0
+    Remove-WithoutLinks "$out\shots_$tag"
     $saveRoot = Get-ChildItem -LiteralPath $dd -Directory -Force -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($script:own) { if ($saveRoot) { Remove-Item (Join-Path $saveRoot.FullName 'settings.ini') -ErrorAction SilentlyContinue } }
     else { Set-FairIni $dd $Console; if ($Low) { Set-LarpIni $dd $rtLowIni } }
@@ -566,7 +570,7 @@ foreach ($c in ($writeChecks | Where-Object { -not $_.probe.Ok })) {
 }
 New-Item -ItemType Directory -Force $out | Out-Null
 $script:runStartedUtc = [DateTime]::UtcNow.ToString('o')
-if ($Play -like '*_watch.ps1') { & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
+if ($Play -like '*_watch.ps1') { if (Test-HasAdmin) { throw "'$Play' is not started with administrator rights." }; & $Play -Out $out; "$(Get-Date -Format HH:mm:ss) TEST DONE: $out"; return }
 function Invoke-BenchAttempt {
 "$(Get-Date -Format HH:mm:ss) START $Name (fair test: $Console console settings at 60 fps, shortcuts off; settings names $($prefixes -join ', '); ray tracing switch $Rt)"
 if ($WipeShaderCache) { "$(Get-Date -Format HH:mm:ss) wiping shader caches (-WipeShaderCache)"; Clear-ShaderCaches }

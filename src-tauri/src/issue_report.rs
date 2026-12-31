@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::LazyLock;
 use tauri::Url;
 
-const NEW_ISSUE: &str = "https://github.com/ERROR890/meridian/issues/new";
+const NEW_ISSUE: &str = "https://github.com/ScikuVRC/Macabre-Bench-Tool/issues/new";
 /// Longest address. GitHub refuses requests above about 8 KB.
 const MAX_URL: usize = 7000;
 const MAX_LOG_LINES: usize = 60;
@@ -93,18 +93,34 @@ fn name_words(names: &[String]) -> Vec<Regex> {
 /// `clean` with the patterns of the names already made.
 fn clean_words(text: &str, words: &[Regex]) -> String {
     static CONTROL: LazyLock<Regex> = LazyLock::new(|| regex(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x08\x0b-\x1f\x7f]"));
-    // Also with forward or doubled slashes, as in JSON. A name with spaces ends at the next slash.
+    // Also with forward or doubled slashes, as in JSON. A name with spaces ends at the next slash. `home` is that of
+    // Linux, also as Proton shows it to a program (`Z:\home\name`).
     static HOME: LazyLock<Regex> = LazyLock::new(|| regex(
-        r#"(?i)([\\/](?:Users|Documents and Settings)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
+        r#"(?i)([\\/](?:Users|Documents and Settings|home)[\\/]+)(?:[^\\/:*?"'<>|\r\n]+([\\/])|[^\\/\s:*?"'<>|,;)]+)"#));
     static SECRETS: LazyLock<Vec<(Regex, &str)>> = LazyLock::new(|| vec![
+        (regex(r"(?i)(%(?:2F|5C)(?:Users|home)(?:%(?:2F|5C))+)[^%/\\\s&]+"), "$1<user>"),
+        (regex(r"(?i)([\\/]userdata[\\/]+)\d+"), "$1<user>"),
+        (regex(r"\b7656119\d{10}\b"), "<user>"),
         (regex(r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)"), "<secret>"),
-        (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|xox[a-z]-|AKIA)[A-Za-z0-9_-]{16,}"), "<secret>"),
+        (regex(r"\b(?:gh[a-z]_|github_pat_|glpat-|sk-|sk_|xox[a-z]-|AKIA|ASIA|AIza|mfa\.)[A-Za-z0-9_-]{16,}"), "<secret>"),
+        // Discord: the token of an account or a bot, and the address of a webhook, which needs no other token.
+        (regex(r"\b[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}"), "<secret>"),
+        (regex(r#"(?i)(discord(?:app)?\.com/api/(?:v\d+/)?webhooks/)[^\s"'<>]+"#), "$1<secret>"),
         (regex(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_.-]+"), "<secret>"),
         (regex(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/_.=-]{8,}"), "$1 <secret>"),
-        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key))("?'?\s*[:=]\s*"?'?)[^\s"',;&]+"#), "$1$2<secret>"),
+        // One in quotes can have spaces.
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)"[^"\r\n]+""#), "$1$2\"<secret>\""),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)'[^'\r\n]+'"#), "$1$2'<secret>'"),
+        (regex(r#"(?i)([A-Z0-9_-]*(?:token|secret|passw(?:or)?d|api[_-]?key|webhook))("?'?\s*[:=]\s*)[^\s"'<,;&][^\s"',;&]*"#), "$1$2<secret>"),
         (regex(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@]+@"), "$1"),
         (regex(r"(?i)\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b"), "<email>"),
         (regex(r"\bS-1-5-21(?:-\d+)+"), "<user>"),
+        (regex(r"(?i)\b(?:[0-9A-F]{2}[:-]){5}[0-9A-F]{2}\b"), "<address>"),
+        // Four numbers can be the version of a program too. Only those of a home network, and those with a port, are
+        // surely an address.
+        (regex(r"\b(?:10\.\d{1,3}|192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}\b"), "<address>"),
+        (regex(r"\b(?:\d{1,3}\.){3}\d{1,3}(:\d{2,5})\b"), "<address>$1"),
+        (regex(r"(?i)\b(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|fe80::[0-9a-f:]+)\b"), "<address>"),
     ]);
     let text = CONTROL.replace_all(text, "");
     let mut text = HOME
@@ -112,6 +128,9 @@ fn clean_words(text: &str, words: &[Regex]) -> String {
             format!("{}<user>{}", &found[1], found.get(2).map_or("", |slash| slash.as_str()))
         })
         .into_owned();
+    static PREFIX: LazyLock<Regex> = LazyLock::new(|| regex(
+        r#"(?i)(?:[\\/]+[^\s"<>/\\,;]+)*[\\/]+(?:compatdata[\\/]+\d+[\\/]+pfx|\.wine|drive_c)(?:[\\/]+[^\s"<>/\\,;]*)*"#));
+    text = PREFIX.replace_all(&text, "<prefix>").into_owned();
     for (pattern, instead) in SECRETS.iter() {
         text = pattern.replace_all(&text, *instead).into_owned();
     }
@@ -132,11 +151,16 @@ pub(crate) fn clean_copy(text: &str) -> String {
 
 /// The names `clean` must take out. Names that say nothing about a person stay, or logs get hard to read.
 fn private_names() -> Vec<String> {
-    const COMMON: [&str; 8] = ["admin", "administrator", "user", "owner", "default", "public", "guest", "system"];
+    // The names of Linux systems and of a Steam Deck are those that a PC gets when nobody chooses one.
+    const COMMON: [&str; 20] = ["admin", "administrator", "user", "owner", "default", "public", "guest", "system", "root", "steamuser", "workgroup",
+        "localhost", "linux", "fedora", "ubuntu", "debian", "arch", "steamdeck", "deck", "bazzite"];
     let last = |text: &str| text.rsplit(['\\', '/']).next().unwrap_or("").trim().to_string();
-    let mut names: Vec<String> = ["USERNAME", "USERPROFILE", "COMPUTERNAME"]
+    // Linux has the first three of its own names, and its name of the PC in a file.
+    let host = if cfg!(windows) { None } else { std::fs::read_to_string("/proc/sys/kernel/hostname").ok() };
+    let mut names: Vec<String> = ["USER", "LOGNAME", "HOME", "HOSTNAME", "USERNAME", "USERPROFILE", "COMPUTERNAME", "USERDOMAIN"]
         .iter()
         .filter_map(|key| std::env::var(key).ok())
+        .chain(host)
         .chain(crate::session_user::behind_elevation().map(|user| user.account.clone()))
         .map(|value| last(&value))
         .filter(|name| name.chars().count() >= 3 && !COMMON.contains(&name.to_lowercase().as_str()))
@@ -194,7 +218,7 @@ fn body(report: &Report, reason: &str, system: &System, shown: &[String], total:
     let mut text = String::from("**What happened?**\n\n<!-- What did you do, and what did you expect? -->\n\n### Details\n\n");
     let error = if reason.trim().is_empty() { String::new() } else { format!("`{}`", clip(reason, 160).replace('`', "'")) };
     for (name, value) in [
-        ("Macabre Bench Tool", concat!("v", env!("CARGO_PKG_VERSION"), " (a modified Meridian)")),
+        ("Macabre Bench Tool", concat!("v", env!("CARGO_PKG_VERSION"))),
         ("Kit", kit),
         ("Build", &report.build),
         ("Scene", &report.scene),
@@ -249,7 +273,7 @@ fn build_issue(report: Report, system: &System, names: &[String]) -> Issue {
 }
 
 fn quiet_output(program: &str, args: &[&str]) -> String {
-    crate::no_window(Command::new(program).args(args).stdin(std::process::Stdio::null()))
+    crate::no_window(Command::new(crate::hw_meta::windows_tool(program)).args(args).stdin(std::process::Stdio::null()))
         .output()
         .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
         .unwrap_or_default()
@@ -328,13 +352,13 @@ mod tests {
             "[12:00:03] [stderr] STOP: no frame times for pass 'prologue-warm': Windows lost 1103201 events before PresentMon could read them.",
             "[12:00:04] [run:status] {\"state\":\"FINISHED\",\"code\":1}",
         ]));
-        assert!(issue.url.starts_with("https://github.com/ERROR890/meridian/issues/new?title="));
+        assert!(issue.url.starts_with("https://github.com/ScikuVRC/Macabre-Bench-Tool/issues/new?title="));
         assert!(issue.url.bytes().all(|byte| byte.is_ascii_graphic()), "{}", issue.url);
         assert_eq!(fields.len(), 3, "text from the log must not add fields");
         assert_eq!(fields["title"], "[Bug] prologue-warm failed: PresentMon ETW events lost");
         assert_eq!(fields["labels"], "bug,presentmon");
         for part in [
-            concat!("- Macabre Bench Tool: v", env!("CARGO_PKG_VERSION"), " (a modified Meridian)\n"), "- Kit: Activity Kit\n", "- Build: funk-larp-06098d-ss\n",
+            concat!("- Macabre Bench Tool: v", env!("CARGO_PKG_VERSION"), "\n"), "- Kit: Activity Kit\n", "- Build: funk-larp-06098d-ss\n",
             "- Scene: prologue-warm\n", "- Error: `STOP: no frame times", "- Windows: Windows 11 (10.0.26200.1)\n", "- RAM: 31.8 GB", "- Rights: Standard\n",
             "a & b = 100% #1 + \u{e9} ?x=y\n",
         ] {
@@ -357,6 +381,35 @@ mod tests {
         }
         let (_, from_log) = issue(failed("Exit 1", &["  prologue STOPPED BY THE MEMORY WATCHDOG: free RAM 300 MB", "done"]));
         assert_eq!(from_log["labels"], "bug,watchdog");
+    }
+
+    #[test]
+    fn names_secrets_and_addresses_of_linux_and_of_other_programs_are_taken_out() {
+        let names = ["jane".to_string()];
+        for (text, wanted) in [
+            ("/home/bob/.steam/x", "/home/<user>/.steam/x"),
+            ("/var/home/bob/x and /home/jane/y", "/var/home/<user>/x and /home/<user>/y"),
+            (r"Z:\home\bob\game.log", r"Z:\home\<user>\game.log"),
+            (r#"{"p":"Z:\\home\\bob\\x"}"#, r#"{"p":"Z:\\home\\<user>\\x"}"#),
+            ("file=C%3A%5CUsers%5Cbob%5Cx", "file=C%3A%5CUsers%5C<user>%5Cx"),
+            ("Steam/userdata/12345678/config", "Steam/userdata/<user>/config"),
+            ("owner 76561198000000001 ok", "owner <user> ok"),
+            ("password: \"two words\", next", "password: \"<secret>\", next"),
+            ("{\"api_key\": \"a b c\", \"n\": 1}", "{\"api_key\": \"<secret>\", \"n\": 1}"),
+            ("token=abc,def", "token=<secret>,def"),
+            ("https://discord.com/api/webhooks/123/abcDEF now", "https://discord.com/api/webhooks/<secret> now"),
+            ("adapter 00:1A:2b:3c:4D:5e up", "adapter <address> up"),
+            ("from 192.168.1.20 to 8.8.8.8:443", "from <address> to <address>:443"),
+            ("jane, jane", "<user>, <user>"),
+            // Versions, times and numbers stay.
+            ("DLSS 310.1.0.0, Streamline 2.10.3.0, Windows 10.0.26200.1, driver 32.0.15.7652", "DLSS 310.1.0.0, Streamline 2.10.3.0, Windows 10.0.26200.1, driver 32.0.15.7652"),
+            ("[12:00:01] frame 16.67 ms at 1920x1080", "[12:00:01] frame 16.67 ms at 1920x1080"),
+        ] {
+            assert_eq!(clean(text, &names), wanted);
+            assert_eq!(clean(wanted, &names), wanted, "a second time changes nothing");
+        }
+        let discord = format!("{}.{}.{}", "A".repeat(26), "b".repeat(6), "c".repeat(38));
+        assert_eq!(clean(&format!("got {discord}!"), &names), "got <secret>!");
     }
 
     #[test]
@@ -454,8 +507,20 @@ mod tests {
 
     #[test]
     fn only_the_issue_page_can_be_opened() {
-        for url in ["https://example.com/", "https://github.com/ERROR890/meridian/issues/newer?x", "file:///C:/Windows/System32/cmd.exe", ""] {
+        for url in ["https://example.com/", "https://github.com/ScikuVRC/Macabre-Bench-Tool/issues/newer?x", "file:///C:/Windows/System32/cmd.exe", ""] {
             assert!(!is_issue_page(url), "{url}");
         }
     }
+}
+
+#[test]
+fn linux_identity_and_prefix_are_private() {
+    let text = clean("/home/someone/file alice myhost /games/compatdata/42/pfx/drive_c/private", &["alice".into(), "myhost".into()]);
+    for secret in ["someone", "alice", "myhost", "private"] { assert!(!text.contains(secret), "{text}"); }
+    let windows_prefix = clean(r"C:\Users\bob\SteamLibrary\steamapps\compatdata\42\pfx\drive_c\private", &[]);
+    assert!(!windows_prefix.contains("bob") && !windows_prefix.contains("SteamLibrary") && !windows_prefix.contains("compatdata") && !windows_prefix.contains("private"), "{windows_prefix}");
+    let json_prefix = clean(r#"{"path":"C:\\Users\\bob\\SteamLibrary\\steamapps\\compatdata\\42\\pfx\\drive_c\\private"}"#, &[]);
+    assert!(!json_prefix.contains("bob") && !json_prefix.contains("SteamLibrary") && !json_prefix.contains("compatdata") && !json_prefix.contains("private"), "{json_prefix}");
+    let extra = clean("https://discord.com/api/webhooks/123456/AbCdEfGhIjKlMnOp mac=AA:BB:CC:DD:EE:FF {\"webhook\":\"secretval\"}", &[]);
+    assert!(!extra.contains("AbCdEfGhIjKlMnOp") && !extra.contains("AA:BB:CC:DD:EE:FF") && !extra.contains("secretval"), "{extra}");
 }

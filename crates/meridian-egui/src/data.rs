@@ -68,6 +68,14 @@ pub fn short_date(raw: &str) -> String {
     s.chars().take(16).collect()
 }
 
+/// Our two tracks keep the names that saved results have; the window shows them under the name of the app.
+pub fn shown_track(name: &str) -> String {
+    match name.strip_prefix("meridian-") {
+        Some(rest @ ("kit" | "heavy")) => format!("macabre-{rest}"),
+        _ => name.to_string(),
+    }
+}
+
 pub fn pretty_name(name: &str) -> String {
     let spaced: String = name
         .chars()
@@ -359,14 +367,14 @@ pub fn flight_name(flight: &Value) -> String {
 }
 
 pub fn route_label(route: &Value) -> String {
-    let name = s(route, "name");
+    let name = shown_track(s(route, "name"));
     let zones = num(route, "zones").unwrap_or(0.0).round() as i64;
     if bool_at(route, "track") && zones > 0 {
         format!("{name} (track, {zones} zones)")
     } else if name.is_empty() {
         s(route, "file").to_string()
     } else {
-        name.to_string()
+        name
     }
 }
 

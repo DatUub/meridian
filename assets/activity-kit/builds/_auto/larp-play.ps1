@@ -5,6 +5,7 @@ Set-BuildEnv DATA_DIR $(if ($env:BENCH_DATA_DIR) { $env:BENCH_DATA_DIR } else { 
 New-Item -ItemType Directory -Force $logs, (Get-BuildEnv CACHE_DIR), (Get-BuildEnv DATA_DIR) | Out-Null
 Set-Location $here
 $benchConsole = 'series-s'; . (Join-Path $Kit 'scripts\launch_env.ps1')
+if ($GameExe -match '["\r\n]') { throw "Invalid GameExe path." }
 $p = Start-Process -FilePath $exe -ArgumentList 'run', "`"$GameExe`"", '--execute', '--console', $benchConsole, '--', '-skipToIIS' `
     -NoNewWindow -PassThru -RedirectStandardOutput "$logs\play.log" -RedirectStandardError "$logs\play.log.err"
 $null = $p.Handle
